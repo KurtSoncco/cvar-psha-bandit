@@ -19,11 +19,13 @@ Neither paper addresses CVaR, portfolio risk, or reward-driven agents. The CVaR 
 
 | Path | Role |
 |---|---|
-| [`src/cvar_psha/`](src/cvar_psha/README.md) | Installable library: environments, ground truth, methods, experiment runners |
-| [`experiments/`](experiments/README.md) | YAML configs, one folder per environment |
-| [`results/`](results/README.md) | Figures, `summary.json`, and writeups (markdown tracked; plots gitignored) |
-| [`data/`](data/README.md) | No external datasets; synthetic DGP notes |
-| [`scripts/`](scripts/README.md) | CLI wrappers (`run.py`, hazard-curve example, verdict panels) |
+| [`src/cvar_psha/`](src/cvar_psha/README.md) | Installable library: environments, ground truth, `eq_jepa` (L0–L3), methods (L4–L5), runners |
+| [`experiments/`](experiments/README.md) | YAML configs (`1node`, `3node`, `continuous`, `spatial`, `eq_jepa`, `agentic_psha`) |
+| [`results/`](results/README.md) | Figures, `summary.json`, `deep_audit_summary.json`, and writeups (markdown tracked; plots gitignored) |
+| [`docs/`](docs/agentic_psha/) | Architecture specs, L0–L3 verification reports, and presentation decks |
+| [`data/`](data/README.md) | Catalog notes and synthetic DGP documentation |
+| [`scripts/`](scripts/README.md) | CLI wrappers, end-to-end L0→L5 audit/benchmark runners, and plotting scripts |
+| [`tests/`](tests/test_hjepa_g01_g05_and_ingestion.py) | Unit tests for ingestion, L0–L5 invariants, and gate checks |
 
 Library internals:
 
@@ -35,11 +37,40 @@ Library internals:
 ## Setup
 
 ```powershell
-cd C:\Users\kurt-\Projects\cvar-psha-bandit
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 pip install -e .
 ```
+
+Run unit tests:
+
+```powershell
+python -m unittest tests/test_hjepa_g01_g05_and_ingestion.py
+```
+
+## Agentic H-JEPA PSHA (L0 → L5)
+
+The full end-to-end L0→L5 seismic hazard, ground-motion, structural, tail-risk, and asset-management pipeline combines:
+
+- **L0 / L1 (`model_hjepa.py`)**: Two-scale H-JEPA seismicity encoder with endogenous Negative-Binomial dispersion `r(z_t)`, rotated anisotropic fault segments, and clustered ETAS CSEP S-test calibration.
+- **L2 (`l2_generator.py`)**: `NeuralL2Generator` — 10-mode Baker–Jayaram spectral-shape latent `(eps, z_gm)` with exact Girsanov importance weights and a conditional neural wavelet-packet waveform decoder calibrated on `spectra.npz`.
+- **L3 (`l3_multifidelity.py`)**: 3-fidelity structural response evaluator (band-factored LF surrogate, nonlinear SDOF, and degrading 3-story MDOF).
+- **L4 (`hjepa_pipeline_is.py`)**: 4-level epistemic H-JEPA + multi-fidelity importance sampling (MFIS) for `CVaR_0.99`.
+- **L5 (`hjepa_mpc.py`)**: Two-timescale POMDP-MPC with inspection Value of Information (VoI) and 10-site DDMAC budget coordination.
+
+Run the reconciled 12-gate deep audit, 4-phase benchmark, and figure renderers:
+
+```powershell
+python scripts/run_deep_layer_audit.py
+python scripts/run_agentic_hjepa_benchmark.py
+python scripts/render_deep_audit_figures.py
+```
+
+Reports and decks:
+- [`results/agentic_psha/DEEP_AUDIT_REPORT.md`](results/agentic_psha/DEEP_AUDIT_REPORT.md) (12/12 gates)
+- [`results/agentic_psha/SUMMARY.md`](results/agentic_psha/SUMMARY.md) (4/4 phase gates P1–P4)
+- [`results/agentic_psha/RECONCILIATION_SUMMARY.md`](results/agentic_psha/RECONCILIATION_SUMMARY.md)
+- [`docs/agentic_psha/`](docs/agentic_psha/) (L0–L5 slide deck and reproducibility PDF)
 
 ## EQ-JEPA earthquake forecasting
 

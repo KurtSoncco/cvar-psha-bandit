@@ -1,0 +1,17 @@
+arm,encoder,head,epochs,heldout_sigma
+dense encoder + free head (unconstrained baseline),dense,free,150,0.3259244668395503
+dense encoder + free head (unconstrained baseline),dense,free,300,0.28555187669112647
+dense encoder + free head (unconstrained baseline),dense,free,450,0.2834231200290219
+dense encoder + free head (unconstrained baseline),dense,free,600,0.30184443580772663
+band-factored encoder only (C5 repair alone),band,free,150,0.32912329691444653
+band-factored encoder only (C5 repair alone),band,free,300,0.2921225450811195
+band-factored encoder only (C5 repair alone),band,free,450,0.28812643589886466
+band-factored encoder only (C5 repair alone),band,free,600,0.29033555605626254
+additive-elastic head only (C6 repair alone),dense,addel,150,0.310686118563579
+additive-elastic head only (C6 repair alone),dense,addel,300,0.29688578971941243
+additive-elastic head only (C6 repair alone),dense,addel,450,0.31821841474599355
+additive-elastic head only (C6 repair alone),dense,addel,600,0.3405636645360044
+band-factored encoder + additive-elastic head (integrated),band,addel,150,0.3040339181297766
+band-factored encoder + additive-elastic head (integrated),band,addel,300,0.3014339028624675
+band-factored encoder + additive-elastic head (integrated),band,addel,450,0.3047325977250775
+band-factored encoder + additive-elastic head (integrated),band,addel,600,0.31223741541028566

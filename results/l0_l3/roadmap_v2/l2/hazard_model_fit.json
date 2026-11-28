@@ -1,0 +1,54 @@
+{
+  "site": {
+    "name": "Los Angeles",
+    "lat": 34.0522,
+    "lon": -118.2437,
+    "vs30": 760
+  },
+  "model": "NSHM conus-2023 dynamic, BC site class (vs30 760)",
+  "fitted_periods": [
+    0.3,
+    0.5,
+    1.0,
+    2.0
+  ],
+  "afe_range": [
+    1e-05,
+    0.03
+  ],
+  "n_sigma_truncation": 3.0,
+  "params": {
+    "log10_rate_bg": -0.5104316282354269,
+    "b": 0.5000000000000001,
+    "Mmax_bg": 8.452126241146868,
+    "log10_rate_fault": -3.4123261596977024,
+    "Mchar": 6.751395804902865,
+    "Rjb_fault": 6.122419702917683,
+    "ln_c": 0.7932380489007221
+  },
+  "derived": {
+    "rate_bg_M5": 0.3087225634934664,
+    "rate_fault": 0.0003869669195629498,
+    "med_scale_c": 2.21054269537223
+  },
+  "fit_quality": {
+    "rms_ln_afe": 0.0229343378522896,
+    "max_abs_ln_afe": 0.05664738816031445
+  },
+  "external_disagg_check": {
+    "level_sa_g": 0.71379503,
+    "usgs": {
+      "rate": 0.0004040404,
+      "mean_M": 7.32,
+      "mean_R_km": 11.88,
+      "mean_eps": 1.03
+    },
+    "model": {
+      "rate": 0.00038191324021876047,
+      "mean_M": 7.121385246895121,
+      "mean_R_km": 14.54832974921374,
+      "mean_eps": 1.4996327221694636
+    }
+  },
+  "caveat": "Statistical equivalent hazard model, not a seismotectonic source model: b and the median factor c=2.21 are calibration constants, not physical. Fitted to the official curve; the conditional-spectrum target uses the OFFICIAL disaggregation, not this model's."
+}

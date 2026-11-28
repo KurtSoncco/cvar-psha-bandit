@@ -7,6 +7,7 @@ horizon response, rather than the single constant it would otherwise memorize.
 """
 from __future__ import annotations
 import argparse, json
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 import torch
@@ -43,7 +44,7 @@ def main(argv=None):
         for batch in dl:
             loss, metrics=model.loss(batch,batch); opt.zero_grad(); loss.backward(); opt.step(); model.update_target()
         print(f"epoch={epoch+1} {metrics}")
-    out=Path(cfg.get("output_dir","results/eq_jepa")); out.mkdir(parents=True,exist_ok=True); torch.save({"state_dict":model.state_dict(),"config":model.cfg},out/"model.pt")
+    out=Path(cfg.get("output_dir","results/eq_jepa")); out.mkdir(parents=True,exist_ok=True); torch.save({"state_dict":model.state_dict(),"config":asdict(model.cfg)},out/"model.pt")
     write_forecast(model, next(iter(dl)), g, horizons, out/"forecast.dat")
 
 def write_forecast(model, batch, g, horizons, path):

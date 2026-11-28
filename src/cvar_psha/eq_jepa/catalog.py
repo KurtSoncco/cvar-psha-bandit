@@ -4,10 +4,88 @@ from __future__ import annotations
 import csv
 import io
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import urlopen
+
+
+@dataclass(frozen=True)
+class RegionBounds:
+    """Geographic and completeness specification for a seismic monitoring region."""
+
+    name: str
+    min_latitude: float
+    max_latitude: float
+    min_longitude: float
+    max_longitude: float
+    min_magnitude: float = 2.8
+    max_depth_km: float = 60.0
+    target_moment_rate_nm_yr: float = 1.26e19
+
+
+CALIFORNIA_REGION = RegionBounds(
+    name="california",
+    min_latitude=32.0,
+    max_latitude=42.0,
+    min_longitude=-125.0,
+    max_longitude=-114.0,
+    min_magnitude=2.8,
+    max_depth_km=60.0,
+    target_moment_rate_nm_yr=1.26e19,
+)
+
+CASCADIA_REGION = RegionBounds(
+    name="cascadia",
+    min_latitude=40.0,
+    max_latitude=50.5,
+    min_longitude=-128.5,
+    max_longitude=-120.0,
+    min_magnitude=2.8,
+    max_depth_km=80.0,
+    target_moment_rate_nm_yr=2.40e19,
+)
+
+JAPAN_REGION = RegionBounds(
+    name="japan",
+    min_latitude=30.0,
+    max_latitude=46.0,
+    min_longitude=128.0,
+    max_longitude=148.0,
+    min_magnitude=3.5,
+    max_depth_km=120.0,
+    target_moment_rate_nm_yr=1.80e20,
+)
+
+ITALY_REGION = RegionBounds(
+    name="italy",
+    min_latitude=36.0,
+    max_latitude=47.5,
+    min_longitude=6.5,
+    max_longitude=19.0,
+    min_magnitude=2.8,
+    max_depth_km=60.0,
+    target_moment_rate_nm_yr=4.50e18,
+)
+
+NEW_ZEALAND_REGION = RegionBounds(
+    name="new_zealand",
+    min_latitude=-48.0,
+    max_latitude=-34.0,
+    min_longitude=165.0,
+    max_longitude=179.5,
+    min_magnitude=3.0,
+    max_depth_km=100.0,
+    target_moment_rate_nm_yr=3.20e19,
+)
+
+REGION_PRESETS: dict[str, RegionBounds] = {
+    "california": CALIFORNIA_REGION,
+    "cascadia": CASCADIA_REGION,
+    "japan": JAPAN_REGION,
+    "italy": ITALY_REGION,
+    "new_zealand": NEW_ZEALAND_REGION,
+}
 
 
 @dataclass(frozen=True)
@@ -154,3 +232,100 @@ def _parse_fdsn_text(text: str) -> list[EarthquakeEvent]:
         except (ValueError, IndexError):
             continue
     return events
+
+
+class USGSComCatStreamer:
+    """Stateful incremental catalog streamer over FDSN / USGS ComCat for any ``RegionBounds``.
+
+    Maintains a time-ordered, deduplicated event buffer for operational short-horizon
+    forecasting. Network calls are explicit (``backfill`` / ``poll_once``) and never
+    spawn background threads implicitly.
+    """
+
+    def __init__(
+        self,
+        region: RegionBounds = CALIFORNIA_REGION,
+        client: FDSNEventClient | None = None,
+        lookback_days: float = 180.0,
+    ):
+        self.region = region
+        self.client = client or FDSNEventClient("https://earthquake.usgs.gov/fdsnws/event/1")
+        self.lookback_days = float(lookback_days)
+        self._events_by_key: dict[str, EarthquakeEvent] = {}
+        self.last_polled_utc: datetime | None = None
+
+    @staticmethod
+    def _event_key(ev: EarthquakeEvent) -> str:
+        if ev.event_id:
+            return ev.event_id
+        return f"{ev.time.isoformat()}_{ev.latitude:.4f}_{ev.longitude:.4f}_{ev.magnitude:.2f}"
+
+    def ingest(self, events: list[EarthquakeEvent]) -> int:
+        """Merge events into the deduplicated buffer, returning count of new events."""
+        added = 0
+        for ev in events:
+            if not (
+                self.region.min_latitude <= ev.latitude <= self.region.max_latitude
+                and self.region.min_longitude <= ev.longitude <= self.region.max_longitude
+                and ev.magnitude >= self.region.min_magnitude
+                and -5.0 <= ev.depth_km <= self.region.max_depth_km
+            ):
+                continue
+            key = self._event_key(ev)
+            if key not in self._events_by_key:
+                added += 1
+            self._events_by_key[key] = ev
+        return added
+
+    @property
+    def events(self) -> list[EarthquakeEvent]:
+        return sorted(self._events_by_key.values(), key=lambda e: e.time)
+
+    def backfill(self, start_time: datetime, end_time: datetime, chunk_days: float = 90.0) -> int:
+        """Fetch historical events in chunks to respect FDSN 20k-event query limits."""
+        t0 = start_time if start_time.tzinfo else start_time.replace(tzinfo=timezone.utc)
+        t1 = end_time if end_time.tzinfo else end_time.replace(tzinfo=timezone.utc)
+        added = 0
+        cur = t0
+        while cur < t1:
+            nxt = min(t1, cur + timedelta(days=chunk_days))
+            q = CatalogQuery(
+                start_time=cur,
+                end_time=nxt,
+                min_latitude=self.region.min_latitude,
+                max_latitude=self.region.max_latitude,
+                min_longitude=self.region.min_longitude,
+                max_longitude=self.region.max_longitude,
+                min_magnitude=self.region.min_magnitude,
+                max_depth_km=self.region.max_depth_km,
+            )
+            added += self.ingest(self.client.fetch(q))
+            cur = nxt
+        self.last_polled_utc = t1
+        return added
+
+    def poll_once(self, now_utc: datetime | None = None, overlap_minutes: float = 15.0) -> int:
+        """Fetch newly reported events since the last poll (with revision overlap)."""
+        t_end = now_utc or datetime.now(timezone.utc)
+        if t_end.tzinfo is None:
+            t_end = t_end.replace(tzinfo=timezone.utc)
+        if self.last_polled_utc is None:
+            t_start = t_end - timedelta(days=self.lookback_days)
+        else:
+            t_start = self.last_polled_utc - timedelta(minutes=overlap_minutes)
+        q = CatalogQuery(
+            start_time=t_start,
+            end_time=t_end,
+            min_latitude=self.region.min_latitude,
+            max_latitude=self.region.max_latitude,
+            min_longitude=self.region.min_longitude,
+            max_longitude=self.region.max_longitude,
+            min_magnitude=self.region.min_magnitude,
+            max_depth_km=self.region.max_depth_km,
+        )
+        added = self.ingest(self.client.fetch(q))
+        self.last_polled_utc = t_end
+        return added
+
+    def save_snapshot(self, path: str | Path) -> None:
+        write_standard_csv(self.events, path)

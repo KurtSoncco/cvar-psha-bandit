@@ -85,13 +85,18 @@ class EventHistoryEncoderV2(nn.Module):
         self.input = EventFeatureEmbedding(cfg.dim)
         layer = nn.TransformerEncoderLayer(cfg.dim, cfg.heads, 4 * cfg.dim, batch_first=True,
                                            activation="gelu")
-        self.net = nn.TransformerEncoder(layer, cfg.layers)
+        self.net = nn.TransformerEncoder(layer, cfg.layers, enable_nested_tensor=False)
         self.empty = nn.Parameter(torch.zeros(cfg.dim))
-    def forward(self, x, mask):
-        h = self.net(self.input(x), src_key_padding_mask=~mask)
-        denom = mask.sum(1, keepdim=True).clamp_min(1)
-        pooled = (h * mask[..., None]).sum(1) / denom
-        return torch.where(mask.any(1, keepdim=True), pooled, self.empty.expand_as(pooled))
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        safe_mask = mask.clone()
+        empty_rows = ~safe_mask.any(dim=1)
+        if bool(empty_rows.any()):
+            safe_mask[empty_rows, 0] = True
+        h = self.net(self.input(x), src_key_padding_mask=~safe_mask)
+        denom = mask.sum(dim=1, keepdim=True).clamp_min(1)
+        pooled = (h * mask[..., None].to(h.dtype)).sum(dim=1) / denom
+        return torch.where(mask.any(dim=1, keepdim=True), pooled, self.empty.expand_as(pooled))
 
 
 class LongHistoryEncoderV2(nn.Module):

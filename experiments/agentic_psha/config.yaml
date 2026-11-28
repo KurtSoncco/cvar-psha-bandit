@@ -1,0 +1,46 @@
+# End-to-End Agentic H-JEPA PSHA Benchmark Configuration (Phases 1-5)
+# Note: catalog_csv contains both undeclustered (19,152 M2.8+ events, ~14.5/wk)
+# and G-K declustered flags (5,491 mainshocks, ~4.2/wk); Phase 1 loads undeclustered (declustered_only=False).
+catalog_csv: results/l0_l3/data/california_catalog_declustered_vetted.csv
+spectra_npz: results/l0_l3/roadmap_v2/l2/spectra.npz
+output_dir: results/agentic_psha
+
+seed: 2026
+
+phase1_l0:
+  train_start_year: 2006
+  train_end_year: 2018
+  test_start_year: 2019
+  test_end_year: 2024
+  train_stride_days: 14.0
+  test_stride_days: 14.0
+  horizon_days: 7.0
+  epochs: 28
+  batch_size: 32
+  lr: 0.003
+  dim_slow: 64
+  dim_fast: 128
+  n_components: 40
+
+phase2_l2_l3:
+  k_gm: 10
+  n_calib: 320
+  calib_epochs: 180
+  high_fidelity_level: 2
+
+phase3_l4_is:
+  alpha: 0.99
+  n_reference_hf: 4000
+  n_seeds: 10
+  mc_draws: 300
+  disagg_draws: 300
+  hjepa_batch_size: 150
+  hjepa_n_batches: 5
+
+phase4_l5_mpc:
+  alpha: 0.99
+  macro_cvar_cap: 0.28
+  meso_cvar_cap: 0.08
+  portfolio_emergency_budget: 0.085
+  n_lifecycle_episodes: 60
+  n_lifecycle_steps: 16

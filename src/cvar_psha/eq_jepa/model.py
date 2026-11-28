@@ -16,7 +16,7 @@ clustering, so a Poisson head under-penalizes confidently-wrong high-density pre
 """
 from __future__ import annotations
 import copy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -43,13 +43,21 @@ class HorizonEncoder(nn.Module):
 
 class EventHistoryEncoder(nn.Module):
     def __init__(self, cfg: EQJEPAConfig):
-        super().__init__(); self.input = nn.Sequential(nn.Linear(cfg.event_dim, cfg.dim), nn.GELU(), nn.LayerNorm(cfg.dim))
-        layer = nn.TransformerEncoderLayer(cfg.dim, cfg.heads, 4*cfg.dim, batch_first=True, activation="gelu")
-        self.net = nn.TransformerEncoder(layer, cfg.layers); self.empty = nn.Parameter(torch.zeros(cfg.dim))
-    def forward(self, x, mask):
-        h = self.net(self.input(x), src_key_padding_mask=~mask)
-        denom = mask.sum(1, keepdim=True).clamp_min(1); pooled = (h*mask[..., None]).sum(1)/denom
-        return torch.where(mask.any(1, keepdim=True), pooled, self.empty.expand_as(pooled))
+        super().__init__()
+        self.input = nn.Sequential(nn.Linear(cfg.event_dim, cfg.dim), nn.GELU(), nn.LayerNorm(cfg.dim))
+        layer = nn.TransformerEncoderLayer(cfg.dim, cfg.heads, 4 * cfg.dim, batch_first=True, activation="gelu")
+        self.net = nn.TransformerEncoder(layer, cfg.layers, enable_nested_tensor=False)
+        self.empty = nn.Parameter(torch.zeros(cfg.dim))
+
+    def forward(self, x: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        safe_mask = mask.clone()
+        empty_rows = ~safe_mask.any(dim=1)
+        if bool(empty_rows.any()):
+            safe_mask[empty_rows, 0] = True
+        h = self.net(self.input(x), src_key_padding_mask=~safe_mask)
+        denom = mask.sum(dim=1, keepdim=True).clamp_min(1)
+        pooled = (h * mask[..., None].to(h.dtype)).sum(dim=1) / denom
+        return torch.where(mask.any(dim=1, keepdim=True), pooled, self.empty.expand_as(pooled))
 
 class LongHistoryEncoder(nn.Module):
     def __init__(self, cfg): super().__init__(); self.net = nn.GRU(cfg.long_dim, cfg.dim, num_layers=2, batch_first=True)
@@ -110,3 +118,9 @@ class EQJEPA(nn.Module):
         rates, dispersion = self.forecast_rates(context); counts = context["counts"]
         nll = negative_binomial_nll(counts, rates, dispersion).sum((-1,-2)).mean()
         return jepa+nll, {"loss": float((jepa+nll).detach()), "jepa": float(jepa.detach()), "nb_nll": float(nll.detach())}
+
+
+if hasattr(torch.serialization, "add_safe_globals"):
+    torch.serialization.add_safe_globals([EQJEPAConfig])
+
+

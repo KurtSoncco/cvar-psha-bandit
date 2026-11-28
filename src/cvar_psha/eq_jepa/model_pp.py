@@ -27,6 +27,7 @@ extension.
 from __future__ import annotations
 import math
 from dataclasses import dataclass
+import numpy as np
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -165,7 +166,12 @@ class PointProcessHead(nn.Module):
         w = par["logw"][b].exp()
         out = []
         for i in range(n_cat):
-            k = torch.multinomial(w, int(n[i]), replacement=True, generator=gen)
+            ni = int(n[i])
+            if ni <= 0:
+                empty = np.empty(0, dtype=np.float32)
+                out.append((empty, empty.copy(), empty.copy(), empty.copy()))
+                continue
+            k = torch.multinomial(w, ni, replacement=True, generator=gen)
             def tn(mu, ls, lo, hi):
                 m, s = mu[k], ls[k].exp()
                 a, bb = _norm_cdf((lo - m) / s), _norm_cdf((hi - m) / s)

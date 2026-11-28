@@ -1,0 +1,81 @@
+id,thread,gate,measured,tolerance,verdict,grade
+G1,A (real),Response-spectrum engine vs closed-form resonance A/(2 zeta),5.3e-5 rel.,1e-3,PASS,T
+G2,A (real),Sa(T -> 0) vs continuous-peak PGA,2.2e-3 rel.,5e-3,PASS,T
+G3,A (real),"Three integration paths (FOH / lsim / Duhamel), T >= 0.1 s",1.6e-3 / 9.0e-5,1e-2,PASS,T
+G4,A (real),Sa linearity in input scale,1.6e-12,1e-10,PASS,T
+G5,A (real),BSSA14: GEM hazardlib vs USGS nshmp-haz (median),3.1e-4 rel.,1e-2,PASS,M-real
+G6,A (real),"BSSA14 sigma, same two implementations",3.1e-6,1e-4,PASS,M-real
+G7,A (real),"Processing vs ShakeMap amplitudes (median ratio, PGA/0.3/1.0 s)",0.999 / 0.997 / 1.001,1.10,PASS,M-real
+G8,A (real),Hazard integral vs closed form (truncated and untruncated),0 (machine),1e-10,PASS,T
+G9,A (real),"Hazard quadrature grid convergence (dm 0.05, nr 60)",5.8e-3,1e-2,PASS,T
+G10,A (real),"Event sampler vs quadrature hazard (max abs z, 2e6 draws)",2.20,3,PASS,T
+G11,A (real),Rate and magnitude-bin additivity,0 / 6.1e-5,1e-12 / 1e-2,PASS,T
+G12,A (real),"Calibrated model vs official NSHM curve, 4 periods","2.6% rms, 6.2% max (ln AFE)",10%,PASS,M-real
+G13,A (real),"Model disagg vs official disagg at 2475 yr (M, R)",7.14 vs 7.32; 15.0 vs 11.9 km,0.3 / 5 km,PASS,M-real
+G14,A (real),Model disagg epsilon vs official,1.49 vs 1.03,0.3,FAIL,M-real
+G15,A (real),"Conditional-spectrum mean misfit, 0.2-2.5 T* band",0.04-0.14 ln,0.2,PASS,M-real
+G16,A (real),Hazard consistency AT the conditioning period,max abs z 1.5-2.3; 0.93-0.97 of NSHM,abs z < 3,PASS,M-real
+G17,A (real),Hazard consistency OFF the conditioning period,"+24% at 0.3 s, +19% at 0.5 s",+-10%,FAIL,M-real
+G18,A (real),Tilted estimator unbiasedness (invariant I5),max 1.3 sd,2 sd,PASS,M-real
+G19,A (real),"Risk layer vs lognormal closed form, CVaR_0.9/0.99",1.003 / 1.004,1.02,PASS,T
+G20,A (real),"Generator CVaR vs semi-analytic oracle, alpha = 0.9/0.99",1.014 / 1.017,1.05,PASS,M-real
+G21,A (real),"Spectra read at the EXACT evaluation period, not the nearest grid node",log-log interpolation,exact,PASS,T
+G22,A (real),"AvgSa conditioning, hazard consistency at four periods from one generator",0.988 / 0.994 / 0.932 / 0.847,+-10%,FAIL,M-real
+C1,A (real) — latent L3,(a) sufficiency: beats the scalar interface,sigma 0.342 -> 0.302,see report,PASS,M-real
+C2,A (real) — latent L3,(a) sufficiency: reaches the full-spectrum ceiling,0.302 vs 0.307,see report,PASS,M-real
+C3,A (real) — latent L3,(b) probe decodability: known shape descriptors recoverable,R2 0.82 / 0.75,see report,PASS,M-real
+C4,A (real) — latent L3,(b) probe: no spurious source information,"M 0.11, lnR 0.09, Arias 0.05",see report,PASS,M-real
+C5,A (real) — latent L3,(c) intervention: one band moves one coordinate,z0 responds to all three bands,see report,FAIL,M-real
+C6,A (real) — latent L3,(d) inherited invariance: elastic-limit slope = 1,1.59,see report,FAIL,M-real
+G23,A (real),Upward inference: pooled posterior sd of M beats the prior,0.220 vs 0.430 prior (-49%),< prior,PASS,M-real
+G24,A (real),Upward inference: likelihood PIT uniform (KS),"D = 0.132, p = 0.068",p > 0.01,PASS,M-real
+G25,A (real),Pooling saturation: measured sd vs the 1/sqrt(S) independent prediction,1.72x wider (all 9 events),> 1 detects a shared latent,PASS,M-real
+G26,A (real),Portfolio: single-site control returns the independent answer,1.002,1.02,PASS,M-real
+G27,A (real),Portfolio: single-site marginal hazard identical across correlation arms,"2.41e-3 /yr, all arms",1e-3 rel.,PASS,M-real
+G32,A (real),Fragility refit at T1 = 1.00 s: stripes with 0 < collapse fraction < 1,13 of 18,>= 3,PASS,M-real
+G33,A (real),New ratcheting spring vs the exact linear oracle at 1e-3 g,6.9e-3 rel. (= peak-oriented),1e-2,PASS,T
+G34,A (real),Residual drift non-degenerate (fraction exceeding 0.2% at Sa = 0.55 g),0.352 (peak-oriented: 0.000),> 0,PASS,M-real
+B1,B (toy cascade),L0 rate recovery: |nu_hat/nu_true - 1|,0.0361,0.05,PASS,M-synth
+B2,B (toy cascade),L0 randomized-PIT KS p-value (> tol passes),3.47e-103,0.01,FAIL,M-synth
+B3,B (toy cascade),L2 median ln Sa: max abs error on the quadrature grid,0.0512,0.1,PASS,M-synth
+B4,B (toy cascade),L2 sigma ln Sa: max abs error on the quadrature grid,0.0224,0.05,PASS,M-synth
+B5,B (toy cascade),L3 (generic classifier) mean ln IDR max abs error,0.0618,0.05,FAIL,M-synth
+B6,B (toy cascade),L3 (generic classifier) P(collapse) max ABSOLUTE error,0.0269,0.02,FAIL,M-synth
+B7,B (toy cascade),L3 (generic classifier) P(collapse) max RELATIVE error where p<0.2,306,2,FAIL,M-synth
+B8,B (toy cascade),L3 (generic classifier) elastic limit: P(collapse) at Sa = 1e-3,4.79e-11,1e-06,PASS,M-synth
+B9,B (toy cascade),L3 (parametric fragility) mean ln IDR max abs error,0.0109,0.05,PASS,M-synth
+B10,B (toy cascade),L3 (parametric fragility) P(collapse) max ABSOLUTE error,0.0168,0.02,PASS,M-synth
+B11,B (toy cascade),L3 (parametric fragility) P(collapse) max RELATIVE error where p<0.2,2.41,2,FAIL,M-synth
+B12,B (toy cascade),L3 (parametric fragility) elastic limit: P(collapse) at Sa = 1e-3,2.32e-90,1e-06,PASS,M-synth
+B13,B (toy cascade),L4 CVaR_0.99 learned/truth at d = 1.67 (generic atom),0.078,0.05,FAIL,M-synth
+B14,B (toy cascade),L4 CVaR_0.99 learned/truth at d = 1.67 (param atom),0.0225,0.05,PASS,M-synth
+B15,B (toy cascade),autograd dCVaR/dd vs central FD (learned cascade),1.24e-06,0.001,PASS,T
+B16,B (toy cascade),CVaR gradient reaches the L0 encoder (max abs grad > tol),0.00524,1e-12,PASS,T
+B17,B (toy cascade),"autograd dCVaR/dW_L0[0,0] vs central FD",8.23e-09,0.001,PASS,T
+B18,B (toy cascade),autograd dCVaR/dnu vs analytic oracle (truth cascade),2.22e-16,1e-10,PASS,T
+B19,B (toy cascade),L5 design optimum d* recovered: |d_learned/d_true - 1|,0.0159,0.05,PASS,M-synth
+B20,B (toy cascade),L5 true objective at the learned d* vs its minimum,0.000335,0.02,PASS,M-synth
+G28,B (toy cascade),Tail-weighted atom: max relative error where P < 0.2,1.71,2.0,PASS,M-synth
+G29,B (toy cascade),Model error (5-member ensemble) below the Monte Carlo error it is compared against,2.0-2.9% vs 1.0-1.7%,model < MC,FAIL,M-synth
+G30,B (toy cascade),Two-timescale L0: JEPA pretraining beats from-scratch (4 seeds),"+0.00083 +- 0.00167 nats, t = 1.00 (3 df)",t > 2,FAIL,M-synth
+G31,B (toy cascade),JEPA premise: coarse encoder predicts the fine LATENT better than the fine OBSERVATION,R2 0.208 vs 0.369,latent > obs,FAIL,M-synth
+C5b,A (real) — latent L3,(c) intervention under a VICReg covariance penalty: selectivity >= 0.80 and one coordinate per band,"selectivity 0.46, not a permutation (mean |corr| 0.757 -> 0.014)",0.80 + permutation,FAIL,M-real
+C5c,A (real) — latent L3,(c) intervention under a band-factored encoder: selectivity >= 0.80 and one coordinate per band,"selectivity 1.00, permutation, held-out sigma 0.2903",0.80 + permutation,PASS,M-real
+C6b,A (real) — latent L3,(d) inherited invariance under an additive-elastic head: elastic-limit slope = 1,1.000047,1e-3,PASS,M-real
+C6c,A (real) — latent L3,Additive-elastic head keeps latent sufficiency: held-out sigma below the scalar Sa interface (0.3420),0.3406 at a matched 600 epochs; 0.2969 at each arm's best budget,< 0.3420,PASS,M-real
+G32,B (toy cascade),Case for a hyperbolic L0 latent: Gromov delta below the matched-Gaussian null,delta_mean 0.1112 vs null 0.1236 (tree controls 0.009-0.048),materially below null,FAIL,M-synth
+G33,A (real) — latent L3,Case for a hyperbolic L3 latent: Gromov delta below the matched-Gaussian null,delta_mean 0.0962 vs null 0.0793 (above the null),materially below null,FAIL,M-real
+G34,B (toy cascade),"Two-timescale L0: SIGReg + block masking beats from-scratch (10 seeds, Bonferroni over 4 arms)","+0.00228 nats, t = 4.30, p = 0.0020",p < 0.0125,PASS,M-synth
+G35,B (toy cascade),JEPA premise under SIGReg + block masking: coarse predicts the fine LATENT better than the fine OBSERVATION,R2 0.245 vs 0.376 (inverted in all four arms),latent > obs,FAIL,M-synth
+G17b,A (real),Off-period hazard consistency under residual-shape conditioning (level from the event conditional mean),worst deviation 2.8% over 0.3/0.5/1.0/2.0 s (1.011/1.024/0.972/0.975),+-10%,PASS,M-real
+G22b,A (real),AvgSa + residual-shape: hazard consistency at four periods from ONE generator,1.011 / 1.024 / 0.972 / 0.975; worst 2.8% vs 10.3% for the published AvgSa best,+-10% at all four,PASS,M-real
+G22c,A (real),"Conditional dispersion the raw 94-record bank supplies, suite sd / GMM conditional sd",per-period means 0.843/0.783/0.882/0.882; 0.950 at 224 yr falling to 0.770 at 4975 yr; min 0.609,>= 0.90 at every period and level,FAIL,M-real
+G22d,A (real),Per-period median recalibration c(T) removes the calibrated-model departure from NSHM,worst 1.3% (per-period c) vs 3.2% (single global c = 2.2398),< 5%,PASS,M-real
+G36,A (real),Sigma excess over ergodic BSSA14 explained by proxy Vs30 + mixed magnitude types + regional path + GM-vs-RotD50 definition,9.9% (PGA) to 39.8% (Sa 3.0 s) of the variance excess; CVaR_0.99 lift 1.185 -> 1.152,>= 50% of the excess,FAIL,M-real
+E1,A (real) — Level E,Portfolio CVaR_0.99 penalty with JB2009 correctly applied to the whole within-event field,"1.022 +- 0.012 (25 km footprint), 0.993 +- 0.003 (80 km), 5 seeds",1.046-1.289,FAIL,M-synth
+E1b,A (real) — Level E,"Portfolio CVaR_0.99 penalty with the MEASURED site-term correlation field (rho0 0.486, range 96 km)","1.059 +- 0.009 (25 km), 1.048 +- 0.006 (80 km); CVaR_0.90 1.007 / 0.998",1.046-1.289 and CVaR_0.90 within 1%,PASS,M-synth
+E1c,A (real) — Level E,Spatial kernel applied to the right component: realised within-event correlation at the nearest pair,"0.171 as implemented vs 0.398 correct (2.33x understatement), consistent with phi_S2S^2/phi_W^2",matches the JB2009 target,FAIL,T
+E2,A (real) — Level E,Shared latent and spatial field do not move the single-site marginal hazard,marginal variance identical by construction (unit-diagonal correlation); realised MC spread 8.1% across five arms,exact,PASS,T
+C5d,A (real) — latent L3,(c) intervention selectivity with the band-factored encoder AND the additive-elastic head together,"selectivity 1.000, band->coordinate argmax is a permutation",>= 0.80 + permutation,PASS,M-real
+C6d,A (real) — latent L3,(d) elastic-limit slope with both repairs deployed together,1.000169 at Sa = 1e-3 g (unconstrained baseline 1.5953),|slope - 1| <= 1e-3,PASS,M-real
+C7,A (real) — latent L3,Latent sufficiency of the integrated L3 model against the scalar-Sa interface,held-out sigma(ln IDR) 0.3014 at the 300-epoch optimum (unconstrained 0.2834),< 0.3420,PASS,M-real

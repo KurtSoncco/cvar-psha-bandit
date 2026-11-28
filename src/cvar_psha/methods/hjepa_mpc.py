@@ -1,0 +1,548 @@
+"""Phase 4: Two-Timescale Physical H-JEPA Latent MPC & VoI Controller (L5).
+
+Implements LeCun's hierarchical latent Model Predictive Control over the
+factorized state ``(z_eq, b(theta_a))``:
+
+1. **Compound-Poisson Window Risk Propagator**: Maps single-event importance-sampled
+   loss realizations ``{(y_i, w_i)}`` and L0's predicted window event count
+   ``Lambda(z_eq, Delta)`` to the exact window-maximum loss distribution
+   ``F_W(y) = exp(-Lambda * P(Y_cond > y))``, integrating over particle belief
+   uncertainty ``b(theta_a)``.
+2. **Macro Strategic Planner (Annual / Multi-Year)**: Uses slow tectonic latent
+   ``z_slow`` to decide capital ``seismic_retrofit`` vs. ``minor_repair`` vs. ``noop``
+   and sets the operational tail-risk subgoal ``r_bar_op`` passed top-down to the
+   Meso controller.
+3. **Meso Operational Controller (1-7 Day Sequence Mode)**: Uses fast undeclustered
+   sequence latent ``z_fast`` to compute the **two-stage Value of Information (VoI)**
+   of ``inspect_shm_ndt`` / ``inspect_visual`` (inspect first, then conditionally
+   close/repair if posterior belief reveals severe damage) vs. immediate
+   ``temporary_closure``, ``minor_repair``, or ``noop`` under the hard constraint
+   ``CVaR_alpha[W_{t:t+Delta} | b_t, a] <= r_bar_op``.
+4. **Decentralized Multi-Site Portfolio Coordinator (``DDMAC`` Lagrangian Dual)**:
+   Allocates a finite emergency inspection/closure budget across the 10-site
+   California portfolio during mainshock-aftershock crises.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+
+import numpy as np
+
+from cvar_psha.core.scoring import fissler_ziegel_score
+from cvar_psha.envs.asset_pomdp import (
+    ACTION_NAME_TO_ID,
+    ACTIONS,
+    ParticleBeliefState,
+    PortfolioSiteSpec,
+    apply_physical_action,
+)
+from cvar_psha.eq_jepa.l2_generator import LatentL2Generator, hypocentral_distance_km
+from cvar_psha.eq_jepa.l3_multifidelity import AssetCapacityState, MultiFidelityL3
+
+
+@dataclass
+class HJEPAMPCConfig:
+    alpha: float = 0.99
+    macro_cvar_cap: float = 0.28       # Annual acceptable CVaR_0.99 cap
+    meso_cvar_cap: float = 0.08        # 7-day operational acceptable CVaR_0.99 cap
+    dual_penalty_lambda: float = 6.0   # Augmented-Lagrangian safety violation weight
+    n_scenario_samples: int = 320
+    n_belief_quad: int = 5             # Quantile particles from b(theta_a) for belief expectation
+    n_voi_quad: int = 5                # Gauss-Hermite observation nodes for two-stage VoI
+
+
+def compound_poisson_window_cvar(
+    event_losses: np.ndarray,
+    event_weights: np.ndarray,
+    expected_window_events: float,
+    alpha: float = 0.99,
+    n_grid: int = 1001,
+    r_disp: float | None = None,
+) -> dict[str, float]:
+    """Exact VaR & CVaR of window peak loss ``W = max_{j=1..N} Y_j``.
+
+    Supports both Poisson ``N ~ Poisson(Lambda)`` (``r_disp=None`` or ``r -> inf``,
+    ``F_W(y) = exp(-Lambda * P(Y > y))``) and endogenous Negative-Binomial /
+    Gamma-Poisson cascades ``N ~ NB(Lambda, r(z_t))`` where marginalizing the
+    latent Gamma intensity yields ``F_W(y) = (1 + Lambda * P(Y > y) / r)^(-r)``.
+    """
+    lam = max(float(expected_window_events), 0.0)
+    if lam <= 1e-12 or event_losses.size == 0:
+        return {"mean_loss": 0.0, "var_alpha": 0.0, "cvar_alpha": 0.0, "prob_collapse": 0.0}
+
+    y = np.asarray(event_losses, dtype=np.float64)
+    w = np.maximum(np.asarray(event_weights, dtype=np.float64), 0.0)
+    w_sum = float(w.sum())
+    if w_sum <= 0.0:
+        return {"mean_loss": 0.0, "var_alpha": 0.0, "cvar_alpha": 0.0, "prob_collapse": 0.0}
+
+    grid = np.linspace(0.0, 1.0, n_grid)
+    # P(Y_single > g) for each grid point g
+    p_exc_single = np.sum(w[:, None] * (y[:, None] > grid[None, :]), axis=0) / w_sum
+    if r_disp is not None and r_disp > 0.0:
+        r_val = float(r_disp)
+        surv_w = 1.0 - np.power(1.0 + (lam * p_exc_single) / r_val, -r_val)
+    else:
+        surv_w = 1.0 - np.exp(-lam * p_exc_single)  # P(W > g)
+    cdf_w = 1.0 - surv_w
+
+    # Mean of W in [0, 1] is int_0^1 P(W > g) dg
+    dg = 1.0 / (n_grid - 1)
+    mean_w = float(np.trapezoid(surv_w, grid))
+
+    # VaR_alpha: inf { g : F_W(g) >= alpha } <=> P(W > g) <= 1 - alpha
+    idx_var = int(np.searchsorted(cdf_w, alpha, side="left"))
+    if idx_var >= n_grid:
+        var_w = 1.0
+        cvar_w = 1.0
+    else:
+        var_w = float(grid[idx_var])
+        # Rockafellar-Uryasev identity: CVaR_alpha(W) = var_w + (1/(1-alpha)) * int_{var_w}^1 P(W > g) dg
+        tail_integral = float(np.trapezoid(surv_w[idx_var:], grid[idx_var:]))
+        cvar_w = float(min(1.0, var_w + tail_integral / (1.0 - alpha)))
+
+    p_coll_single = float(np.sum(w * (y >= 0.999)) / w_sum)
+    if r_disp is not None and r_disp > 0.0:
+        p_coll_w = 1.0 - math.pow(1.0 + (lam * p_coll_single) / float(r_disp), -float(r_disp))
+    else:
+        p_coll_w = 1.0 - math.exp(-lam * p_coll_single)
+
+    return {
+        "mean_loss": mean_w,
+        "var_alpha": var_w,
+        "cvar_alpha": cvar_w,
+        "prob_collapse": p_coll_w,
+        "fz_score": fissler_ziegel_score(var_w, cvar_w, np.array([mean_w]), alpha=alpha),
+    }
+
+
+class HazardScenarioCache:
+    """Pre-sampled importance-tilted ground-motion ensemble for fast MPC belief evaluation."""
+
+    def __init__(
+        self,
+        sa_g: np.ndarray,
+        z_gm: np.ndarray,
+        weights: np.ndarray,
+        expected_count: float,
+        r_disp: float | None = None,
+    ):
+        self.sa_g = sa_g
+        self.z_gm = z_gm
+        self.weights = weights
+        self.expected_count = expected_count
+        self.r_disp = r_disp
+
+    @classmethod
+    def from_l0_l2(
+        cls,
+        pp_head,
+        pp_params: dict,
+        l2_gen: LatentL2Generator,
+        site_lat: float,
+        site_lon: float,
+        n_draws: int = 320,
+        seed: int = 0,
+        use_nb_window: bool = False,
+        vs30: float | None = None,
+    ) -> "HazardScenarioCache":
+        rng = np.random.default_rng(seed)
+        scen = pp_head.sample_scenarios(
+            pp_params,
+            batch_idx=0,
+            n_draws=n_draws,
+            rng=rng,
+            mag_tilt=0.80,
+            min_engineering_mag=4.5,
+            site_lat=site_lat,
+            site_lon=site_lon,
+            local_radius_km=120.0,
+            spatial_temp=0.85,
+        )
+        _, r_hyp = hypocentral_distance_km(site_lat, site_lon, scen["lat"], scen["lon"], scen["depth_km"])
+
+        # Defensive-mixture epsilon + waveform shape tilt
+        def_eps = 0.15
+        is_def = rng.random(n_draws) < def_eps
+        d_eps = 1.15
+        eps = rng.standard_normal(n_draws) + np.where(is_def, 0.0, d_eps)
+        q_over_p = (1.0 - def_eps) * np.exp(d_eps * (eps - 0.5 * d_eps)) + def_eps
+        iw = scen["iw_scenario"] / np.maximum(q_over_p, 1e-30)
+
+        z_gm = rng.standard_normal((n_draws, l2_gen.cfg.k_gm))
+        spec = l2_gen.generate_spectra(scen["mag"], r_hyp, eps, z_gm, vs30=vs30)
+        r_val = float(pp_params["r_disp"][0].detach().cpu()) if (use_nb_window and "r_disp" in pp_params) else None
+        return cls(
+            sa_g=spec["sa_g"],
+            z_gm=z_gm,
+            weights=iw,
+            expected_count=scen["expected_count"],
+            r_disp=r_val,
+        )
+
+    @classmethod
+    def from_catastrophic_rupture(
+        cls,
+        l2_gen: LatentL2Generator,
+        mag_range: tuple[float, float] = (7.2, 7.8),
+        r_epi_range_km: tuple[float, float] = (3.0, 18.0),
+        depth_km: float = 8.0,
+        vs30: float = 240.0,
+        expected_count: float = 1.0,
+        n_draws: int = 320,
+        seed: int = 0,
+    ) -> "HazardScenarioCache":
+        """Construct a near-fault soft-soil catastrophic rupture ensemble for action stress testing."""
+        rng = np.random.default_rng(seed)
+        mags = rng.uniform(mag_range[0], mag_range[1], size=n_draws)
+        r_epi = rng.uniform(r_epi_range_km[0], r_epi_range_km[1], size=n_draws)
+        r_hyp = np.hypot(r_epi, depth_km)
+
+        def_eps = 0.15
+        is_def = rng.random(n_draws) < def_eps
+        d_eps = 0.85
+        eps = rng.standard_normal(n_draws) + np.where(is_def, 0.0, d_eps)
+        q_over_p = (1.0 - def_eps) * np.exp(d_eps * (eps - 0.5 * d_eps)) + def_eps
+        iw = 1.0 / np.maximum(q_over_p, 1e-30)
+
+        z_gm = rng.standard_normal((n_draws, l2_gen.cfg.k_gm))
+        spec = l2_gen.generate_spectra(mags, r_hyp, eps, z_gm, vs30=vs30)
+        return cls(
+            sa_g=spec["sa_g"],
+            z_gm=z_gm,
+            weights=iw,
+            expected_count=float(expected_count),
+            r_disp=None,
+        )
+
+
+class TwoTimescaleHJEPAMPC:
+    """Hierarchical Constrained Latent MPC over ``(z_eq, b(theta_a))``."""
+
+    def __init__(self, l2_gen: LatentL2Generator, l3_eval: MultiFidelityL3, cfg: HJEPAMPCConfig | None = None):
+        self.l2_gen = l2_gen
+        self.l3_eval = l3_eval
+        self.cfg = cfg or HJEPAMPCConfig()
+
+    def evaluate_belief_risk(
+        self,
+        belief: ParticleBeliefState,
+        action_id: int,
+        hazard_cache: HazardScenarioCache,
+    ) -> dict[str, float]:
+        """Integrate single-event losses across belief quantiles of ``b(theta_a)`` after ``action_id``."""
+        w_p = belief.weights / belief.weights.sum()
+        damages = np.array([p.damage for p in belief.particles])
+        order = np.argsort(damages)
+
+        # Stratified quantile representatives of the particle belief
+        q_pts = np.linspace(0.1, 0.9, self.cfg.n_belief_quad)
+        cdf = np.cumsum(w_p[order])
+        rep_indices = [int(order[min(np.searchsorted(cdf, q), len(order) - 1)]) for q in q_pts]
+
+        losses_all = []
+        weights_all = []
+        q_weight = 1.0 / len(rep_indices)
+        for r_idx in rep_indices:
+            st_post = apply_physical_action(belief.particles[r_idx], action_id)
+            res_lf = self.l3_eval.evaluate(hazard_cache.sa_g, st_post, fidelity=0)
+            losses_all.append(res_lf["loss"])
+            weights_all.append(hazard_cache.weights * q_weight)
+
+        y_comb = np.concatenate(losses_all)
+        w_comb = np.concatenate(weights_all)
+        risk = compound_poisson_window_cvar(
+            y_comb, w_comb, hazard_cache.expected_count, alpha=self.cfg.alpha, r_disp=hazard_cache.r_disp
+        )
+        direct_cost = ACTIONS[action_id].direct_cost
+        risk["direct_cost"] = direct_cost
+        risk["expected_total_cost"] = direct_cost + risk["mean_loss"]
+        return risk
+
+    def _penalized_objective(self, expected_total_cost: float, cvar_val: float, cvar_cap: float) -> float:
+        violation = max(0.0, cvar_val - cvar_cap)
+        return expected_total_cost + self.cfg.dual_penalty_lambda * (violation + 2.0 * violation ** 2)
+
+    def plan_macro_annual(
+        self,
+        belief: ParticleBeliefState,
+        annual_hazard_cache: HazardScenarioCache,
+    ) -> dict:
+        """Upper-level H-JEPA Planner: annual capital maintenance + subgoal generation."""
+        candidates = [
+            ACTION_NAME_TO_ID["noop"],
+            ACTION_NAME_TO_ID["minor_repair"],
+            ACTION_NAME_TO_ID["seismic_retrofit"],
+        ]
+        evals = {}
+        best_a = candidates[0]
+        best_obj = float("inf")
+        for a in candidates:
+            r = self.evaluate_belief_risk(belief, a, annual_hazard_cache)
+            obj = self._penalized_objective(r["expected_total_cost"], r["cvar_alpha"], self.cfg.macro_cvar_cap)
+            r["objective"] = obj
+            evals[ACTIONS[a].name] = r
+            if obj < best_obj:
+                best_obj = obj
+                best_a = a
+
+        # Top-down H-JEPA subgoal: tighten 7-day operational cap if residual annual CVaR is elevated
+        post_cvar = evals[ACTIONS[best_a].name]["cvar_alpha"]
+        subgoal_meso_cap = float(
+            np.clip(self.cfg.meso_cvar_cap * (1.0 - 0.35 * (post_cvar / max(self.cfg.macro_cvar_cap, 1e-4))), 0.05, 0.18)
+        )
+        return {
+            "recommended_macro_action_id": best_a,
+            "recommended_macro_action": ACTIONS[best_a].name,
+            "subgoal_meso_cvar_cap": subgoal_meso_cap,
+            "evaluations": evals,
+        }
+
+    def compute_inspection_voi(
+        self,
+        belief: ParticleBeliefState,
+        inspect_action_id: int,
+        hazard_cache: HazardScenarioCache,
+        cvar_cap: float,
+    ) -> dict[str, float]:
+        """Compute exact preposterior two-stage Value of Information (VoI) of an inspection.
+
+        Compares:
+          - Prior best non-inspection action ``min_{a in {noop, close, repair, retrofit}} J(b, a)``
+          - Preposterior expected objective ``c_insp + E_o[ min_{a'} J(b_post(o), a') ]``
+            integrated over Gauss-Hermite quadrature of ``o ~ p(o | b)``.
+        """
+        follow_actions = [
+            ACTION_NAME_TO_ID["noop"],
+            ACTION_NAME_TO_ID["temporary_closure"],
+            ACTION_NAME_TO_ID["minor_repair"],
+            ACTION_NAME_TO_ID["seismic_retrofit"],
+        ]
+        prior_objs = {}
+        for a in follow_actions:
+            r = self.evaluate_belief_risk(belief, a, hazard_cache)
+            prior_objs[a] = self._penalized_objective(r["expected_total_cost"], r["cvar_alpha"], cvar_cap)
+        best_prior_obj = min(prior_objs.values())
+
+        obs_sigma = ACTIONS[inspect_action_id].obs_sigma
+        assert obs_sigma is not None
+        mu_d, sd_d = belief.damage_mean_and_std()
+        pred_obs_sd = math.hypot(sd_d, obs_sigma)
+
+        gh_x, gh_w = np.polynomial.hermite.hermgauss(self.cfg.n_voi_quad)
+        gh_w = gh_w / math.sqrt(math.pi)
+        obs_nodes = np.clip(mu_d + math.sqrt(2.0) * pred_obs_sd * gh_x, 0.0, 0.96)
+
+        exp_post_obj = 0.0
+        exp_post_cvar = 0.0
+        switch_prob = 0.0
+        best_prior_a = min(prior_objs, key=prior_objs.get)
+
+        for o_val, w_node in zip(obs_nodes, gh_w):
+            b_post = belief.copy()
+            b_post.assimilate_inspection(float(o_val), obs_sigma)
+            node_best_obj = float("inf")
+            node_best_cvar = 1.0
+            node_best_a = best_prior_a
+            for a in follow_actions:
+                r_post = self.evaluate_belief_risk(b_post, a, hazard_cache)
+                obj_post = self._penalized_objective(r_post["expected_total_cost"], r_post["cvar_alpha"], cvar_cap)
+                if obj_post < node_best_obj:
+                    node_best_obj = obj_post
+                    node_best_cvar = r_post["cvar_alpha"]
+                    node_best_a = a
+            exp_post_obj += float(w_node) * node_best_obj
+            exp_post_cvar += float(w_node) * node_best_cvar
+            if node_best_a != best_prior_a:
+                switch_prob += float(w_node)
+
+        insp_cost = ACTIONS[inspect_action_id].direct_cost
+        total_with_insp = insp_cost + exp_post_obj
+        net_voi = best_prior_obj - total_with_insp  # > 0 means inspection strictly improves expected objective!
+        gross_voi = best_prior_obj - exp_post_obj
+
+        return {
+            "gross_voi": float(max(0.0, gross_voi)),
+            "net_voi": float(net_voi),
+            "expected_objective_with_inspection": float(total_with_insp),
+            "expected_post_cvar": float(exp_post_cvar),
+            "decision_switch_prob": float(switch_prob),
+            "prior_best_action": ACTIONS[best_prior_a].name,
+        }
+
+    def plan_meso_operational(
+        self,
+        belief: ParticleBeliefState,
+        meso_hazard_cache: HazardScenarioCache,
+        cvar_cap: float | None = None,
+    ) -> dict:
+        """Lower-level 1-7 day H-JEPA Operational MPC (closures, VoI inspections, repairs)."""
+        cap = self.cfg.meso_cvar_cap if cvar_cap is None else float(cvar_cap)
+        direct_candidates = [
+            ACTION_NAME_TO_ID["noop"],
+            ACTION_NAME_TO_ID["temporary_closure"],
+            ACTION_NAME_TO_ID["minor_repair"],
+            ACTION_NAME_TO_ID["seismic_retrofit"],
+        ]
+        table: dict[str, dict] = {}
+        best_name = "noop"
+        best_action_id = 0
+        best_obj = float("inf")
+
+        for a in direct_candidates:
+            r = self.evaluate_belief_risk(belief, a, meso_hazard_cache)
+            obj = self._penalized_objective(r["expected_total_cost"], r["cvar_alpha"], cap)
+            r["objective"] = obj
+            table[ACTIONS[a].name] = r
+            if obj < best_obj:
+                best_obj = obj
+                best_name = ACTIONS[a].name
+                best_action_id = a
+
+        # Evaluate epistemic physical actions (two-stage inspect -> act)
+        for insp_id in (ACTION_NAME_TO_ID["inspect_visual"], ACTION_NAME_TO_ID["inspect_shm_ndt"]):
+            voi_res = self.compute_inspection_voi(belief, insp_id, meso_hazard_cache, cap)
+            name = ACTIONS[insp_id].name
+            table[name] = {
+                "direct_cost": ACTIONS[insp_id].direct_cost,
+                "cvar_alpha": voi_res["expected_post_cvar"],
+                "objective": voi_res["expected_objective_with_inspection"],
+                "gross_voi": voi_res["gross_voi"],
+                "net_voi": voi_res["net_voi"],
+                "decision_switch_prob": voi_res["decision_switch_prob"],
+            }
+            if voi_res["expected_objective_with_inspection"] < best_obj:
+                best_obj = voi_res["expected_objective_with_inspection"]
+                best_name = name
+                best_action_id = insp_id
+
+        return {
+            "selected_action_id": best_action_id,
+            "selected_action": best_name,
+            "selected_objective": best_obj,
+            "cvar_cap": cap,
+            "candidates": table,
+        }
+
+    def compare_all_actions(
+        self,
+        belief: ParticleBeliefState,
+        hazard_cache: HazardScenarioCache,
+        cvar_cap: float | None = None,
+    ) -> dict[str, dict[str, float]]:
+        """Evaluate all 6 physical/epistemic actions plus expected structural EDPs."""
+        cap = self.cfg.meso_cvar_cap if cvar_cap is None else float(cvar_cap)
+        plan = self.plan_meso_operational(belief, hazard_cache, cvar_cap=cap)
+        w_n = hazard_cache.weights / max(float(hazard_cache.weights.sum()), 1e-12)
+        mean_st = belief.mean_state()
+
+        out: dict[str, dict[str, float]] = {}
+        for act_id, spec in ACTIONS.items():
+            row = dict(plan["candidates"][spec.name])
+            if act_id in (ACTION_NAME_TO_ID["inspect_visual"], ACTION_NAME_TO_ID["inspect_shm_ndt"]):
+                # Inspection itself does not alter physical capacity; report EDPs of the physical asset
+                # (or its expected follow-up action when decision_switch_prob == 0).
+                st_post = apply_physical_action(mean_st, act_id)
+            else:
+                st_post = apply_physical_action(mean_st, act_id)
+            edp = self.l3_eval.evaluate(hazard_cache.sa_g, st_post, fidelity=0)
+            row["mean_max_idr"] = float(np.sum(w_n * edp["max_idr"]))
+            row["mean_base_shear_ratio"] = float(np.sum(w_n * edp["base_shear_ratio"]))
+            row["mean_pfa_g"] = float(np.sum(w_n * edp["peak_floor_accel_g"]))
+            out[spec.name] = row
+        out["_selected"] = {"action": plan["selected_action"], "cvar_cap": cap}  # type: ignore[assignment]
+        return out
+
+    def coordinate_portfolio_ddmac(
+        self,
+        sites: list[PortfolioSiteSpec],
+        site_beliefs: list[ParticleBeliefState],
+        pp_head,
+        pp_params: dict,
+        max_emergency_budget: float = 0.08,
+        cvar_cap_per_site: float = 0.12,
+        seed: int = 0,
+    ) -> dict:
+        """Decentralized portfolio action allocation via Lagrangian dual coordination (DDMAC pattern)."""
+        site_plans = []
+        for idx, (site, bel) in enumerate(zip(sites, site_beliefs)):
+            cache = HazardScenarioCache.from_l0_l2(
+                pp_head,
+                pp_params,
+                self.l2_gen,
+                site_lat=site.lat,
+                site_lon=site.lon,
+                n_draws=200,
+                seed=seed + idx,
+                vs30=site.vs30_mps,
+            )
+            plan = self.plan_meso_operational(bel, cache, cvar_cap=cvar_cap_per_site)
+            noop_obj = plan["candidates"]["noop"]["objective"] * site.importance_weight
+            gains = []
+            for act_id, spec in ACTIONS.items():
+                cand_obj = plan["candidates"][spec.name]["objective"] * site.importance_weight
+                gains.append((act_id, spec.direct_cost, noop_obj - cand_obj, plan["candidates"][spec.name]["cvar_alpha"]))
+            site_plans.append({"site": site.name, "gains": gains, "noop_cvar": plan["candidates"]["noop"]["cvar_alpha"]})
+
+        # Dual ascent on shared budget constraint sum_s cost(a_s) <= max_emergency_budget
+        lam_dual = 0.0
+        lr_dual = 5.0
+        chosen = [0] * len(sites)
+        for _ in range(80):
+            total_spend = 0.0
+            for s_i, sp in enumerate(site_plans):
+                best_a = 0
+                best_val = -1e18
+                for act_id, cost, net_gain, _ in sp["gains"]:
+                    val = net_gain - lam_dual * cost
+                    if val > best_val:
+                        best_val = val
+                        best_a = act_id
+                chosen[s_i] = best_a
+                total_spend += ACTIONS[best_a].direct_cost
+            if total_spend <= max_emergency_budget + 1e-9 and lam_dual == 0.0:
+                break
+            lam_dual = max(0.0, lam_dual + lr_dual * (total_spend - max_emergency_budget))
+
+        # Hard feasibility projection if discrete action costs still exceed budget
+        total_spend = sum(ACTIONS[a].direct_cost for a in chosen)
+        while total_spend > max_emergency_budget + 1e-9:
+            best_step = None
+            best_ratio = float("inf")
+            for s_i, a_cur in enumerate(chosen):
+                c_cur = ACTIONS[a_cur].direct_cost
+                if c_cur <= 0.0:
+                    continue
+                g_cur = next(g for a, _, g, _ in site_plans[s_i]["gains"] if a == a_cur)
+                for a_alt, c_alt, g_alt, _ in site_plans[s_i]["gains"]:
+                    if c_alt < c_cur - 1e-9:
+                        ratio = max(0.0, g_cur - g_alt) / (c_cur - c_alt)
+                        if ratio < best_ratio:
+                            best_ratio = ratio
+                            best_step = (s_i, a_alt)
+            if best_step is None:
+                break
+            chosen[best_step[0]] = best_step[1]
+            total_spend = sum(ACTIONS[a].direct_cost for a in chosen)
+
+        allocations = []
+        spend = 0.0
+        for s_i, (site, act_id) in enumerate(zip(sites, chosen)):
+            c_after = next(cv for a, _, _, cv in site_plans[s_i]["gains"] if a == act_id)
+            spend += ACTIONS[act_id].direct_cost
+            allocations.append(
+                {
+                    "site": site.name,
+                    "action": ACTIONS[act_id].name,
+                    "cost": ACTIONS[act_id].direct_cost,
+                    "noop_cvar": site_plans[s_i]["noop_cvar"],
+                    "post_action_cvar": c_after,
+                }
+            )
+        return {
+            "total_budget": max_emergency_budget,
+            "total_spend": spend,
+            "dual_multiplier": lam_dual,
+            "allocations": allocations,
+        }

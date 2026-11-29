@@ -23,7 +23,7 @@ phase1_l0:
   n_components: 40
 
 phase2_l2_l3:
-  k_gm: 10
+  k_gm: 14
   n_calib: 320
   calib_epochs: 180
   high_fidelity_level: 2

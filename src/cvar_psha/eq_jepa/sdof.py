@@ -80,6 +80,13 @@ def sdof_max_ductility(
     a1 = 1 / dt**2 + c / (2 * dt)
     a2 = 2 / dt**2
     a3 = 1 / dt**2 - c / (2 * dt)
+    if elastic and mu_coll >= 1e5 and accel.shape[1] > 1 and np.ndim(a1) == 0 and np.ndim(uy) == 0:
+        from scipy.signal import lfilter
+
+        # Exact 2nd-order central-difference recurrence: u_next[k] = (-accel[k] + (a2 - k0)*u_next[k-1] - a3*u_next[k-2]) / a1
+        u_traj = lfilter([-1.0 / a1], [1.0, -(a2 - k0) / a1, a3 / a1], accel, axis=1)
+        return np.max(np.abs(u_traj), axis=1) / uy
+
     umax = np.zeros(N)
     dead = np.zeros(N, dtype=bool)
 

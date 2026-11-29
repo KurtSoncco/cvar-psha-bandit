@@ -406,6 +406,11 @@ def render_all(out_dir: Path) -> list[Path]:
         ("att_y_damaged", "#c0392b", "--", "L3 Severe Hidden Damage (D = 0.50)"),
         ("att_y_retrofit", "#27ae60", "-", "L5 Seismic Retrofit Action (Tail Eliminated)"),
     ]
+    if "att_y_ff" in arr:
+        curves_att.insert(
+            2,
+            ("att_y_ff", "#e74c3c", "-", "L1/L2 3D Finite-Fault R_rup/R_JB (+Hanging Wall)"),
+        )
     for k_c, col_c, ls_c, lb_c in curves_att:
         cc = _weighted_ccdf(arr[k_c], w_att, yg2)
         ax.semilogy(yg2, np.maximum(cc, 1e-5), linestyle=ls_c, color=col_c, linewidth=1.9, label=lb_c)
@@ -566,7 +571,7 @@ def render_all(out_dir: Path) -> list[Path]:
         f"- **Endogenous State-Dependent Dispersion `r(z_t) = softplus(W_r z_t)` (G01)**: Replaces scalar `r = {s_l0['fitted_nb_dispersion_r']:.2f}` (`KS p = {s_l0.get('pit_ks_pvalue_scalar_hjepa_nb', 0.0):.4f}`) with pre-2019 out-of-fold calibrated state-dependent dispersion (`r_quiet_med = {s_l0.get('endogenous_nb_r_quiet_median', 0.0):.2f}` vs. `r_active_med = {s_l0.get('endogenous_nb_r_active_median', 0.0):.2f}`, range `[{s_l0.get('endogenous_nb_r_min', 0.0):.2f}, {s_l0.get('endogenous_nb_r_max', 0.0):.2f}]`), achieving prospective 2019–2024 **PIT KS `p = {s_l0['pit_ks_pvalue_conditional_hjepa_nb']:.4f}`** (`>= 0.05`).",
         f"- **Clustered Hawkes/ETAS CSEP S-Test Null (G05)**: Upgrades conditionally i.i.d. multinomial draws (`{s_l0.get('csep_iid_s_test_anisotropic_ref', 0.0):.1%}` pass rate) to daughter-swarm rollouts calibrated strictly on 2006–2018 declustered immigrant rate (`lambda_imm = {s_l0.get('calibrated_train_immigrant_rate_7d', 4.10):.2f} / 7d`), achieving **`{s_l0['csep_one_sided_s_test_anisotropic']:.1%}` pass rate** (`>= 80%`) while preserving **`{s_l0['ll_gain_anisotropic_vs_isotropic_nats_per_ev']:+.3f} nats/ev`** anisotropic spatial gain over the isotropic ablation.",
         "",
-        "## 3. Layer-by-Layer CVaR_0.99 Attribution (11 Controlled Levers)",
+        f"## 3. Layer-by-Layer CVaR_0.99 Attribution ({len(levers)} Controlled Levers)",
         "",
         "| Layer | Physical / Agentic Lever | Baseline `CVaR_0.99` | Perturbed `CVaR_0.99` | Relative Effect |",
         "|---|---|---|---|---|",

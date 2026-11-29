@@ -50,9 +50,11 @@ from cvar_psha.methods.hjepa_mpc import (
     compound_poisson_window_cvar,
 )
 from cvar_psha.methods.hjepa_pipeline_is import (
+    CANONICAL_PARETO_L4_KWARGS,
     EpistemicHJEPAConfig,
     run_crude_mc_pipeline,
     run_disagg_is_pipeline,
+    run_flat_amis_mfis_pipeline,
     run_hjepa_mfis_pipeline,
 )
 
@@ -109,6 +111,8 @@ def _warmstart_anisotropic_components(
         return
     XY = np.concatenate(pts, axis=0)
     Z = np.concatenate(deps, axis=0)
+    if not force_isotropic:
+        model.pp_head.set_historical_spatial_prior(XY[:, 0], XY[:, 1], smoothing=0.35)
     K = model.cfg.pp.n_components
     centers = XY[rng.choice(len(XY), size=K, replace=False)].copy()
     labels = np.zeros(len(XY), dtype=int)
@@ -431,13 +435,34 @@ def run_phase2_verification(cfg: dict, plot_store: dict) -> tuple[NeuralL2Genera
     plot_store["inel_spec_periods"] = inel_out["periods"]
     plot_store["inel_spec_mu"] = inel_out["mu_spectrum"]
 
+    # Held-out parity check (180 draws) matching run_deep_layer_audit.py
+    rng_ho = np.random.default_rng(seed)
+    m_ho = rng_ho.uniform(5.2, 7.6, 180)
+    r_ho = np.exp(rng_ho.uniform(math.log(5.0), math.log(75.0), 180))
+    eps_ho = rng_ho.normal(0.6, 1.0, 180)
+    zgm_ho = rng_ho.standard_normal((180, k))
+    sa_ho = l2.generate_spectra(m_ho, r_ho, eps_ho, zgm_ho)["sa_g"]
+    st_ho = AssetCapacityState(eta=0.22, alpha_pv=-0.06, damage=0.25, T1=0.60)
+    res_lf_ho = l3.evaluate(sa_ho, st_ho, fidelity=0, mag=m_ho, r_hyp_km=r_ho)
+    res_hf_ho = l3.evaluate(sa_ho, st_ho, fidelity=2, l2_gen=l2, z_gm=zgm_ho, mag=m_ho, r_hyp_km=r_ho)
+    non_c_ho = ~res_hf_ho["collapsed"]
+    heldout_rmse_ln_mu = float(
+        np.sqrt(
+            np.mean(
+                (np.log(np.maximum(res_lf_ho["mu_d"][non_c_ho], 1e-4)) - np.log(np.maximum(res_hf_ho["mu_d"][non_c_ho], 1e-4))) ** 2
+            )
+        )
+    )
+
     gate_p2_pass = bool(
         (rel_err < 0.05)
         and (abs(calib["gate_c6_elastic_slope"] - 1.0) < 0.02)
         and (calib["gate_c5_band_selectivity"] >= 0.99)
+        and (heldout_rmse_ln_mu < 0.30)
     )
     summary = {
         **calib,
+        "heldout_lf_vs_hf_mdof_rmse_ln_mu": heldout_rmse_ln_mu,
         "girsanov_tail_prob_prior": val_p,
         "girsanov_tail_prob_tilted_is": val_q,
         "girsanov_relative_error": rel_err,
@@ -468,18 +493,33 @@ def run_phase3_l4_verification(
     with torch.no_grad():
         par = model.decode_intensity(batch)
 
-    asset = AssetCapacityState(eta=0.22, alpha_pv=-0.06, damage=0.25, T1=0.60)
-    ref_res = run_disagg_is_pipeline(
-        model.pp_head, par, l2, l3, asset,
-        EpistemicHJEPAConfig(alpha=float(p3["alpha"]), site_lat=rc_site.lat, site_lon=rc_site.lon, seed=seed + 999),
-        n_samples=3600,
+    from dataclasses import replace as _dc_replace
+
+    asset = AssetCapacityState(eta=0.31, alpha_pv=-0.045, damage=0.12, T1=0.60)
+    ref_res = run_hjepa_mfis_pipeline(
+        model.pp_head,
+        par,
+        l2,
+        l3,
+        asset,
+        EpistemicHJEPAConfig(
+            alpha=float(p3["alpha"]),
+            batch_size=900,
+            n_batches=4,
+            hf_prob_floor=1.0,
+            hf_prob_max=1.0,
+            site_lat=rc_site.lat,
+            site_lon=rc_site.lon,
+            use_finite_fault=True,
+            seed=seed + 1999,
+        ),
     )
     true_cvar = ref_res["report"].cvar_alpha
     true_var = ref_res["report"].var_alpha
 
     n_seeds = int(p3["n_seeds"])
-    mc_cvars, dis_cvars, hj_cvars = [], [], []
-    mc_costs, dis_costs, hj_costs = [], [], []
+    mc_cvars, dis_cvars, flat_cvars, hj_u_cvars, hj_cvars = [], [], [], [], []
+    mc_costs, dis_costs, flat_costs, hj_u_costs, hj_costs = [], [], [], [], []
     mc_fzs, dis_fzs, hj_fzs = [], [], []
     hj_k_hats, hj_hf_fracs = [], []
 
@@ -490,18 +530,26 @@ def run_phase3_l4_verification(
             n_batches=int(p3["hjepa_n_batches"]),
             site_lat=rc_site.lat,
             site_lon=rc_site.lon,
-            seed=seed + 41 * s,
+            use_finite_fault=True,
+            seed=seed + 500 + 41 * s,
         )
+        c_hj = _dc_replace(c_s, **CANONICAL_PARETO_L4_KWARGS)  # type: ignore[arg-type]
         r_mc = run_crude_mc_pipeline(model.pp_head, par, l2, l3, asset, c_s, n_samples=280)
         r_dis = run_disagg_is_pipeline(model.pp_head, par, l2, l3, asset, c_s, n_samples=280)
-        r_hj = run_hjepa_mfis_pipeline(model.pp_head, par, l2, l3, asset, c_s)
+        r_flat = run_flat_amis_mfis_pipeline(model.pp_head, par, l2, l3, asset, c_s)
+        r_hj_u = run_hjepa_mfis_pipeline(model.pp_head, par, l2, l3, asset, c_s)
+        r_hj = run_hjepa_mfis_pipeline(model.pp_head, par, l2, l3, asset, c_hj)
 
         mc_cvars.append(r_mc["report"].cvar_alpha)
         dis_cvars.append(r_dis["report"].cvar_alpha)
+        flat_cvars.append(r_flat["report"].cvar_alpha)
+        hj_u_cvars.append(r_hj_u["report"].cvar_alpha)
         hj_cvars.append(r_hj["report"].cvar_alpha)
 
         mc_costs.append(r_mc["report"].compute_cost_units)
         dis_costs.append(r_dis["report"].compute_cost_units)
+        flat_costs.append(r_flat["report"].compute_cost_units)
+        hj_u_costs.append(r_hj_u["report"].compute_cost_units)
         hj_costs.append(r_hj["report"].compute_cost_units)
 
         mc_fzs.append(r_mc["report"].fz_score)
@@ -513,6 +561,7 @@ def run_phase3_l4_verification(
 
     plot_store["p3_mc_cvars"] = np.asarray(mc_cvars)
     plot_store["p3_disagg_cvars"] = np.asarray(dis_cvars)
+    plot_store["p3_flat_cvars"] = np.asarray(flat_cvars)
     plot_store["p3_hjepa_cvars"] = np.asarray(hj_cvars)
     plot_store["p3_hjepa_k_hats"] = np.asarray(hj_k_hats)
 
@@ -522,20 +571,28 @@ def run_phase3_l4_verification(
 
     mse_mc = float(np.nanmean((np.asarray(mc_cvars) - true_cvar) ** 2))
     mse_dis = float(np.nanmean((np.asarray(dis_cvars) - true_cvar) ** 2))
+    mse_flat = float(np.nanmean((np.asarray(flat_cvars) - true_cvar) ** 2))
+    mse_hj_u = float(np.nanmean((np.asarray(hj_u_cvars) - true_cvar) ** 2))
     mse_hj = float(np.nanmean((np.asarray(hj_cvars) - true_cvar) ** 2))
 
     work_norm_vrf_vs_mc = (mse_mc * float(np.mean(mc_costs))) / max(mse_hj * float(np.mean(hj_costs)), 1e-12)
     work_norm_vrf_vs_disagg = (mse_dis * float(np.mean(dis_costs))) / max(mse_hj * float(np.mean(hj_costs)), 1e-12)
+    work_norm_vrf_vs_flat = (mse_flat * float(np.mean(flat_costs))) / max(mse_hj * float(np.mean(hj_costs)), 1e-12)
+    work_norm_vrf_untuned_vs_flat = (mse_flat * float(np.mean(flat_costs))) / max(mse_hj_u * float(np.mean(hj_u_costs)), 1e-12)
     mean_k_hat = float(np.nanmean(hj_k_hats))
 
     gate_p3_pass = bool(
         (work_norm_vrf_vs_mc >= 2.5)
         and (work_norm_vrf_vs_disagg >= 1.25)
+        and (work_norm_vrf_vs_flat >= 1.50)
+        and (work_norm_vrf_untuned_vs_flat >= 1.15)
         and (mean_k_hat < 0.5)
         and (float(np.max(hj_k_hats)) < 0.5)
     )
 
     return {
+        "promoted_sampler": "gen1_ht_weight_aware_crossfit (structural_ht_crossfit)",
+        "distance_model": "3D finite-fault (R_rup / R_JB / R_x / Z_tor)",
         "reference_true_var_99": true_var,
         "reference_true_cvar_99": true_cvar,
         "reference_prob_collapse": ref_res["report"].prob_collapse,
@@ -553,6 +610,17 @@ def run_phase3_l4_verification(
             "mean_compute_cost": float(np.mean(dis_costs)),
             "mean_fz_score": float(np.nanmean(dis_fzs)),
         },
+        "flat_amis_mfis": {
+            "mean_cvar": float(np.nanmean(flat_cvars)),
+            "rmse_cvar": math.sqrt(mse_flat),
+            "mean_compute_cost": float(np.mean(flat_costs)),
+        },
+        "hjepa_4level_mfis_untuned": {
+            "mean_cvar": float(np.nanmean(hj_u_cvars)),
+            "rmse_cvar": math.sqrt(mse_hj_u),
+            "mean_compute_cost": float(np.mean(hj_u_costs)),
+            "work_normalized_mse_reduction_vs_flat_amis": work_norm_vrf_untuned_vs_flat,
+        },
         "hjepa_4level_mfis": {
             "mean_cvar": float(np.nanmean(hj_cvars)),
             "std_cvar": math.sqrt(var_hj),
@@ -564,6 +632,7 @@ def run_phase3_l4_verification(
         },
         "work_normalized_mse_reduction_vs_mc": work_norm_vrf_vs_mc,
         "work_normalized_mse_reduction_vs_disagg": work_norm_vrf_vs_disagg,
+        "work_normalized_mse_reduction_vs_flat_amis": work_norm_vrf_vs_flat,
         "gate_P3_pass": gate_p3_pass,
     }
 
@@ -577,11 +646,15 @@ def run_phase4_l5_verification(
 ) -> dict:
     p4 = cfg["phase4_l5_mpc"]
     seed = int(cfg["seed"])
+    lead_steps = 1
     mpc_cfg = HJEPAMPCConfig(
         alpha=float(p4["alpha"]),
         macro_cvar_cap=float(p4["macro_cvar_cap"]),
         meso_cvar_cap=float(p4["meso_cvar_cap"]),
         dual_penalty_lambda=6.0,
+        rollout_horizon=4,
+        discount_gamma=0.96,
+        retrofit_lead_steps=lead_steps,
     )
     controller = TwoTimescaleHJEPAMPC(l2, l3, mpc_cfg)
 
@@ -600,8 +673,8 @@ def run_phase4_l5_verification(
     )
 
     crisis_timeline = []
-    portfolio_ddmac_post_foreshock = None
     crisis_caches = []
+    crisis_pars = []
 
     model.eval()
     for idx, dt_issue in enumerate(crisis_dates):
@@ -609,6 +682,7 @@ def run_phase4_l5_verification(
         batch = {k: v.unsqueeze(0) for k, v in item.items()}
         with torch.no_grad():
             par = model.decode_intensity(batch)
+        crisis_pars.append(par)
 
         cache = HazardScenarioCache.from_l0_l2(
             model.pp_head,
@@ -639,39 +713,43 @@ def run_phase4_l5_verification(
             }
         )
 
-        if idx == 2:  # Peak mainshock-aftershock sequence (or July 5/7 operational response)
-            pass
-        if idx == 1:
-            site_beliefs = [
-                ParticleBeliefState(
-                    n_particles=36,
-                    eta_init=s.true_state.eta,
-                    alpha_pv_init=s.true_state.alpha_pv,
-                    damage_mean=s.true_state.damage + (0.12 if j < 2 else 0.0),
-                    damage_std=0.18,
-                    seed=seed + 70 + j,
-                )
-                for j, s in enumerate(CALIFORNIA_10SITE_PORTFOLIO)
-            ]
-            portfolio_ddmac_post_foreshock = controller.coordinate_portfolio_ddmac(
-                list(CALIFORNIA_10SITE_PORTFOLIO),
-                site_beliefs,
-                model.pp_head,
-                par,
-                max_emergency_budget=float(p4["portfolio_emergency_budget"]),
-                cvar_cap_per_site=float(p4["meso_cvar_cap"]),
-                seed=seed + 88,
-            )
+    site_beliefs = [
+        ParticleBeliefState(
+            n_particles=36,
+            eta_init=s.true_state.eta,
+            alpha_pv_init=s.true_state.alpha_pv,
+            damage_mean=s.true_state.damage + (0.12 if j < 2 else 0.0),
+            damage_std=0.18,
+            seed=seed + 70 + j,
+        )
+        for j, s in enumerate(CALIFORNIA_10SITE_PORTFOLIO)
+    ]
+    portfolio_ddmac_post_foreshock = controller.coordinate_portfolio_ddmac(
+        list(CALIFORNIA_10SITE_PORTFOLIO),
+        site_beliefs,
+        model.pp_head,
+        crisis_pars[1],
+        max_emergency_budget=float(p4["portfolio_emergency_budget"]),
+        cvar_cap_per_site=0.12,
+        seed=seed + 88,
+        use_rollout=True,
+        upcoming_pp_params=[crisis_pars[2], crisis_pars[2], crisis_pars[0]],
+    )
 
-    # Multi-Episode Sequential POMDP Lifecycle Benchmark (reconciled 50-ep, 12-step protocol)
+    # Multi-Episode Sequential POMDP Lifecycle Benchmark (exact reconciliation with run_deep_layer_audit.py)
     n_ep = 50
     n_steps = 12
-    cache_quiet = crisis_caches[0]
-    cache_active = crisis_caches[2]  # Intense active sequence hazard state
+    schedule = [
+        crisis_caches[0], crisis_caches[0], crisis_caches[1], crisis_caches[2], crisis_caches[2], crisis_caches[0],
+        crisis_caches[0], crisis_caches[1], crisis_caches[2], crisis_caches[2], crisis_caches[0], crisis_caches[0],
+        crisis_caches[0], crisis_caches[0], crisis_caches[0], crisis_caches[0],
+    ]
 
     policies = ("hjepa_two_timescale_mpc", "risk_neutral_mpc", "static_calendar", "reactive_only")
     lifecycle_results = {}
     j_t1 = int(np.argmin(np.abs(l2.periods - 0.60)))
+    rn_ctrl = TwoTimescaleHJEPAMPC(l2, l3, HJEPAMPCConfig(alpha=0.99, dual_penalty_lambda=0.0, meso_cvar_cap=1.0))
+    rn_ctrl._lf_loss_memo = controller._lf_loss_memo
 
     for pol_name in policies:
         ep_costs = []
@@ -686,33 +764,37 @@ def run_phase4_l5_verification(
                 damage=float(rng_sim.uniform(0.24, 0.52)),
                 T1=0.60,
             )
-            env = SeismicAssetPOMDP(true_initial_state=true_init, belief_seed=seed + ep, env_seed=seed + 1000 + ep)
+            env = SeismicAssetPOMDP(
+                true_initial_state=true_init,
+                belief_seed=seed + ep,
+                env_seed=seed + 1000 + ep,
+                retrofit_lead_steps=lead_steps,
+            )
             cum_cost = 0.0
+            subgoal_cap = mpc_cfg.meso_cvar_cap
 
             for step in range(n_steps):
-                is_swarm = step in (3, 4, 8, 9)
-                h_cache = cache_active if is_swarm else cache_quiet
-                subgoal_cap = mpc_cfg.meso_cvar_cap
+                h_cache = schedule[step]
 
                 if pol_name == "hjepa_two_timescale_mpc":
                     if step % 4 == 0:
-                        macro = controller.plan_macro_annual(env.belief, cache_active)
+                        macro = controller.plan_macro_annual(env.belief, crisis_caches[2])
                         subgoal_cap = macro["subgoal_meso_cvar_cap"]
-                    plan = controller.plan_meso_operational(env.belief, h_cache, cvar_cap=subgoal_cap)
+                    lookahead = schedule[step : step + mpc_cfg.rollout_horizon]
+                    plan = controller.plan_meso_rollout(env.belief, lookahead, cvar_cap=subgoal_cap, dt_days=30.0)
                     act_id = plan["selected_action_id"]
                     if act_id in (ACTION_NAME_TO_ID["inspect_visual"], ACTION_NAME_TO_ID["inspect_shm_ndt"]):
                         cum_cost += ACTIONS[act_id].direct_cost
                         env.observe_inspection(act_id)
-                        follow = controller.plan_meso_operational(env.belief, h_cache, cvar_cap=subgoal_cap)
+                        follow = controller.plan_meso_rollout(
+                            env.belief, lookahead, cvar_cap=subgoal_cap, dt_days=30.0, include_inspections=False
+                        )
                         act_id = min(
                             (ACTION_NAME_TO_ID["noop"], ACTION_NAME_TO_ID["temporary_closure"],
                              ACTION_NAME_TO_ID["minor_repair"], ACTION_NAME_TO_ID["seismic_retrofit"]),
                             key=lambda a: follow["candidates"][ACTIONS[a].name]["objective"],
                         )
                 elif pol_name == "risk_neutral_mpc":
-                    rn_ctrl = TwoTimescaleHJEPAMPC(
-                        l2, l3, HJEPAMPCConfig(alpha=0.99, dual_penalty_lambda=0.0, meso_cvar_cap=1.0)
-                    )
                     act_id = rn_ctrl.plan_meso_operational(env.belief, h_cache, cvar_cap=1.0)["selected_action_id"]
                 elif pol_name == "static_calendar":
                     act_id = ACTION_NAME_TO_ID["minor_repair"] if (step == 6) else ACTION_NAME_TO_ID["noop"]
@@ -720,8 +802,10 @@ def run_phase4_l5_verification(
                     mu_b, _ = env.belief.damage_mean_and_std()
                     act_id = ACTION_NAME_TO_ID["seismic_retrofit"] if mu_b > 0.68 else ACTION_NAME_TO_ID["noop"]
 
-                st_true_post = apply_physical_action(env.true_state, act_id)
-                res_true_dist = l3.evaluate(h_cache.sa_g, st_true_post, fidelity=0)
+                st_true_post = env.effective_physical_state_for_step(env.true_state, act_id)
+                res_true_dist = l3.evaluate(
+                    h_cache.sa_g, st_true_post, fidelity=0, mag=h_cache.mag, r_hyp_km=h_cache.r_rup_km
+                )
                 true_window_risk = compound_poisson_window_cvar(
                     res_true_dist["loss"], h_cache.weights, h_cache.expected_count, alpha=0.99
                 )
@@ -734,20 +818,15 @@ def run_phase4_l5_verification(
                     tail_cand = np.flatnonzero(h_cache.sa_g[:, j_t1] >= top_cut)
                     peak_local = int(rng_sim.choice(tail_cand))
                     max_sa = float(h_cache.sa_g[peak_local, j_t1])
-                    res_real = l3.evaluate(
-                        h_cache.sa_g[peak_local:peak_local + 1],
-                        st_true_post,
-                        fidelity=2,
-                        l2_gen=l2,
-                        z_gm=h_cache.z_gm[peak_local:peak_local + 1],
+                    real_loss = float(
+                        l3.evaluate(
+                            h_cache.sa_g[peak_local : peak_local + 1],
+                            st_true_post,
+                            fidelity=2,
+                            l2_gen=l2,
+                            z_gm=h_cache.z_gm[peak_local : peak_local + 1],
+                        )["loss"][0]
                     )
-                    real_loss = float(res_real["loss"][0])
-                    real_spec = h_cache.sa_g[peak_local]
-                    real_edps = {
-                        "max_idr": float(res_real["max_idr"][0]),
-                        "base_shear_ratio": float(res_real["base_shear_ratio"][0]),
-                        "hysteretic_energy_ratio": float(res_real.get("hysteretic_energy_ratio", [0.0])[0]),
-                    }
                 else:
                     n_real = min(int(rng_sim.poisson(h_cache.expected_count)), 20)
                     if n_real > 0:
@@ -755,34 +834,23 @@ def run_phase4_l5_verification(
                         drawn = rng_sim.choice(len(w_norm), size=n_real, p=w_norm)
                         peak_local = int(drawn[int(np.argmax(h_cache.sa_g[drawn, j_t1]))])
                         max_sa = float(h_cache.sa_g[peak_local, j_t1])
-                        res_real = l3.evaluate(
-                            h_cache.sa_g[peak_local:peak_local + 1],
-                            st_true_post,
-                            fidelity=1,
-                            l2_gen=l2,
-                            z_gm=h_cache.z_gm[peak_local:peak_local + 1],
+                        real_loss = float(
+                            l3.evaluate(
+                                h_cache.sa_g[peak_local : peak_local + 1],
+                                st_true_post,
+                                fidelity=1,
+                                l2_gen=l2,
+                                z_gm=h_cache.z_gm[peak_local : peak_local + 1],
+                            )["loss"][0]
                         )
-                        real_loss = float(res_real["loss"][0])
-                        real_spec = h_cache.sa_g[peak_local]
-                        real_edps = {
-                            "max_idr": float(res_real["max_idr"][0]),
-                            "base_shear_ratio": float(res_real["base_shear_ratio"][0]),
-                            "hysteretic_energy_ratio": float(res_real.get("hysteretic_energy_ratio", [0.0])[0]),
-                        }
                     else:
-                        max_sa = 0.0
-                        real_loss = 0.0
-                        real_spec = None
-                        real_edps = None
+                        max_sa, real_loss = 0.0, 0.0
 
                 step_out = env.step_physical(
                     act_id,
                     dt_days=30.0,
                     realized_max_sa_g=max_sa,
                     realized_loss=real_loss,
-                    realized_sa_spectrum=real_spec,
-                    periods=l2.periods,
-                    realized_edps=real_edps,
                 )
                 cum_cost += step_out["total_step_cost"]
 

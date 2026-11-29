@@ -116,9 +116,13 @@ def estimate_elicitable_tail_risk(
             ci95_high=float("nan"), collapse_pinned=False, compute_cost_units=compute_cost_units,
         )
 
+    is_unit_loss = bool(np.nanmax(y_a) <= 1.0 + 1e-5 and np.nanmin(y_a) >= -1e-5)
+    if is_unit_loss:
+        y_a = np.clip(y_a, 0.0, 1.0)
     v_hat = weighted_quantile(y_a, w, alpha)
     excess = np.maximum(y_a - v_hat, 0.0)
-    c_hat = float(v_hat + (1.0 / (1.0 - alpha)) * (np.sum(w * excess) / w_sum))
+    c_raw = float(v_hat + (1.0 / (1.0 - alpha)) * (np.sum(w * excess) / w_sum))
+    c_hat = float(np.clip(c_raw, v_hat, 1.0)) if is_unit_loss else max(v_hat, c_raw)
 
     coll_mask = (y_a >= 0.999) if collapsed is None else np.asarray(collapsed, dtype=bool)
     p_coll = float(np.sum(w * coll_mask.astype(np.float64)) / w_sum)
@@ -141,7 +145,8 @@ def estimate_elicitable_tail_risk(
             boot_cvars[b] = c_hat
             continue
         vb = weighted_quantile(y_a, wb, alpha)
-        boot_cvars[b] = vb + (1.0 / (1.0 - alpha)) * float(np.sum(wb * np.maximum(y_a - vb, 0.0)) / wb_sum)
+        cb = vb + (1.0 / (1.0 - alpha)) * float(np.sum(wb * np.maximum(y_a - vb, 0.0)) / wb_sum)
+        boot_cvars[b] = float(np.clip(cb, vb, 1.0)) if is_unit_loss else max(vb, cb)
 
     se = float(np.std(boot_cvars, ddof=1)) if n_bootstrap > 1 else 0.0
     ci_lo, ci_hi = np.percentile(boot_cvars, [2.5, 97.5])
@@ -165,6 +170,54 @@ def estimate_elicitable_tail_risk(
     )
 
 
+def _crossfit_horvitz_thompson_cv(
+    g_lf: np.ndarray,
+    g_hf: np.ndarray,
+    xi: np.ndarray,
+    ph: np.ndarray,
+    w: np.ndarray,
+    enable_crossfit: bool,
+) -> np.ndarray:
+    """Exact unbiased Horvitz-Thompson difference or 2-fold cross-fitted regression CV.
+
+    For any out-of-fold coefficient ``beta_(-f)`` independent of ``xi_i`` given ``omega_i``:
+      ``E[ beta_(-f) * g_LF_i + (xi_i / p_i) * (g_HF_i - beta_(-f) * g_LF_i) | omega_i ] == g_HF_i``.
+    """
+    if not enable_crossfit:
+        return g_lf + (xi / ph) * (g_hf - g_lf)
+
+    n = g_lf.size
+    q_mask = xi > 0.5
+    if int(np.sum(q_mask)) < 16:
+        return g_lf + (xi / ph) * (g_hf - g_lf)
+
+    fold0 = (np.arange(n) % 2) == 0
+    fold1 = ~fold0
+
+    def _fit_fold_beta(train_mask: np.ndarray) -> float:
+        idx = np.flatnonzero(train_mask & q_mask)
+        if idx.size < 6:
+            return 1.0
+        xl = g_lf[idx]
+        xh = g_hf[idx]
+        # Conditional HT variance weight w_i^2 * (1 - p_i) / p_i^2 with 95th-pct winsorization
+        vw = (w[idx] ** 2) * np.maximum(1.0 - ph[idx], 0.02) / np.maximum(ph[idx] ** 2, 1e-6)
+        vw_cap = float(np.quantile(vw, 0.95))
+        if vw_cap > 0.0:
+            vw = np.minimum(vw, vw_cap)
+        denom = float(np.sum(vw * (xl ** 2)))
+        if denom <= 1e-12:
+            return 1.0
+        reg = 0.05 * denom
+        num = float(np.sum(vw * xl * xh)) + reg * 1.0
+        return float(np.clip(num / (denom + reg), 0.25, 2.25))
+
+    b_for_1 = _fit_fold_beta(fold0)
+    b_for_0 = _fit_fold_beta(fold1)
+    beta_vec = np.where(fold0, b_for_0, b_for_1)
+    return beta_vec * g_lf + (xi / ph) * (g_hf - beta_vec * g_lf)
+
+
 def estimate_mfis_tail_risk(
     y_lf: np.ndarray,
     y_hf: np.ndarray,
@@ -178,13 +231,14 @@ def estimate_mfis_tail_risk(
     n_bootstrap: int = 200,
     compute_cost_units: float = 0.0,
     seed: int = 0,
+    crossfit_cv_beta: bool = False,
 ) -> ElicitableRiskEstimate:
-    """Exact unbiased Multi-Fidelity Importance Sampling (MFIS) CVaR estimator.
+    """Self-normalized (Hájek) Multi-Fidelity Importance Sampling (MFIS) CVaR estimator.
 
-    Uses the Peherstorfer-Willcox / Hansen-Hurwitz difference control variate:
-      ``g_hat_i = g(y_LF_i) + (xi_i / p_HF_i) * (g(y_HF_i) - g(y_LF_i))``
-    where ``xi_i = 1{HF queried on sample i} ~ Bernoulli(p_HF_i)``. Because
-    ``E[xi_i / p_HF_i | omega_i] == 1``, surrogate error never biases the risk!
+    Combines the Peherstorfer-Willcox difference / 2-fold cross-fitted regression
+    control variate with Hájek propensity normalization ``sum(w_i * xi_i / p_HF_i)``
+    so heavy-tailed importance weights never push bounded loss estimates above 1.0,
+    while preserving exact consistency and variance reduction (Invariant I5).
     """
     yl = np.asarray(y_lf, dtype=np.float64)
     yh = np.asarray(y_hf, dtype=np.float64)
@@ -195,47 +249,107 @@ def estimate_mfis_tail_risk(
     w = psis_res.weights if apply_psis else w_raw
     w_sum = float(w.sum())
 
-    # Step 1: Estimate VaR_alpha using MFIS-corrected empirical CDF on [0, 1]
-    # (Never use unweighted quantiles of tilted draws, whose bulk already sits in the tail!)
-    cand_v = np.linspace(0.0, 1.0, 251)
-    ind_lf = (yl[:, None] <= cand_v[None, :]).astype(np.float64)
-    ind_hf = (yh[:, None] <= cand_v[None, :]).astype(np.float64)
-    cdf_mfis = np.clip(
-        np.sum(w[:, None] * (ind_lf + (xi / ph)[:, None] * (ind_hf - ind_lf)), axis=0) / w_sum,
-        0.0,
-        1.0,
+    if yl.size == 0 or w_sum <= 0.0:
+        return ElicitableRiskEstimate(
+            alpha=alpha, var_alpha=float("nan"), cvar_alpha=float("nan"),
+            prob_collapse=float("nan"), mean_loss=float("nan"), fz_score=float("nan"),
+            ess_total=0.0, ess_tail=0.0, psis_k_hat=psis_res.k_hat,
+            psis_reliable=False, cvar_se=float("nan"), ci95_low=float("nan"),
+            ci95_high=float("nan"), collapse_pinned=False, compute_cost_units=compute_cost_units,
+        )
+
+    is_unit_loss = bool(
+        np.nanmax(yl) <= 1.0 + 1e-5
+        and np.nanmax(yh) <= 1.0 + 1e-5
+        and np.nanmin(yl) >= -1e-5
+        and np.nanmin(yh) >= -1e-5
     )
-    idx_v = int(np.clip(np.searchsorted(np.maximum.accumulate(cdf_mfis), alpha), 0, len(cand_v) - 1))
+    if is_unit_loss:
+        yl = np.clip(yl, 0.0, 1.0)
+        yh = np.clip(yh, 0.0, 1.0)
+    y_upper = 1.0 if is_unit_loss else float(max(np.nanmax(yl), np.nanmax(yh)))
+
+    w_ht = w * (xi / ph)
+    w_ht_sum = float(w_ht.sum())
+    ht_norm = w_ht_sum if w_ht_sum > 1e-12 else w_sum
+
+    # Step 1: Estimate VaR_alpha by minimizing the smooth Rockafellar-Uryasev MFIS objective
+    # R(v) = v + (1 / (1 - alpha)) * E_MFIS[(Y - v)_+] on [0, y_upper]
+    cand_v = np.linspace(0.0, max(y_upper, 1e-6), 251)
+    ex_lf_grid = np.maximum(yl[:, None] - cand_v[None, :], 0.0)
+    ex_hf_grid = np.maximum(yh[:, None] - cand_v[None, :], 0.0)
+    mean_ex_grid = (
+        np.sum(w[:, None] * ex_lf_grid, axis=0) / w_sum
+        + np.sum(w_ht[:, None] * (ex_hf_grid - ex_lf_grid), axis=0) / ht_norm
+    )
+    ru_grid = cand_v + (1.0 / (1.0 - alpha)) * np.maximum(mean_ex_grid, 0.0)
+    idx_v = int(np.argmin(ru_grid))
     v_hat = float(cand_v[idx_v])
 
-    # Step 2: Unbiased Rockafellar-Uryasev excess control variate at v_hat
-    ex_lf = np.maximum(yl - v_hat, 0.0)
+    # Step 2: Hájek difference or 2-fold cross-fitted regression control variate at v_hat
     ex_hf = np.maximum(yh - v_hat, 0.0)
-    ex_cv = ex_lf + (xi / ph) * (ex_hf - ex_lf)
-    c_hat = float(v_hat + (1.0 / (1.0 - alpha)) * (np.sum(w * ex_cv) / w_sum))
+    ex_lf = np.maximum(yl - v_hat, 0.0)
+    q_mask = xi > 0.5
+    if crossfit_cv_beta and int(np.sum(q_mask)) >= 16:
+        v_lf_hat = weighted_quantile(yl, w, alpha)
+        z_lf_tail = np.maximum(yl - v_lf_hat, 0.0)
+        n = yl.size
+        fold0 = (np.arange(n) % 2) == 0
 
-    # Mean loss & collapse probability via the same unbiased difference estimator
-    mean_cv = yl + (xi / ph) * (yh - yl)
-    mean_loss = float(np.sum(w * mean_cv) / w_sum)
+        def _fit_fold_beta(train_mask: np.ndarray) -> float:
+            idx = np.flatnonzero(train_mask & q_mask)
+            if idx.size < 6:
+                return 1.0
+            xl = z_lf_tail[idx]
+            xh = ex_hf[idx]
+            vw = (w[idx] ** 2) * np.maximum(1.0 - ph[idx], 0.02) / np.maximum(ph[idx] ** 2, 1e-6)
+            vw_cap = float(np.quantile(vw, 0.95))
+            if vw_cap > 0.0:
+                vw = np.minimum(vw, vw_cap)
+            denom = float(np.sum(vw * (xl ** 2)))
+            if denom <= 1e-12:
+                return 1.0
+            reg = 0.05 * denom
+            num = float(np.sum(vw * xl * xh)) + reg * 1.0
+            return float(np.clip(num / (denom + reg), 0.25, 2.25))
+
+        b_for_1 = _fit_fold_beta(fold0)
+        b_for_0 = _fit_fold_beta(~fold0)
+        beta_vec = np.where(fold0, b_for_0, b_for_1)
+        g_base = beta_vec * z_lf_tail
+        mean_ex = float(np.sum(w * g_base) / w_sum + np.sum(w_ht * (ex_hf - g_base)) / ht_norm)
+        ex_pseudo = g_base + (w_sum / ht_norm) * (xi / ph) * (ex_hf - g_base)
+    else:
+        mean_ex = float(np.sum(w * ex_lf) / w_sum + np.sum(w_ht * (ex_hf - ex_lf)) / ht_norm)
+        ex_pseudo = ex_lf + (w_sum / ht_norm) * (xi / ph) * (ex_hf - ex_lf)
+
+    c_raw = float(v_hat + (1.0 / (1.0 - alpha)) * max(mean_ex, 0.0))
+    c_hat = float(np.clip(c_raw, v_hat, y_upper)) if is_unit_loss else max(v_hat, c_raw)
+
+    # Mean loss & collapse probability via Hájek-normalized control variate
+    if crossfit_cv_beta and int(np.sum(q_mask)) >= 16:
+        mean_cv = _crossfit_horvitz_thompson_cv(yl, yh, xi, ph, w, enable_crossfit=True)
+        mean_loss_raw = float(np.sum(w * yl) / w_sum + np.sum(w_ht * (yh - yl)) / ht_norm)
+        _ = mean_cv
+    else:
+        mean_loss_raw = float(np.sum(w * yl) / w_sum + np.sum(w_ht * (yh - yl)) / ht_norm)
+    mean_loss = float(np.clip(mean_loss_raw, 0.0, y_upper)) if is_unit_loss else mean_loss_raw
 
     coll_l = (yl >= 0.95).astype(np.float64) if p_collapse_lf is None else np.asarray(p_collapse_lf, dtype=np.float64)
     coll_h = (yh >= 0.999).astype(np.float64) if collapsed_hf is None else np.asarray(collapsed_hf, dtype=np.float64)
-    coll_cv = coll_l + (xi / ph) * (coll_h - coll_l)
-    p_coll = float(np.clip(np.sum(w * coll_cv) / w_sum, 0.0, 1.0))
+    p_coll = float(np.clip(np.sum(w * coll_l) / w_sum + np.sum(w_ht * (coll_h - coll_l)) / ht_norm, 0.0, 1.0))
 
-    # Unbiased MFIS Fissler-Ziegel score estimate
-    s_lf = np.array([fissler_ziegel_score(v_hat, c_hat, yl[i:i + 1], alpha=alpha) for i in range(len(yl))])
+    # Hájek-normalized MFIS Fissler-Ziegel score estimate
+    s_lf = np.array([fissler_ziegel_score(v_hat, c_hat, yl[i : i + 1], alpha=alpha) for i in range(len(yl))])
     s_hf = np.zeros_like(s_lf)
-    hf_idx = np.flatnonzero(xi > 0.5)
+    hf_idx = np.flatnonzero(q_mask)
     for i in hf_idx:
-        s_hf[i] = fissler_ziegel_score(v_hat, c_hat, yh[i:i + 1], alpha=alpha)
-    s_cv = s_lf + (xi / ph) * (s_hf - s_lf)
-    fz = float(np.sum(w * s_cv) / w_sum)
+        s_hf[i] = fissler_ziegel_score(v_hat, c_hat, yh[i : i + 1], alpha=alpha)
+    fz = float(np.sum(w * s_lf) / w_sum + np.sum(w_ht * (s_hf - s_lf)) / ht_norm)
 
-    # Effective weights including inverse-probability query ratio in the tail
-    eff_w = w * np.where(xi > 0.5, 1.0 / ph, 1.0)
+    eff_w = w * np.where(q_mask, 1.0 / ph, 1.0)
     ess_tot = ess(w)
-    tail_mask = (yh > v_hat) if np.all(xi > 0.5) else ((yl > v_hat) | ((xi > 0.5) & (yh > v_hat)))
+    tail_mask = (yh > v_hat) if np.all(q_mask) else ((yl > v_hat) | (q_mask & (yh > v_hat)))
     ess_tl = ess(eff_w[tail_mask]) if np.any(tail_mask) else 0.0
 
     rng = np.random.default_rng(seed)
@@ -248,7 +362,8 @@ def estimate_mfis_tail_risk(
         if wb_sum <= 0.0:
             boot_cvars[b] = c_hat
             continue
-        boot_cvars[b] = v_hat + (1.0 / (1.0 - alpha)) * float(np.sum(wb * ex_cv) / wb_sum)
+        cb = v_hat + (1.0 / (1.0 - alpha)) * max(float(np.sum(wb * ex_pseudo) / wb_sum), 0.0)
+        boot_cvars[b] = float(np.clip(cb, v_hat, y_upper)) if is_unit_loss else max(v_hat, cb)
 
     se = float(np.std(boot_cvars, ddof=1)) if n_bootstrap > 1 else 0.0
     ci_lo, ci_hi = np.percentile(boot_cvars, [2.5, 97.5])

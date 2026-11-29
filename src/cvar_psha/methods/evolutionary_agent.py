@@ -1,0 +1,547 @@
+"""Outer Closed-Loop 3-Role Structural & Parametric Evolutionary Agent (L0->L4).
+
+Surpasses LLM-only SciML frameworks (AgenticSciML, ATHENA) by organizing three
+collaborative mathematical roles around a certified physical world model:
+  1. ``DiagnosticInspector``: Audits L4 MFIS telemetry for ESS collapse, PSIS heavy
+     tails (``k_hat > 0.50``), low tail-ESS, high-fidelity budget overuse, and
+     elevated ``CVaR_alpha`` standard error.
+  2. ``StructuralStrategyProposer``: Searches over combinatorial **structural
+     operators** (Horvitz-Thompson weight-aware acquisition, 2-fold cross-fitted
+     optimal control-variate ``beta*``, spectral-shape readout rank ``k_tilt``,
+     ridge regularization, and defensive mixture bounds) plus optional bounded
+     ``OllamaConfiguratorClient`` semantic hypotheses.
+  3. ``ParetoCertificationGatekeeper``: Enforces Invariant I3/I5 hard tail gates
+     (``ess_ratio >= 0.15``, ``psis_k_hat <= 0.50``, ``ess_tail >= min_tail_ess``)
+     AND a Pareto non-degradation variance guard (``cvar_se <= max_se_inflation * incumbent_se``)
+     so cheap low-fidelity draws can never be promoted at the expense of tail RMSE.
+"""
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass, replace
+import math
+from typing import Any
+
+import numpy as np
+
+from cvar_psha.core.scoring import ElicitableRiskEstimate
+from cvar_psha.methods.hjepa_pipeline_is import CANONICAL_PARETO_L4_KWARGS, EpistemicHJEPAConfig
+from cvar_psha.methods.llm_configurator import OllamaConfiguratorClient
+
+
+@dataclass(frozen=True)
+class DiagnosticThresholds:
+    """Hard statistical gates and diagnostic triggers for L4 tail-risk estimation."""
+
+    min_ess_ratio: float = 0.15
+    max_psis_k_hat: float = 0.50
+    max_hf_fraction: float = 0.55
+    min_tail_ess: float = 9.0
+    max_cvar_se: float = 0.075
+
+
+@dataclass(frozen=True)
+class DiagnosticReport:
+    """Structured diagnostic audit of a single or multi-seed L4 MFIS execution."""
+
+    ess_ratio: float
+    ess_tail: float
+    psis_k_hat: float
+    hf_fraction: float
+    cvar_alpha: float
+    cvar_se: float
+    fz_score: float
+    compute_cost_units: float
+    failure_modes: tuple[str, ...]
+    passed_hard_gates: bool
+    composite_objective: float
+
+
+class DiagnosticInspector:
+    """Role 1: Audits L4 ``run_hjepa_mfis_pipeline`` outputs against Invariant I3 & I5 gates."""
+
+    def __init__(self, thresholds: DiagnosticThresholds | None = None, fz_weight: float = 0.25):
+        self.thresholds = thresholds or DiagnosticThresholds()
+        self.fz_weight = float(fz_weight)
+
+    def compute_objective(self, cvar_se: float, compute_cost_units: float, fz_score: float) -> float:
+        """Work-normalized standard error + strictly proper Fissler-Ziegel anchor (lower is better)."""
+        if not (math.isfinite(cvar_se) and math.isfinite(compute_cost_units) and math.isfinite(fz_score)):
+            return float("inf")
+        work_se = float(cvar_se) * math.sqrt(max(float(compute_cost_units), 1.0))
+        return work_se + self.fz_weight * float(fz_score)
+
+    def inspect(self, pipeline_result: dict[str, Any]) -> DiagnosticReport:
+        """Inspect a single L4 pipeline output dict."""
+        rep: ElicitableRiskEstimate = pipeline_result["report"]
+        total_draws = max(int(pipeline_result.get("total_draws", 1)), 1)
+        hf_calls = int(pipeline_result.get("hf_calls", 0))
+        ess_ratio = float(rep.ess_total) / float(total_draws)
+        hf_fraction = float(hf_calls) / float(total_draws)
+
+        modes: list[str] = []
+        finite_ok = (
+            math.isfinite(rep.cvar_alpha)
+            and math.isfinite(rep.cvar_se)
+            and math.isfinite(rep.fz_score)
+            and math.isfinite(rep.psis_k_hat)
+        )
+        if not finite_ok:
+            modes.append("NONFINITE_ESTIMATE")
+        if ess_ratio < self.thresholds.min_ess_ratio:
+            modes.append("ESS_COLLAPSE")
+        if not math.isfinite(rep.psis_k_hat) or rep.psis_k_hat > self.thresholds.max_psis_k_hat:
+            modes.append("PSIS_HEAVY_TAIL")
+        if hf_fraction > self.thresholds.max_hf_fraction:
+            modes.append("HF_BUDGET_OVERUSE")
+        if rep.ess_tail < self.thresholds.min_tail_ess:
+            modes.append("LOW_TAIL_ESS")
+        if math.isfinite(rep.cvar_se) and rep.cvar_se > self.thresholds.max_cvar_se:
+            modes.append("HIGH_CVAR_SE")
+
+        passed = (
+            finite_ok
+            and ess_ratio >= self.thresholds.min_ess_ratio
+            and rep.psis_k_hat <= self.thresholds.max_psis_k_hat
+            and hf_fraction <= self.thresholds.max_hf_fraction
+            and rep.ess_tail >= self.thresholds.min_tail_ess
+        )
+        obj = self.compute_objective(rep.cvar_se, rep.compute_cost_units, rep.fz_score)
+        return DiagnosticReport(
+            ess_ratio=ess_ratio,
+            ess_tail=float(rep.ess_tail),
+            psis_k_hat=float(rep.psis_k_hat),
+            hf_fraction=hf_fraction,
+            cvar_alpha=float(rep.cvar_alpha),
+            cvar_se=float(rep.cvar_se),
+            fz_score=float(rep.fz_score),
+            compute_cost_units=float(rep.compute_cost_units),
+            failure_modes=tuple(modes),
+            passed_hard_gates=passed,
+            composite_objective=obj,
+        )
+
+    def aggregate_reports(self, reports: Sequence[DiagnosticReport]) -> DiagnosticReport:
+        """Aggregate multi-seed diagnostics using worst-case safety gates (min ESS, max k_hat)."""
+        if not reports:
+            raise ValueError("reports must be non-empty")
+        min_ess_ratio = min(r.ess_ratio for r in reports)
+        mean_ess_tail = float(np.mean([r.ess_tail for r in reports]))
+        max_k_hat = max(r.psis_k_hat for r in reports)
+        mean_hf = float(np.mean([r.hf_fraction for r in reports]))
+        mean_cvar = float(np.mean([r.cvar_alpha for r in reports]))
+        inter_sd = float(np.std([r.cvar_alpha for r in reports], ddof=1)) if len(reports) > 1 else 0.0
+        mean_boot_se = float(np.mean([r.cvar_se for r in reports]))
+        eff_se = 0.80 * mean_boot_se + 0.20 * (inter_sd if inter_sd > 0.0 else mean_boot_se)
+        mean_fz = float(np.mean([r.fz_score for r in reports]))
+        mean_cost = float(np.mean([r.compute_cost_units for r in reports]))
+
+        all_modes: list[str] = []
+        for r in reports:
+            for m in r.failure_modes:
+                if m not in all_modes:
+                    all_modes.append(m)
+
+        passed = (
+            all(math.isfinite(r.cvar_alpha) and math.isfinite(r.fz_score) for r in reports)
+            and min_ess_ratio >= self.thresholds.min_ess_ratio
+            and max_k_hat <= self.thresholds.max_psis_k_hat
+            and mean_hf <= self.thresholds.max_hf_fraction
+            and mean_ess_tail >= self.thresholds.min_tail_ess
+        )
+        obj = self.compute_objective(eff_se, mean_cost, mean_fz)
+        return DiagnosticReport(
+            ess_ratio=min_ess_ratio,
+            ess_tail=mean_ess_tail,
+            psis_k_hat=max_k_hat,
+            hf_fraction=mean_hf,
+            cvar_alpha=mean_cvar,
+            cvar_se=eff_se,
+            fz_score=mean_fz,
+            compute_cost_units=mean_cost,
+            failure_modes=tuple(all_modes),
+            passed_hard_gates=passed,
+            composite_objective=obj,
+        )
+
+
+@dataclass(frozen=True)
+class ProposalHypothesis:
+    """A candidate L4 structural operator & multi-fidelity gatekeeper configuration."""
+
+    name: str
+    config: EpistemicHJEPAConfig
+    source: str
+    rationale: str
+
+
+@dataclass
+class ArchiveEntry:
+    """Evaluated hypothesis record stored in the evolutionary memory."""
+
+    generation: int
+    hypothesis: ProposalHypothesis
+    diagnostic: DiagnosticReport
+    promoted: bool
+
+
+class ParetoCertificationGatekeeper:
+    """Role 3: Enforces hard tail-stability gates plus Pareto non-degradation on CVaR SE."""
+
+    def __init__(self, max_se_inflation: float = 1.12, min_rel_gain: float = 0.06):
+        self.max_se_inflation = float(max_se_inflation)
+        self.min_rel_gain = float(min_rel_gain)
+
+    def should_promote(self, incumbent: DiagnosticReport, candidate: DiagnosticReport) -> bool:
+        if not candidate.passed_hard_gates:
+            return False
+        if not incumbent.passed_hard_gates:
+            return True
+        # Never allow compute-saving mutations to inflate CVaR RMSE/SE beyond max_se_inflation
+        if candidate.cvar_se > incumbent.cvar_se * self.max_se_inflation:
+            return False
+        return candidate.composite_objective <= incumbent.composite_objective * (1.0 - self.min_rel_gain) - 1e-6
+
+
+class StructuralStrategyProposer:
+    """Role 2: Proposes combinatorial structural operators & parametric refinements."""
+
+    def __init__(self, rng: np.random.Generator, configurator: OllamaConfiguratorClient | None = None):
+        self.rng = rng
+        self.configurator = configurator
+
+    @staticmethod
+    def clamp_config(cfg: EpistemicHJEPAConfig) -> EpistemicHJEPAConfig:
+        hf_floor = float(np.clip(cfg.hf_prob_floor, 0.02, 0.25))
+        hf_max = float(np.clip(cfg.hf_prob_max, max(0.32, hf_floor + 0.08), 0.85))
+        return replace(
+            cfg,
+            defensive_eps=float(np.clip(cfg.defensive_eps, 0.05, 0.35)),
+            max_eps_tilt=float(np.clip(cfg.max_eps_tilt, 0.60, 2.00)),
+            max_zgm_tilt=float(np.clip(cfg.max_zgm_tilt, 0.15, 0.85)),
+            max_zdur_tilt=float(np.clip(cfg.max_zdur_tilt, 0.10, 0.80)),
+            hf_prob_floor=hf_floor,
+            hf_prob_max=hf_max,
+            k_tilt=int(np.clip(cfg.k_tilt, 1, 6)),
+            ridge_zgm=float(np.clip(cfg.ridge_zgm, 0.20, 4.0)),
+            fault_focus=float(np.clip(cfg.fault_focus, 0.0, 1.0)),
+            fault_focus_scale=float(np.clip(cfg.fault_focus_scale, 0.18, 1.0)),
+        )
+
+    def generate(
+        self,
+        diag: DiagnosticReport,
+        base_cfg: EpistemicHJEPAConfig,
+        generation: int = 0,
+    ) -> list[ProposalHypothesis]:
+        candidates: list[ProposalHypothesis] = []
+        modes = set(diag.failure_modes)
+
+        # 1. Canonical Structural Operator: Near-Site Fault Focus + Collapse-Contour Ridge + Weight-Aware HT + Cross-Fitted Beta*
+        candidates.append(
+            ProposalHypothesis(
+                name=f"gen{generation}_ht_weight_aware_crossfit",
+                config=self.clamp_config(replace(base_cfg, **CANONICAL_PARETO_L4_KWARGS)),  # type: ignore[arg-type]
+                source="structural_ht_crossfit",
+                rationale="Activate canonical Pareto-certified weight-aware HT gating, 2-fold cross-fitted beta*, and sharpened near-fault focus.",
+            )
+        )
+
+        # 2. Structural Operator: Variance-Minimizing High-Rank Spectral Readout
+        candidates.append(
+            ProposalHypothesis(
+                name=f"gen{generation}_variance_pareto_rank4",
+                config=self.clamp_config(
+                    replace(
+                        base_cfg,
+                        weight_aware_hf_gate=True,
+                        crossfit_cv_beta=True,
+                        k_tilt=4,
+                        ridge_zgm=0.45,
+                        defensive_eps=max(0.14, base_cfg.defensive_eps),
+                        hf_prob_floor=0.032,
+                        hf_prob_max=0.60,
+                    )
+                ),
+                source="structural_variance_pareto",
+                rationale="Combine rank-4 spectral-shape Girsanov tilt with cross-fitted beta* and tail-protected HF allocation.",
+            )
+        )
+
+        # 3. Tail-weight stabilization when ESS collapses or PSIS k_hat > 0.50
+        if "ESS_COLLAPSE" in modes or "PSIS_HEAVY_TAIL" in modes:
+            candidates.append(
+                ProposalHypothesis(
+                    name=f"gen{generation}_stabilize_defensive_mix",
+                    config=self.clamp_config(
+                        replace(
+                            base_cfg,
+                            defensive_eps=base_cfg.defensive_eps + 0.08,
+                            max_eps_tilt=base_cfg.max_eps_tilt * 0.82,
+                            max_zgm_tilt=base_cfg.max_zgm_tilt * 0.80,
+                            weight_aware_hf_gate=True,
+                            crossfit_cv_beta=True,
+                        )
+                    ),
+                    source="tail_stabilizer",
+                    rationale="Increase defensive prior mixture and damp Girsanov shift norms to restore ESS and PSIS k_hat <= 0.50.",
+                )
+            )
+            candidates.append(
+                ProposalHypothesis(
+                    name=f"gen{generation}_psis_damped_tilt",
+                    config=self.clamp_config(
+                        replace(
+                            base_cfg,
+                            defensive_eps=max(base_cfg.defensive_eps, 0.18),
+                            max_eps_tilt=min(base_cfg.max_eps_tilt, 1.25),
+                            apply_psis=True,
+                            crossfit_cv_beta=True,
+                        )
+                    ),
+                    source="psis_regularizer",
+                    rationale="Enable Pareto-smoothed importance weights alongside conservative epsilon shift.",
+                )
+            )
+
+        # 4. Tail-ESS recovery if HF queries were too sparse in the tail
+        if "LOW_TAIL_ESS" in modes:
+            candidates.append(
+                ProposalHypothesis(
+                    name=f"gen{generation}_boost_tail_hf_coverage",
+                    config=self.clamp_config(
+                        replace(
+                            base_cfg,
+                            weight_aware_hf_gate=True,
+                            crossfit_cv_beta=True,
+                            hf_prob_floor=max(0.035, base_cfg.hf_prob_floor),
+                            hf_prob_max=min(0.75, max(0.58, base_cfg.hf_prob_max * 1.15)),
+                        )
+                    ),
+                    source="tail_ess_booster",
+                    rationale="Raise tail HF query ceiling under weight-aware gating to eliminate Horvitz-Thompson variance spikes.",
+                )
+            )
+
+        # 5. Safe MFIS gate sharpener (never drops hf_prob_max below 0.48)
+        if "HF_BUDGET_OVERUSE" in modes:
+            candidates.append(
+                ProposalHypothesis(
+                    name=f"gen{generation}_safe_ht_gate_trim",
+                    config=self.clamp_config(
+                        replace(
+                            base_cfg,
+                            weight_aware_hf_gate=True,
+                            crossfit_cv_beta=True,
+                            hf_prob_floor=max(0.025, base_cfg.hf_prob_floor * 0.72),
+                            hf_prob_max=max(0.48, base_cfg.hf_prob_max * 0.80),
+                        )
+                    ),
+                    source="mfis_gate_sharpener",
+                    rationale="Trim bulk LF-region HF calls via weight-aware gating while keeping collapse-boundary HF ceiling >= 0.48.",
+                )
+            )
+
+        # 6. Local evolutionary perturbation around current incumbent
+        candidates.append(
+            ProposalHypothesis(
+                name=f"gen{generation}_evo_mutation",
+                config=self.clamp_config(
+                    replace(
+                        base_cfg,
+                        weight_aware_hf_gate=True,
+                        crossfit_cv_beta=True,
+                        defensive_eps=base_cfg.defensive_eps + float(self.rng.normal(0.0, 0.015)),
+                        max_eps_tilt=base_cfg.max_eps_tilt * float(self.rng.uniform(0.94, 1.06)),
+                        max_zgm_tilt=base_cfg.max_zgm_tilt * float(self.rng.uniform(0.92, 1.12)),
+                        hf_prob_max=max(0.48, base_cfg.hf_prob_max * float(self.rng.uniform(0.88, 1.04))),
+                    )
+                ),
+                source="evolutionary_mutator",
+                rationale="Local evolutionary exploration of the Pareto-guarded work-variance frontier.",
+            )
+        )
+
+        # 7. Optional semantic Configurator hypotheses
+        if self.configurator is not None:
+            telemetry = {
+                "ess_ratio": round(diag.ess_ratio, 4),
+                "ess_tail": round(diag.ess_tail, 3),
+                "psis_k_hat": round(diag.psis_k_hat, 4),
+                "hf_fraction": round(diag.hf_fraction, 4),
+                "cvar_se": round(diag.cvar_se, 5),
+                "fz_score": round(diag.fz_score, 5),
+                "failure_modes": list(diag.failure_modes),
+                "incumbent_config": {
+                    "defensive_eps": round(base_cfg.defensive_eps, 4),
+                    "max_eps_tilt": round(base_cfg.max_eps_tilt, 4),
+                    "max_zgm_tilt": round(base_cfg.max_zgm_tilt, 4),
+                    "hf_prob_floor": round(base_cfg.hf_prob_floor, 4),
+                    "hf_prob_max": round(base_cfg.hf_prob_max, 4),
+                    "k_tilt": int(base_cfg.k_tilt),
+                    "ridge_zgm": round(base_cfg.ridge_zgm, 4),
+                    "weight_aware_hf_gate": bool(base_cfg.weight_aware_hf_gate),
+                    "crossfit_cv_beta": bool(base_cfg.crossfit_cv_beta),
+                    "apply_psis": bool(base_cfg.apply_psis),
+                },
+            }
+            try:
+                llm_dicts = self.configurator.propose_diagnostic_hypotheses(telemetry)
+                model_tag = getattr(self.configurator, "_resolved_model", None) or self.configurator.model
+                for idx, d_cand in enumerate(llm_dicts):
+                    candidates.append(
+                        ProposalHypothesis(
+                            name=f"gen{generation}_llm_cfg_{idx}",
+                            config=self.clamp_config(replace(base_cfg, **d_cand)),  # type: ignore[arg-type]
+                            source="llm_configurator",
+                            rationale=f"Bounded semantic Configurator ({model_tag}) hypothesis from diagnostic telemetry.",
+                        )
+                    )
+            except Exception:
+                pass
+
+        return candidates
+
+
+class GatedEvolutionaryAgent:
+    """Orchestrates DiagnosticInspector, StructuralStrategyProposer & ParetoCertificationGatekeeper."""
+
+    def __init__(
+        self,
+        inspector: DiagnosticInspector | None = None,
+        configurator: OllamaConfiguratorClient | None = None,
+        gatekeeper: ParetoCertificationGatekeeper | None = None,
+        ucb_exploration: float = 0.08,
+        seed: int = 0,
+    ):
+        self.inspector = inspector or DiagnosticInspector()
+        self.configurator = configurator
+        self.gatekeeper = gatekeeper or ParetoCertificationGatekeeper()
+        self.ucb_exploration = float(ucb_exploration)
+        self.rng = np.random.default_rng(seed)
+        self.proposer = StructuralStrategyProposer(self.rng, configurator=configurator)
+        self.archive: list[ArchiveEntry] = []
+        self.family_counts: dict[str, int] = {}
+        self.family_gains: dict[str, float] = {}
+
+    def _ucb_rank(self, hyps: list[ProposalHypothesis], max_keep: int) -> list[ProposalHypothesis]:
+        total_n = sum(self.family_counts.values()) + 1
+        scored: list[tuple[float, int, ProposalHypothesis]] = []
+        for idx, h in enumerate(hyps):
+            n_f = self.family_counts.get(h.source, 0)
+            mean_gain = self.family_gains.get(h.source, 0.05) / max(n_f, 1)
+            bonus = self.ucb_exploration * math.sqrt(math.log(total_n + 1.0) / (n_f + 1.0))
+            scored.append((mean_gain + bonus, -idx, h))
+        scored.sort(reverse=True)
+        selected = [item[2] for item in scored[:max_keep]]
+        if (
+            self.configurator is not None
+            and max_keep >= 2
+            and self.family_counts.get("llm_configurator", 0) == 0
+            and not any(h.source == "llm_configurator" for h in selected)
+        ):
+            llm_hyps = [h for h in hyps if h.source == "llm_configurator"]
+            if llm_hyps:
+                selected[-1] = llm_hyps[0]
+        return selected
+
+    def propose_candidates(
+        self,
+        diag: DiagnosticReport,
+        base_cfg: EpistemicHJEPAConfig,
+        generation: int = 0,
+        max_candidates: int = 4,
+    ) -> list[ProposalHypothesis]:
+        raw = self.proposer.generate(diag, base_cfg, generation=generation)
+        return self._ucb_rank(raw, max_keep=max_candidates)
+
+    def evaluate_config_multiseed(
+        self,
+        cfg: EpistemicHJEPAConfig,
+        eval_fn: Callable[[EpistemicHJEPAConfig], dict[str, Any]],
+        seed_offsets: Sequence[int] = (0, 41, 82),
+    ) -> DiagnosticReport:
+        """Evaluate ``cfg`` across ``seed_offsets`` and aggregate worst-case gates."""
+        per_seed = []
+        for off in seed_offsets:
+            res = eval_fn(replace(cfg, seed=int(cfg.seed) + int(off)))
+            per_seed.append(self.inspector.inspect(res))
+        return self.inspector.aggregate_reports(per_seed)
+
+    def evolve(
+        self,
+        base_cfg: EpistemicHJEPAConfig,
+        eval_fn: Callable[[EpistemicHJEPAConfig], dict[str, Any]],
+        n_generations: int = 2,
+        max_candidates_per_gen: int = 3,
+        seed_offsets: Sequence[int] = (0, 41, 82),
+    ) -> dict[str, Any]:
+        """Run closed-loop Pareto-gated structural evolution."""
+        incumbent_cfg = base_cfg
+        baseline_diag = self.evaluate_config_multiseed(incumbent_cfg, eval_fn, seed_offsets=seed_offsets)
+        incumbent_diag = baseline_diag
+        incumbent_hyp = ProposalHypothesis(
+            name="baseline_incumbent",
+            config=incumbent_cfg,
+            source="baseline",
+            rationale="Initial EpistemicHJEPAConfig prior to structural evolutionary refinement.",
+        )
+        self.archive.append(
+            ArchiveEntry(generation=0, hypothesis=incumbent_hyp, diagnostic=baseline_diag, promoted=baseline_diag.passed_hard_gates)
+        )
+
+        for gen in range(1, n_generations + 1):
+            hyps = self.propose_candidates(
+                incumbent_diag, incumbent_cfg, generation=gen, max_candidates=max_candidates_per_gen
+            )
+            for hyp in hyps:
+                diag = self.evaluate_config_multiseed(hyp.config, eval_fn, seed_offsets=seed_offsets)
+                if self.gatekeeper.should_promote(incumbent_diag, diag):
+                    gain = (
+                        max(0.0, incumbent_diag.composite_objective - diag.composite_objective)
+                        if math.isfinite(incumbent_diag.composite_objective)
+                        else 1.0
+                    )
+                    incumbent_cfg = hyp.config
+                    incumbent_diag = diag
+                    incumbent_hyp = hyp
+                    promoted = True
+                else:
+                    gain = 0.0
+                    promoted = False
+
+                self.family_counts[hyp.source] = self.family_counts.get(hyp.source, 0) + 1
+                self.family_gains[hyp.source] = self.family_gains.get(hyp.source, 0.0) + gain
+                self.archive.append(
+                    ArchiveEntry(generation=gen, hypothesis=hyp, diagnostic=diag, promoted=promoted)
+                )
+
+        return {
+            "baseline_diagnostic": asdict(baseline_diag),
+            "promoted_name": incumbent_hyp.name,
+            "promoted_source": incumbent_hyp.source,
+            "promoted_config": incumbent_cfg,
+            "promoted_diagnostic": asdict(incumbent_diag),
+            "n_evaluated": len(self.archive),
+            "n_rejected_by_gates": sum(1 for e in self.archive[1:] if not e.diagnostic.passed_hard_gates),
+            "llm_proposals_evaluated": sum(1 for e in self.archive if e.hypothesis.source == "llm_configurator"),
+            "archive_summary": [
+                {
+                    "generation": e.generation,
+                    "name": e.hypothesis.name,
+                    "source": e.hypothesis.source,
+                    "rationale": e.hypothesis.rationale,
+                    "passed_hard_gates": e.diagnostic.passed_hard_gates,
+                    "ess_ratio": e.diagnostic.ess_ratio,
+                    "ess_tail": e.diagnostic.ess_tail,
+                    "psis_k_hat": e.diagnostic.psis_k_hat,
+                    "hf_fraction": e.diagnostic.hf_fraction,
+                    "cvar_alpha": e.diagnostic.cvar_alpha,
+                    "cvar_se": e.diagnostic.cvar_se,
+                    "compute_cost_units": e.diagnostic.compute_cost_units,
+                    "composite_objective": e.diagnostic.composite_objective,
+                    "promoted": e.promoted,
+                }
+                for e in self.archive
+            ],
+        }

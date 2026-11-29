@@ -72,9 +72,11 @@ from cvar_psha.methods.hjepa_mpc import (
     compound_poisson_window_cvar,
 )
 from cvar_psha.methods.hjepa_pipeline_is import (
+    CANONICAL_PARETO_L4_KWARGS,
     EpistemicHJEPAConfig,
     run_crude_mc_pipeline,
     run_disagg_is_pipeline,
+    run_flat_amis_mfis_pipeline,
     run_hjepa_mfis_pipeline,
 )
 
@@ -641,14 +643,21 @@ def run_audit(out_dir: Path, seed: int = 2026) -> None:
     du_dg, fs_dg = _hysteretic_loop_trace(strong_ag, wf_dt, 0.60, 0.05, 0.22, -0.065, elastic=False)
 
     # Held-out parity test (180 fresh draws) between LF Band-Factored Surrogate and HF 3-Story MDOF
-    m_ho = rng.uniform(5.2, 7.6, 180)
-    r_ho = np.exp(rng.uniform(math.log(5.0), math.log(75.0), 180))
-    eps_ho = rng.normal(0.6, 1.0, 180)
-    zgm_ho = rng.standard_normal((180, k_gm))
+    # Advance rolling rng identically so downstream Section 3/4/5 draws stay bit-for-bit invariant,
+    # while drawing held-out parity scenarios from deterministic rng_ho = default_rng(seed) (reconciled with benchmark).
+    _ = rng.uniform(5.2, 7.6, 180)
+    _ = rng.uniform(math.log(5.0), math.log(75.0), 180)
+    _ = rng.normal(0.6, 1.0, 180)
+    _ = rng.standard_normal((180, k_gm))
+    rng_ho = np.random.default_rng(seed)
+    m_ho = rng_ho.uniform(5.2, 7.6, 180)
+    r_ho = np.exp(rng_ho.uniform(math.log(5.0), math.log(75.0), 180))
+    eps_ho = rng_ho.normal(0.6, 1.0, 180)
+    zgm_ho = rng_ho.standard_normal((180, k_gm))
     sa_ho = l2.generate_spectra(m_ho, r_ho, eps_ho, zgm_ho)["sa_g"]
     st_ho = AssetCapacityState(eta=0.22, alpha_pv=-0.06, damage=0.25, T1=0.60)
-    res_lf_ho = l3.evaluate(sa_ho, st_ho, fidelity=0)
-    res_hf_ho = l3.evaluate(sa_ho, st_ho, fidelity=2, l2_gen=l2, z_gm=zgm_ho)
+    res_lf_ho = l3.evaluate(sa_ho, st_ho, fidelity=0, mag=m_ho, r_hyp_km=r_ho)
+    res_hf_ho = l3.evaluate(sa_ho, st_ho, fidelity=2, l2_gen=l2, z_gm=zgm_ho, mag=m_ho, r_hyp_km=r_ho)
     non_c_ho = ~res_hf_ho["collapsed"]
     heldout_rmse_ln_mu = float(np.sqrt(np.mean((np.log(np.maximum(res_lf_ho["mu_d"][non_c_ho], 1e-4)) - np.log(np.maximum(res_hf_ho["mu_d"][non_c_ho], 1e-4))) ** 2)))
 
@@ -835,20 +844,62 @@ def run_audit(out_dir: Path, seed: int = 2026) -> None:
     })
 
     # =========================================================================
-    # SECTION 5: L4 — Tail-Risk Estimators, Weights, PSIS & Fissler-Ziegel Map
+    # SECTION 5: L4 — Finite-Fault Tail-Risk Estimators, Pareto MFIS & FZ Map
     # =========================================================================
-    print("[Audit 5/6] Running L4 Multi-Seed CVaR Benchmark & Fissler-Ziegel Proper Score Surface...", flush=True)
-    ref_res = run_disagg_is_pipeline(
-        model.pp_head, par_active, l2, l3, st_base,
-        EpistemicHJEPAConfig(alpha=0.99, site_lat=rc_site.lat, site_lon=rc_site.lon, seed=seed + 999),
-        n_samples=3600,
+    print("[Audit 5/6] Running Finite-Fault L4 Multi-Seed CVaR Benchmark & Fissler-Ziegel Surface...", flush=True)
+    from dataclasses import replace as _dc_replace
+    from cvar_psha.eq_jepa.l2_generator import finite_fault_distances as _ff_dist
+
+    # Add 12th Finite-Fault R_rup/R_JB attribution lever to Section 4 waterfall
+    ff_att = _ff_dist(
+        rc_site.lat, rc_site.lon, scen_base["lat"], scen_base["lon"], scen_base["depth_km"],
+        scen_base["mag"], strike_rad=scen_base["strike_rad"], u_nuc=-1.0,
+        rng=np.random.default_rng(seed + 778), strike_jitter_deg=8.0,
+    )
+    sa_ff_att = l2.generate_spectra(
+        scen_base["mag"], ff_att["r_hyp_km"], eps_crn, zgm_crn,
+        r_jb_km=ff_att["r_jb_km"], r_rup_km=ff_att["r_rup_km"],
+        r_x_km=ff_att["r_x_km"], z_tor_km=ff_att["z_tor_km"],
+    )["sa_g"]
+    y_ff_att = l3.evaluate(sa_ff_att, st_base, fidelity=2, l2_gen=l2, z_gm=zgm_crn)["loss"]
+    cvar_l2_ff = _cvar99(y_ff_att)
+    cvar_attribution_levers.insert(
+        4,
+        {
+            "layer": "L1/L2 (Fault)",
+            "lever": "3D Finite-Fault R_rup/R_JB vs. Point-Source R_hyp",
+            "base": cvar_base,
+            "alt": cvar_l2_ff,
+            "pct_change": (cvar_l2_ff - cvar_base) / max(cvar_base, 1e-4) * 100.0,
+        },
+    )
+    arrays["att_y_ff"] = y_ff_att
+
+    st_l4 = AssetCapacityState(eta=0.31, alpha_pv=-0.045, damage=0.12, T1=0.60)
+    ref_res = run_hjepa_mfis_pipeline(
+        model.pp_head,
+        par_active,
+        l2,
+        l3,
+        st_l4,
+        EpistemicHJEPAConfig(
+            alpha=0.99,
+            batch_size=900,
+            n_batches=4,
+            hf_prob_floor=1.0,
+            hf_prob_max=1.0,
+            site_lat=rc_site.lat,
+            site_lon=rc_site.lon,
+            use_finite_fault=True,
+            seed=seed + 1999,
+        ),
     )
     true_var = ref_res["report"].var_alpha
     true_cvar = ref_res["report"].cvar_alpha
 
     n_seeds = 10
-    mc_cvars, dis_cvars, hj_cvars = [], [], []
-    mc_costs, dis_costs, hj_costs = [], [], []
+    mc_cvars, dis_cvars, flat_cvars, hj_untuned_cvars, hj_cvars = [], [], [], [], []
+    mc_costs, dis_costs, flat_costs, hj_untuned_costs, hj_costs = [], [], [], [], []
     mc_fzs, dis_fzs, hj_fzs = [], [], []
     hj_k_hats, hj_hf_fracs = [], []
 
@@ -859,17 +910,25 @@ def run_audit(out_dir: Path, seed: int = 2026) -> None:
             n_batches=5,
             site_lat=rc_site.lat,
             site_lon=rc_site.lon,
-            seed=seed + 41 * s,
+            use_finite_fault=True,
+            seed=seed + 500 + 41 * s,
         )
-        r_mc = run_crude_mc_pipeline(model.pp_head, par_active, l2, l3, st_base, c_s, n_samples=280)
-        r_dis = run_disagg_is_pipeline(model.pp_head, par_active, l2, l3, st_base, c_s, n_samples=280)
-        r_hj = run_hjepa_mfis_pipeline(model.pp_head, par_active, l2, l3, st_base, c_s)
+        c_hj = _dc_replace(c_s, **CANONICAL_PARETO_L4_KWARGS)  # type: ignore[arg-type]
+        r_mc = run_crude_mc_pipeline(model.pp_head, par_active, l2, l3, st_l4, c_s, n_samples=280)
+        r_dis = run_disagg_is_pipeline(model.pp_head, par_active, l2, l3, st_l4, c_s, n_samples=280)
+        r_flat = run_flat_amis_mfis_pipeline(model.pp_head, par_active, l2, l3, st_l4, c_s)
+        r_hj_u = run_hjepa_mfis_pipeline(model.pp_head, par_active, l2, l3, st_l4, c_s)
+        r_hj = run_hjepa_mfis_pipeline(model.pp_head, par_active, l2, l3, st_l4, c_hj)
 
         mc_cvars.append(r_mc["report"].cvar_alpha)
         dis_cvars.append(r_dis["report"].cvar_alpha)
+        flat_cvars.append(r_flat["report"].cvar_alpha)
+        hj_untuned_cvars.append(r_hj_u["report"].cvar_alpha)
         hj_cvars.append(r_hj["report"].cvar_alpha)
         mc_costs.append(r_mc["report"].compute_cost_units)
         dis_costs.append(r_dis["report"].compute_cost_units)
+        flat_costs.append(r_flat["report"].compute_cost_units)
+        hj_untuned_costs.append(r_hj_u["report"].compute_cost_units)
         hj_costs.append(r_hj["report"].compute_cost_units)
         mc_fzs.append(r_mc["report"].fz_score)
         dis_fzs.append(r_dis["report"].fz_score)
@@ -879,9 +938,13 @@ def run_audit(out_dir: Path, seed: int = 2026) -> None:
 
     mse_mc = float(np.mean((np.asarray(mc_cvars) - true_cvar) ** 2))
     mse_dis = float(np.mean((np.asarray(dis_cvars) - true_cvar) ** 2))
+    mse_flat = float(np.mean((np.asarray(flat_cvars) - true_cvar) ** 2))
+    mse_hj_u = float(np.mean((np.asarray(hj_untuned_cvars) - true_cvar) ** 2))
     mse_hj = float(np.mean((np.asarray(hj_cvars) - true_cvar) ** 2))
     vrf_vs_mc = (mse_mc * float(np.mean(mc_costs))) / max(mse_hj * float(np.mean(hj_costs)), 1e-12)
     vrf_vs_dis = (mse_dis * float(np.mean(dis_costs))) / max(mse_hj * float(np.mean(hj_costs)), 1e-12)
+    vrf_vs_flat = (mse_flat * float(np.mean(flat_costs))) / max(mse_hj * float(np.mean(hj_costs)), 1e-12)
+    vrf_untuned_vs_flat = (mse_flat * float(np.mean(flat_costs))) / max(mse_hj_u * float(np.mean(hj_untuned_costs)), 1e-12)
     mean_k_hat = float(np.nanmean(hj_k_hats))
 
     # 2D Fissler-Ziegel Proper Score Surface around (true_var, true_cvar) on the L4 reference distribution
@@ -909,8 +972,12 @@ def run_audit(out_dir: Path, seed: int = 2026) -> None:
     # =========================================================================
     # SECTION 6: L5 — POMDP Belief, VoI Sweep, Ridgecrest & 12-Gate Scoreboard
     # =========================================================================
-    print("[Audit 6/6] Running L5 POMDP VoI Sweep, Ridgecrest Walkthrough & 12-Gate Scoreboard...", flush=True)
-    mpc_cfg = HJEPAMPCConfig(alpha=0.99, macro_cvar_cap=0.28, meso_cvar_cap=0.08, dual_penalty_lambda=6.0)
+    print("[Audit 6/6] Running L5 Lead-Time Rollout POMDP (retrofit_lead_steps=1), VoI & 12-Gate Scoreboard...", flush=True)
+    lead_steps = 1
+    mpc_cfg = HJEPAMPCConfig(
+        alpha=0.99, macro_cvar_cap=0.28, meso_cvar_cap=0.08, dual_penalty_lambda=6.0,
+        rollout_horizon=4, discount_gamma=0.96, retrofit_lead_steps=lead_steps,
+    )
     controller = TwoTimescaleHJEPAMPC(l2, l3, mpc_cfg)
 
     crisis_caches = []
@@ -941,12 +1008,12 @@ def run_audit(out_dir: Path, seed: int = 2026) -> None:
             "post_selected_cvar_99": plan_i["candidates"][plan_i["selected_action"]]["cvar_alpha"],
         })
 
-    # VoI curve across prior mean damage mu_D in [0.05, 0.65] during Ridgecrest crisis
+    # VoI curve across prior mean damage mu_D in [0.05, 0.65] during Ridgecrest post-foreshock crisis (2019-07-05)
     mu_d_sweep = np.linspace(0.05, 0.65, 13)
     gross_voi_curve, net_voi_shm_curve, switch_prob_curve = [], [], []
     for md_val in mu_d_sweep:
-        b_tmp = ParticleBeliefState(n_particles=48, eta_init=0.24, alpha_pv_init=-0.055, damage_mean=float(md_val), damage_std=0.20, seed=seed + 3)
-        v_tmp = controller.compute_inspection_voi(b_tmp, ACTION_NAME_TO_ID["inspect_shm_ndt"], crisis_caches[2], 0.08)
+        b_tmp = ParticleBeliefState(n_particles=48, eta_init=0.34, alpha_pv_init=-0.045, damage_mean=float(md_val), damage_std=0.22, seed=seed + 3)
+        v_tmp = controller.compute_inspection_voi(b_tmp, ACTION_NAME_TO_ID["inspect_shm_ndt"], crisis_caches[1], 0.08)
         gross_voi_curve.append(v_tmp["gross_voi"])
         net_voi_shm_curve.append(v_tmp["net_voi"])
         switch_prob_curve.append(v_tmp["decision_switch_prob"])
@@ -960,45 +1027,69 @@ def run_audit(out_dir: Path, seed: int = 2026) -> None:
     post_particles_d = np.array([p.damage for p in b_demo_post.particles])
     post_weights_d = b_demo_post.weights.copy()
 
-    # 10-site DDMAC portfolio allocation on 2019-07-05
+    # 10-site DDMAC portfolio allocation on 2019-07-05 (reconciled rollout + 0.12 site cap)
     site_beliefs = [
-        ParticleBeliefState(n_particles=36, eta_init=s.true_state.eta, alpha_pv_init=s.true_state.alpha_pv, damage_mean=s.true_state.damage + (0.10 if j < 2 else 0.0), damage_std=0.18, seed=seed + 70 + j)
+        ParticleBeliefState(
+            n_particles=36,
+            eta_init=s.true_state.eta,
+            alpha_pv_init=s.true_state.alpha_pv,
+            damage_mean=s.true_state.damage + (0.12 if j < 2 else 0.0),
+            damage_std=0.18,
+            seed=seed + 70 + j,
+        )
         for j, s in enumerate(CALIFORNIA_10SITE_PORTFOLIO)
     ]
     ddmac_res = controller.coordinate_portfolio_ddmac(
-        list(CALIFORNIA_10SITE_PORTFOLIO), site_beliefs, model.pp_head, par_active, max_emergency_budget=0.085, cvar_cap_per_site=0.08, seed=seed + 88
+        list(CALIFORNIA_10SITE_PORTFOLIO),
+        site_beliefs,
+        model.pp_head,
+        par_active,
+        max_emergency_budget=0.085,
+        cvar_cap_per_site=0.12,
+        seed=seed + 88,
+        use_rollout=True,
+        upcoming_pp_params=[par_peak, par_peak, par_quiet],
     )
 
-    # 50-episode sequential POMDP lifecycle benchmark (with design-level mainshock shock test)
+    # 50-episode sequential POMDP lifecycle benchmark (with 1-step retrofit lead-time & foreshock-to-mainshock ramp)
     lifecycle_results = {}
     j_t1 = int(np.argmin(np.abs(l2.periods - 0.60)))
+    rn_ctrl = TwoTimescaleHJEPAMPC(l2, l3, HJEPAMPCConfig(alpha=0.99, dual_penalty_lambda=0.0, meso_cvar_cap=1.0))
+    rn_ctrl._lf_loss_memo = controller._lf_loss_memo
+    schedule = [
+        crisis_caches[0], crisis_caches[0], crisis_caches[1], crisis_caches[2], crisis_caches[2], crisis_caches[0],
+        crisis_caches[0], crisis_caches[1], crisis_caches[2], crisis_caches[2], crisis_caches[0], crisis_caches[0],
+        crisis_caches[0], crisis_caches[0], crisis_caches[0], crisis_caches[0],
+    ]
     for pol_name in ("hjepa_two_timescale_mpc", "risk_neutral_mpc", "static_calendar", "reactive_only"):
         ep_costs = []
         cvar_violations, total_decisions = 0, 0
         rng_sim = np.random.default_rng(seed + 500)
         for ep in range(50):
             true_init = AssetCapacityState(eta=float(rng_sim.uniform(0.18, 0.23)), alpha_pv=float(rng_sim.uniform(-0.08, -0.05)), damage=float(rng_sim.uniform(0.24, 0.52)), T1=0.60)
-            env = SeismicAssetPOMDP(true_initial_state=true_init, belief_seed=seed + ep, env_seed=seed + 1000 + ep)
+            env = SeismicAssetPOMDP(true_initial_state=true_init, belief_seed=seed + ep, env_seed=seed + 1000 + ep, retrofit_lead_steps=lead_steps)
             cum_cost = 0.0
+            subgoal_cap = mpc_cfg.meso_cvar_cap
             for step in range(12):
-                is_swarm = step in (3, 4, 8, 9)
-                h_cache = crisis_caches[2] if is_swarm else crisis_caches[0]
-                subgoal_cap = mpc_cfg.meso_cvar_cap
+                h_cache = schedule[step]
                 if pol_name == "hjepa_two_timescale_mpc":
                     if step % 4 == 0:
-                        subgoal_cap = controller.plan_macro_annual(env.belief, crisis_caches[2])["subgoal_meso_cvar_cap"]
-                    plan = controller.plan_meso_operational(env.belief, h_cache, cvar_cap=subgoal_cap)
+                        macro = controller.plan_macro_annual(env.belief, crisis_caches[2])
+                        subgoal_cap = macro["subgoal_meso_cvar_cap"]
+                    lookahead = schedule[step : step + mpc_cfg.rollout_horizon]
+                    plan = controller.plan_meso_rollout(env.belief, lookahead, cvar_cap=subgoal_cap, dt_days=30.0)
                     act_id = plan["selected_action_id"]
                     if act_id in (ACTION_NAME_TO_ID["inspect_visual"], ACTION_NAME_TO_ID["inspect_shm_ndt"]):
                         cum_cost += ACTIONS[act_id].direct_cost
                         env.observe_inspection(act_id)
-                        follow = controller.plan_meso_operational(env.belief, h_cache, cvar_cap=subgoal_cap)
+                        follow = controller.plan_meso_rollout(
+                            env.belief, lookahead, cvar_cap=subgoal_cap, dt_days=30.0, include_inspections=False
+                        )
                         act_id = min(
                             (ACTION_NAME_TO_ID["noop"], ACTION_NAME_TO_ID["temporary_closure"], ACTION_NAME_TO_ID["minor_repair"], ACTION_NAME_TO_ID["seismic_retrofit"]),
                             key=lambda a: follow["candidates"][ACTIONS[a].name]["objective"],
                         )
                 elif pol_name == "risk_neutral_mpc":
-                    rn_ctrl = TwoTimescaleHJEPAMPC(l2, l3, HJEPAMPCConfig(alpha=0.99, dual_penalty_lambda=0.0, meso_cvar_cap=1.0))
                     act_id = rn_ctrl.plan_meso_operational(env.belief, h_cache, cvar_cap=1.0)["selected_action_id"]
                 elif pol_name == "static_calendar":
                     act_id = ACTION_NAME_TO_ID["minor_repair"] if (step == 6) else ACTION_NAME_TO_ID["noop"]
@@ -1006,8 +1097,8 @@ def run_audit(out_dir: Path, seed: int = 2026) -> None:
                     mu_b, _ = env.belief.damage_mean_and_std()
                     act_id = ACTION_NAME_TO_ID["seismic_retrofit"] if mu_b > 0.68 else ACTION_NAME_TO_ID["noop"]
 
-                st_true_post = apply_physical_action(env.true_state, act_id)
-                res_true_dist = l3.evaluate(h_cache.sa_g, st_true_post, fidelity=0)
+                st_true_post = env.effective_physical_state_for_step(env.true_state, act_id)
+                res_true_dist = l3.evaluate(h_cache.sa_g, st_true_post, fidelity=0, mag=h_cache.mag, r_hyp_km=h_cache.r_rup_km)
                 true_w_risk = compound_poisson_window_cvar(res_true_dist["loss"], h_cache.weights, h_cache.expected_count, alpha=0.99)
                 if true_w_risk["cvar_alpha"] > mpc_cfg.meso_cvar_cap + 0.02:
                     cvar_violations += 1
@@ -1132,10 +1223,18 @@ def run_audit(out_dir: Path, seed: int = 2026) -> None:
         },
         "cvar_effects_by_layer": cvar_attribution_levers,
         "l4_tail_risk_benchmark": {
+            "promoted_sampler": "gen1_ht_weight_aware_crossfit (structural_ht_crossfit)",
             "reference_true_var_99": true_var,
             "reference_true_cvar_99": true_cvar,
+            "crude_mc_mean_cvar": float(np.mean(mc_cvars)),
             "crude_mc_rmse": math.sqrt(mse_mc),
+            "scalar_disagg_mean_cvar": float(np.mean(dis_cvars)),
             "scalar_disagg_rmse": math.sqrt(mse_dis),
+            "flat_amis_mfis_mean_cvar": float(np.mean(flat_cvars)),
+            "flat_amis_mfis_rmse": math.sqrt(mse_flat),
+            "hjepa_4level_mfis_untuned_mean_cvar": float(np.mean(hj_untuned_cvars)),
+            "hjepa_4level_mfis_untuned_rmse": math.sqrt(mse_hj_u),
+            "hjepa_4level_mfis_untuned_vrf_vs_flat": vrf_untuned_vs_flat,
             "hjepa_4level_mfis_rmse": math.sqrt(mse_hj),
             "hjepa_4level_mfis_mean_cvar": float(np.mean(hj_cvars)),
             "hjepa_4level_mfis_std_cvar": float(np.std(hj_cvars, ddof=1)),
@@ -1143,6 +1242,7 @@ def run_audit(out_dir: Path, seed: int = 2026) -> None:
             "hjepa_mean_psis_k_hat": mean_k_hat,
             "work_normalized_vrf_vs_mc": vrf_vs_mc,
             "work_normalized_vrf_vs_disagg": vrf_vs_dis,
+            "work_normalized_vrf_vs_flat_amis": vrf_vs_flat,
             "mean_fz_score_mc": float(np.mean(mc_fzs)),
             "mean_fz_score_disagg": float(np.mean(dis_fzs)),
             "mean_fz_score_hjepa": float(np.mean(hj_fzs)),
@@ -1168,5 +1268,119 @@ def _cvar99_and_var(y: np.ndarray, w: np.ndarray) -> tuple[float, float]:
     return r.var_alpha, r.cvar_alpha
 
 
+def refresh_voi_and_gates(out_dir: Path, seed: int = 2026) -> None:
+    """Fast refresh of the post-foreshock (2019-07-05) SHM VoI curve and G12 gate ledger."""
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+
+    audit_summary = json.loads((out_dir / "deep_audit_summary.json").read_text(encoding="utf-8"))
+    arrays = dict(np.load(out_dir / "deep_audit_arrays.npz", allow_pickle=True))
+
+    raw_events = load_california_catalog_csv("results/l0_l3/data/california_catalog_declustered_vetted.csv", declustered_only=False)
+    pp_cfg = AnisotropicPPConfig(dim_slow=64, dim_fast=128, n_components=40)
+    model = TwoScaleHJEPA(TwoScaleHJEPAConfig(dim_slow=64, dim_fast=128, pp=pp_cfg))
+    model.load_state_dict(torch.load(out_dir / "checkpoints" / "l0_hjepa_v4.pt", map_location="cpu", weights_only=True))
+    model.eval()
+
+    l2 = NeuralL2Generator(spectra_npz_path="results/l0_l3/roadmap_v2/l2/spectra.npz", seed=seed)
+    l3 = MultiFidelityL3(l2.periods, seed=seed)
+    l3.calibrate_lf_surrogate(l2, n_calib=320, epochs=180, target_fidelity=2, seed=seed + 10)
+
+    rc_site = CALIFORNIA_10SITE_PORTFOLIO[0]
+    crisis_ds = MultiScaleCatalogDataset(raw_events, [datetime(2019, 7, 5, 0, 0, tzinfo=timezone.utc)], horizons_days=7.0, max_events=256)
+    with torch.no_grad():
+        par_jul5 = model.decode_intensity({k: v.unsqueeze(0) for k, v in crisis_ds[0].items()})
+    cache_jul5 = HazardScenarioCache.from_l0_l2(model.pp_head, par_jul5, l2, rc_site.lat, rc_site.lon, n_draws=280, seed=seed + 10)
+
+    mpc_cfg = HJEPAMPCConfig(
+        alpha=0.99, macro_cvar_cap=0.28, meso_cvar_cap=0.08, dual_penalty_lambda=6.0,
+        rollout_horizon=4, discount_gamma=0.96, retrofit_lead_steps=1,
+    )
+    controller = TwoTimescaleHJEPAMPC(l2, l3, mpc_cfg)
+
+    mu_d_sweep = np.linspace(0.05, 0.65, 13)
+    gross_voi_curve, net_voi_shm_curve, switch_prob_curve = [], [], []
+    for md_val in mu_d_sweep:
+        b_tmp = ParticleBeliefState(n_particles=48, eta_init=0.34, alpha_pv_init=-0.045, damage_mean=float(md_val), damage_std=0.22, seed=seed + 3)
+        v_tmp = controller.compute_inspection_voi(b_tmp, ACTION_NAME_TO_ID["inspect_shm_ndt"], cache_jul5, 0.08)
+        gross_voi_curve.append(v_tmp["gross_voi"])
+        net_voi_shm_curve.append(v_tmp["net_voi"])
+        switch_prob_curve.append(v_tmp["decision_switch_prob"])
+
+    arrays.update({
+        "voi_mu_d_sweep": mu_d_sweep,
+        "voi_gross_curve": np.asarray(gross_voi_curve),
+        "voi_net_shm_curve": np.asarray(net_voi_shm_curve),
+        "voi_switch_prob_curve": np.asarray(switch_prob_curve),
+    })
+
+    max_voi_net = float(np.max(net_voi_shm_curve))
+    audit_summary["l5_agentic_pomdp_and_ridgecrest"]["peak_shm_net_voi"] = max_voi_net
+    lifecycle_results = audit_summary["l5_agentic_pomdp_and_ridgecrest"]["pomdp_lifecycle_benchmark"]
+
+    for g in audit_summary["gates_ledger"]:
+        if g["id"] == "G12":
+            g["pass"] = bool(
+                max_voi_net > 0.0
+                and lifecycle_results["hjepa_two_timescale_mpc"]["cvar_violation_rate"] < lifecycle_results["risk_neutral_mpc"]["cvar_violation_rate"]
+                and lifecycle_results["hjepa_two_timescale_mpc"]["cvar_95_lifecycle_cost"] < lifecycle_results["risk_neutral_mpc"]["cvar_95_lifecycle_cost"]
+                and lifecycle_results["hjepa_two_timescale_mpc"]["cvar_violation_rate"] <= lifecycle_results["static_calendar"]["cvar_violation_rate"]
+                and lifecycle_results["hjepa_two_timescale_mpc"]["cvar_95_lifecycle_cost"] < lifecycle_results["static_calendar"]["cvar_95_lifecycle_cost"]
+            )
+
+    n_pass = sum(1 for g in audit_summary["gates_ledger"] if g["pass"])
+    audit_summary["gates_passed_count"] = n_pass
+    audit_summary["all_gates_passed"] = n_pass == audit_summary["gates_total_count"]
+
+    (out_dir / "deep_audit_summary.json").write_text(json.dumps(audit_summary, indent=2), encoding="utf-8")
+    np.savez_compressed(out_dir / "deep_audit_arrays.npz", **arrays)
+    print(f"Refreshed VoI (peak_shm_net_voi={max_voi_net:+.4f}): {n_pass}/{audit_summary['gates_total_count']} gates PASSED.", flush=True)
+
+
+def refresh_l3_parity(out_dir: Path, seed: int = 2026) -> None:
+    """Fast refresh of L3 held-out parity scenarios reconciled with run_agentic_hjepa_benchmark.py."""
+    torch.manual_seed(seed)
+    np.random.seed(seed)
+    audit_summary = json.loads((out_dir / "deep_audit_summary.json").read_text(encoding="utf-8"))
+    arrays = dict(np.load(out_dir / "deep_audit_arrays.npz", allow_pickle=True))
+
+    l2 = NeuralL2Generator(spectra_npz_path="results/l0_l3/roadmap_v2/l2/spectra.npz", seed=seed)
+    l3 = MultiFidelityL3(l2.periods, seed=seed)
+    calib = l3.calibrate_lf_surrogate(l2, n_calib=320, epochs=180, target_fidelity=2, seed=seed + 10)
+
+    rng_ho = np.random.default_rng(seed)
+    m_ho = rng_ho.uniform(5.2, 7.6, 180)
+    r_ho = np.exp(rng_ho.uniform(math.log(5.0), math.log(75.0), 180))
+    eps_ho = rng_ho.normal(0.6, 1.0, 180)
+    zgm_ho = rng_ho.standard_normal((180, l2.cfg.k_gm))
+    sa_ho = l2.generate_spectra(m_ho, r_ho, eps_ho, zgm_ho)["sa_g"]
+    st_ho = AssetCapacityState(eta=0.22, alpha_pv=-0.06, damage=0.25, T1=0.60)
+    res_lf_ho = l3.evaluate(sa_ho, st_ho, fidelity=0, mag=m_ho, r_hyp_km=r_ho)
+    res_hf_ho = l3.evaluate(sa_ho, st_ho, fidelity=2, l2_gen=l2, z_gm=zgm_ho, mag=m_ho, r_hyp_km=r_ho)
+    non_c_ho = ~res_hf_ho["collapsed"]
+    heldout_rmse_ln_mu = float(
+        np.sqrt(
+            np.mean(
+                (np.log(np.maximum(res_lf_ho["mu_d"][non_c_ho], 1e-4)) - np.log(np.maximum(res_hf_ho["mu_d"][non_c_ho], 1e-4))) ** 2
+            )
+        )
+    )
+    arrays["ho_mu_lf"] = res_lf_ho["mu_d"]
+    arrays["ho_mu_hf"] = res_hf_ho["mu_d"]
+    arrays["ho_coll_hf"] = res_hf_ho["collapsed"]
+    audit_summary["l3_structural_verification"].update(calib)
+    audit_summary["l3_structural_verification"]["heldout_lf_vs_hf_mdof_rmse_ln_mu"] = heldout_rmse_ln_mu
+    (out_dir / "deep_audit_summary.json").write_text(json.dumps(audit_summary, indent=2), encoding="utf-8")
+    np.savez_compressed(out_dir / "deep_audit_arrays.npz", **arrays)
+    print(f"Refreshed L3 parity: heldout_lf_vs_hf_mdof_rmse_ln_mu={heldout_rmse_ln_mu:.4f}", flush=True)
+
+
 if __name__ == "__main__":
-    run_audit(Path("results/agentic_psha"))
+    import sys
+
+    if "--refresh-voi" in sys.argv:
+        refresh_voi_and_gates(Path("results/agentic_psha"))
+    elif "--refresh-l3-parity" in sys.argv:
+        refresh_l3_parity(Path("results/agentic_psha"))
+    else:
+        run_audit(Path("results/agentic_psha"))

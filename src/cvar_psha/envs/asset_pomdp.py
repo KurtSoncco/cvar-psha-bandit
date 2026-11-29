@@ -101,13 +101,20 @@ def apply_physical_action(state: AssetCapacityState, action_id: int) -> AssetCap
     if spec.name == "temporary_closure":
         return replace(base, closed=True)
     if spec.name == "minor_repair":
-        return replace(base, damage=max(0.0, 0.25 * base.damage))
-    if spec.name == "seismic_retrofit":
-        # Upgrades base-shear strength and removes negative post-yield softening!
+        # Emergency column shoring / epoxy injection with work-zone closure during active repair
         return replace(
             base,
-            eta=max(base.eta, 0.38),
-            alpha_pv=max(base.alpha_pv, 0.02),
+            closed=True,
+            eta=max(base.eta, min(0.30, base.eta + 0.05)),
+            alpha_pv=max(base.alpha_pv, -0.035),
+            damage=max(0.0, 0.20 * base.damage),
+        )
+    if spec.name == "seismic_retrofit":
+        # Upgrades base-shear strength, confinement ductility, and removes post-yield softening!
+        return replace(
+            base,
+            eta=max(base.eta, 0.46),
+            alpha_pv=max(base.alpha_pv, 0.03),
             damage=0.02,
         )
     raise ValueError(f"Unknown action_id={action_id}")
@@ -173,7 +180,7 @@ class ParticleBeliefState:
         for p in self.particles:
             p_act = apply_physical_action(p, action_id)
             d_new = float(np.clip(p_act.damage + drift + self.rng.normal(0.0, noise_sd), 0.0, 0.92))
-            new_particles.append(replace(p_act, damage=d_new))
+            new_particles.append(replace(p_act, damage=d_new, closed=False))
         self.particles = new_particles
 
     def assimilate_inspection(self, obs_damage: float, obs_sigma: float) -> None:
@@ -255,6 +262,7 @@ class SeismicAssetPOMDP:
         true_initial_state: AssetCapacityState | None = None,
         belief_seed: int = 0,
         env_seed: int = 100,
+        retrofit_lead_steps: int = 0,
     ):
         self.true_state = true_initial_state or AssetCapacityState(eta=0.21, alpha_pv=-0.065, damage=0.32)
         self.belief = ParticleBeliefState(
@@ -267,6 +275,15 @@ class SeismicAssetPOMDP:
             seed=belief_seed,
         )
         self.rng = np.random.default_rng(env_seed)
+        self.retrofit_lead_steps = max(0, int(retrofit_lead_steps))
+        self.pending_retrofit_steps = 0
+
+    def effective_physical_state_for_step(self, state: AssetCapacityState, action_id: int) -> AssetCapacityState:
+        """Return physical state active during the current hazard window (respecting retrofit lead-time)."""
+        if self.retrofit_lead_steps > 0 and action_id == ACTION_NAME_TO_ID["seismic_retrofit"] and self.pending_retrofit_steps == 0:
+            # Capital retrofit starts mobilization/construction; current step still faces un-upgraded structure
+            return apply_physical_action(state, ACTION_NAME_TO_ID["noop"])
+        return apply_physical_action(state, action_id)
 
     def observe_inspection(self, action_id: int) -> float | None:
         spec = ACTIONS[action_id]
@@ -287,9 +304,18 @@ class SeismicAssetPOMDP:
         realized_edps: dict[str, float] | None = None,
     ) -> dict[str, float]:
         spec = ACTIONS[action_id]
-        # Apply action to true hidden state & belief
-        self.true_state = apply_physical_action(self.true_state, action_id)
-        self.belief.transition_action_and_aging(action_id, dt_days)
+        delayed_retrofit = (
+            self.retrofit_lead_steps > 0
+            and action_id == ACTION_NAME_TO_ID["seismic_retrofit"]
+            and self.pending_retrofit_steps == 0
+        )
+        if delayed_retrofit:
+            # Mobilization step: physical upgrade completes after construction window
+            self.true_state = apply_physical_action(self.true_state, ACTION_NAME_TO_ID["noop"])
+            self.belief.transition_action_and_aging(ACTION_NAME_TO_ID["noop"], dt_days)
+        else:
+            self.true_state = apply_physical_action(self.true_state, action_id)
+            self.belief.transition_action_and_aging(action_id, dt_days)
 
         # Compute multi-period intensity when full spectrum is provided
         im_eff = float(realized_max_sa_g)
@@ -320,8 +346,25 @@ class SeismicAssetPOMDP:
             new_d = 0.95
         else:
             new_d = float(np.clip(self.true_state.damage + d_age + d_eq, 0.0, 0.95))
-        self.true_state = replace(self.true_state, damage=new_d)
+        self.true_state = replace(self.true_state, damage=new_d, closed=False)
         self.belief.assimilate_post_event_shaking(im_eff)
+
+        # Advance any in-progress capital retrofit mobilization
+        if self.pending_retrofit_steps > 0:
+            self.pending_retrofit_steps -= 1
+            if self.pending_retrofit_steps == 0:
+                self.true_state = apply_physical_action(self.true_state, ACTION_NAME_TO_ID["seismic_retrofit"])
+                self.belief.particles = [
+                    apply_physical_action(p, ACTION_NAME_TO_ID["seismic_retrofit"]) for p in self.belief.particles
+                ]
+        elif delayed_retrofit:
+            if self.retrofit_lead_steps == 1:
+                self.true_state = apply_physical_action(self.true_state, ACTION_NAME_TO_ID["seismic_retrofit"])
+                self.belief.particles = [
+                    apply_physical_action(p, ACTION_NAME_TO_ID["seismic_retrofit"]) for p in self.belief.particles
+                ]
+            else:
+                self.pending_retrofit_steps = self.retrofit_lead_steps - 1
 
         return {
             "action_cost": spec.direct_cost,

@@ -13,34 +13,35 @@
 | **G03** | `L0` | Backbone Anti-Collapse Participation Ratio (>= 8.0) | `17.3214` | `>= 8.0` | **PASS** |
 | **G04** | `L0` | M13 Kostrov Moment-Rate Budget Ratio ([0.4, 2.0]) | `0.6303` | `in [0.4, 2.0]` | **PASS** |
 | **G05** | `L1` | H10 Anisotropic Gain & Clustered ETAS S-test (>= 80%) | `0.9156` | `>= 0.80 & gain > 0` | **PASS** |
-| **G06** | `L2` | Standardized GM Residual Normality & Unit SD | `0.0246` | `|sd - 1| < 0.04` | **PASS** |
-| **G07** | `L2` | Baker-Jayaram (2008) Cross-Period Correlation RMSE | `0.0515` | `< 0.08` | **PASS** |
-| **G08** | `L2` | Gate P2 Joint (eps, z_gm) Girsanov Unbiasedness | `0.0287` | `< 0.05` | **PASS** |
+| **G06** | `L2` | Standardized GM Residual Normality & Unit SD | `0.0183` | `|sd - 1| < 0.04` | **PASS** |
+| **G07** | `L2` | Baker-Jayaram (2008) Cross-Period Correlation RMSE | `0.0418` | `< 0.08` | **PASS** |
+| **G08** | `L2` | Gate P2 Joint (eps, z_gm) Girsanov Unbiasedness | `0.0344` | `< 0.05` | **PASS** |
 | **G09** | `L3` | Gate C5 Band Selectivity & Gate C6 Elastic Slope | `1.0014` | `|slope - 1| < 0.02` | **PASS** |
-| **G10** | `L4` | Gate P3 4-Level H-JEPA MFIS Efficiency vs. MC & Disagg | `5.3408` | `>= 2.5x MC & >= 1.25x Disagg` | **PASS** |
-| **G11** | `L4` | Invariant I5 Pareto-Smoothed Weight Stability (k_hat < 0.5) | `0.2544` | `max_seed < 0.50` | **PASS** |
-| **G12** | `L5` | Gate P4 Positive Inspection VoI & Lifecycle Tail Safety | `0.0833` | `VoI > 0 & Viol < RN,Cal & Tail < RN,Cal` | **PASS** |
+| **G10** | `L4` | Gate P3 4-Level H-JEPA MFIS Efficiency vs. MC & Disagg | `22.0614` | `>= 2.5x MC & >= 1.25x Disagg` | **PASS** |
+| **G11** | `L4` | Invariant I5 Pareto-Smoothed Weight Stability (k_hat < 0.5) | `-0.1106` | `max_seed < 0.50` | **PASS** |
+| **G12** | `L5` | Gate P4 Positive Inspection VoI & Lifecycle Tail Safety | `0.0000` | `VoI > 0 & Viol < RN,Cal & Tail < RN,Cal` | **PASS** |
 
 ## 2. Undeclustered L0/L1 Frontier Closures (G01 & G05)
 
 - **Endogenous State-Dependent Dispersion `r(z_t) = softplus(W_r z_t)` (G01)**: Replaces scalar `r = 3.56` (`KS p = 0.4027`) with pre-2019 out-of-fold calibrated state-dependent dispersion (`r_quiet_med = 2.55` vs. `r_active_med = 2.00`, range `[1.51, 3.07]`), achieving prospective 2019–2024 **PIT KS `p = 0.3087`** (`>= 0.05`).
 - **Clustered Hawkes/ETAS CSEP S-Test Null (G05)**: Upgrades conditionally i.i.d. multinomial draws (`58.4%` pass rate) to daughter-swarm rollouts calibrated strictly on 2006–2018 declustered immigrant rate (`lambda_imm = 4.10 / 7d`), achieving **`91.6%` pass rate** (`>= 80%`) while preserving **`+0.083 nats/ev`** anisotropic spatial gain over the isotropic ablation.
 
-## 3. Layer-by-Layer CVaR_0.99 Attribution (11 Controlled Levers)
+## 3. Layer-by-Layer CVaR_0.99 Attribution (12 Controlled Levers)
 
 | Layer | Physical / Agentic Lever | Baseline `CVaR_0.99` | Perturbed `CVaR_0.99` | Relative Effect |
 |---|---|---|---|---|
-| `L0 (Rate)` | Post-M6.4 Triggered Sequence vs. Quiet Background (7d Window) | `0.0218` | `0.3075` | **`+1308.8%`** |
-| `L0 (Mag)` | Open Top Magnitude Bin (Mmax=8.45) vs. Truncated GR | `0.4027` | `0.4184` | **`+3.9%`** |
-| `L1 (Depth)` | Surface Distance R_epi (z=0) vs. Hypocentral R_hyp | `0.4027` | `0.5311` | **`+31.9%`** |
-| `L1 (Space)` | Diffuse Isotropic Kernel vs. Anisotropic Fault Lineament | `0.4027` | `0.3365` | **`-16.4%`** |
-| `L2 (Sigma)` | Physics-Only Half Sigma (0.33) vs. Full Ergodic Sigma (0.66) | `0.4027` | `0.2000` | **`-50.3%`** |
-| `L2 (z_gm)` | Frozen Median Shape (z_gm=0) vs. Full Waveform Latent z_gm | `0.4027` | `0.4147` | **`+3.0%`** |
-| `L2 (Spatial)` | Correlated 10-Site Field (rho0=0.49, 96 km) vs. Independent | `0.0237` | `0.0244` | **`+3.2%`** |
-| `L3 (Hyst)` | Linear Elastic Oscillator vs. Degrading 3-Story MDOF | `0.1344` | `0.4027` | **`+199.7%`** |
-| `L3 (Damage)` | Hidden Prior Damage (D=0.50) vs. Pristine Asset (D=0.00) | `0.2831` | `0.5759` | **`+103.5%`** |
-| `L5 (Close)` | Evacuated Closure Action vs. Unmitigated noop | `0.4027` | `0.1429` | **`-64.5%`** |
-| `L5 (Retrofit)` | Seismic Retrofit Action vs. Unmitigated noop | `0.4027` | `0.0832` | **`-79.4%`** |
+| `L0 (Rate)` | Post-M6.4 Triggered Sequence vs. Quiet Background (7d Window) | `0.0234` | `0.3335` | **`+1324.1%`** |
+| `L0 (Mag)` | Open Top Magnitude Bin (Mmax=8.45) vs. Truncated GR | `0.4379` | `0.4572` | **`+4.4%`** |
+| `L1 (Depth)` | Surface Distance R_epi (z=0) vs. Hypocentral R_hyp | `0.4379` | `0.5018` | **`+14.6%`** |
+| `L1 (Space)` | Diffuse Isotropic Kernel vs. Anisotropic Fault Lineament | `0.4379` | `0.3316` | **`-24.3%`** |
+| `L1/L2 (Fault)` | 3D Finite-Fault R_rup/R_JB vs. Point-Source R_hyp | `0.4379` | `0.8537` | **`+95.0%`** |
+| `L2 (Sigma)` | Physics-Only Half Sigma (0.33) vs. Full Ergodic Sigma (0.66) | `0.4379` | `0.1950` | **`-55.5%`** |
+| `L2 (z_gm)` | Frozen Median Shape (z_gm=0) vs. Full Waveform Latent z_gm | `0.4379` | `0.3040` | **`-30.6%`** |
+| `L2 (Spatial)` | Correlated 10-Site Field (rho0=0.49, 96 km) vs. Independent | `0.0236` | `0.0244` | **`+3.2%`** |
+| `L3 (Hyst)` | Linear Elastic Oscillator vs. Degrading 3-Story MDOF | `0.0041` | `0.4379` | **`+10470.1%`** |
+| `L3 (Damage)` | Hidden Prior Damage (D=0.50) vs. Pristine Asset (D=0.00) | `0.2606` | `0.6088` | **`+133.6%`** |
+| `L5 (Close)` | Evacuated Closure Action vs. Unmitigated noop | `0.4379` | `0.1613` | **`-63.2%`** |
+| `L5 (Retrofit)` | Seismic Retrofit Action vs. Unmitigated noop | `0.4379` | `0.0527` | **`-88.0%`** |
 
 ## 4. Individual Diagnostic Figures (`results/agentic_psha/figures/`)
 

@@ -260,9 +260,10 @@ def generate_all_plots_and_markdown(out_dir: str | Path) -> list[Path]:
     k_hats = payload["p3_hjepa_k_hats"]
     seeds_x = np.arange(1, len(k_hats) + 1)
     ax.bar(seeds_x, k_hats, color="#2980b9", alpha=0.85, label="Batch Pareto k_hat")
+    ax.axhline(0.0, color="#555555", linewidth=0.8)
     ax.axhline(0.5, color="#f39c12", linestyle="--", linewidth=1.4, label="k = 0.5 (Good threshold)")
     ax.axhline(0.7, color="#c0392b", linestyle="-", linewidth=1.6, label="k = 0.7 (Reliability limit)")
-    ax.set_ylim(0.0, 0.82)
+    ax.set_ylim(min(-0.55, float(np.min(k_hats)) - 0.08), 0.82)
     ax.set_xlabel("Independent Seed Index")
     ax.set_ylabel("PSIS Shape Diagnostic k_hat")
     ax.set_title(
@@ -329,7 +330,8 @@ def generate_all_plots_and_markdown(out_dir: str | Path) -> list[Path]:
     y_idx = np.arange(len(site_names))
     ax.barh(y_idx + 0.18, c_before, height=0.35, color="#e74c3c", alpha=0.8, label="Pre-Action CVaR_0.99")
     ax.barh(y_idx - 0.18, c_after, height=0.35, color="#2ecc71", alpha=0.85, label="Post-DDMAC CVaR_0.99")
-    ax.axvline(0.08, color="#2c3e50", linestyle=":", linewidth=1.3)
+    ddmac_cap = float(p4["portfolio_10site_ddmac_2019_07_05"].get("cvar_cap_per_site", 0.12))
+    ax.axvline(ddmac_cap, color="#2c3e50", linestyle=":", linewidth=1.3, label=f"Site Cap = {ddmac_cap:.2f}")
     ax.set_yticks(y_idx)
     ax.set_yticklabels(site_names, fontsize=8)
     ax.invert_yaxis()
@@ -377,8 +379,8 @@ def generate_all_plots_and_markdown(out_dir: str | Path) -> list[Path]:
         "| Gate | Layer | Key Metric | Measured Value | Verdict |",
         "|---|---|---|---|---|",
         f"| **P1** | L0 / L1 Two-Scale H-JEPA + Anisotropic PP | H9 OOS gain vs. Excitation / S-test / Backbone PR / Moment ratio | `{p1['ll_gain_hjepa_vs_excitation_nats_per_ev']:+.3f} nats/ev` / `{p1['s_test_pass_rate_anisotropic']:.1%}` (vs `{p1['s_test_pass_rate_isotropic_ablation']:.1%}` iso) / `PR = {p1['backbone_collapse_diagnostics']['participation_ratio']:.2f}` / `{p1['moment_rate_ratio_to_observed']:.2f}x` | **{'PASS' if p1['gate_P1_pass'] else 'FAIL'}** |",
-        f"| **P2** | L2 / L3 Neural Wavelet-Packet Generator (`NeuralL2Generator`) & 3-Fidelity Wrapper | Girsanov tail rel. error / Gate C5 Selectivity / Gate C6 Elastic Slope | `{p2['girsanov_relative_error']:.2%}` / `{p2['gate_c5_band_selectivity']:.3f}` / `{p2['gate_c6_elastic_slope']:.4f}` | **{'PASS' if p2['gate_P2_pass'] else 'FAIL'}** |",
-        f"| **P3** | L4 4-Level Epistemic H-JEPA + MFIS | Work-norm MSE VRF vs. MC & Scalar Disagg / Mean PSIS `k_hat` / HF Query Share | `{p3['work_normalized_mse_reduction_vs_mc']:.2f}x` vs MC, `{p3['work_normalized_mse_reduction_vs_disagg']:.2f}x` vs Disagg / `k_hat = {p3['hjepa_4level_mfis']['mean_psis_k_hat']:.3f}` / `{p3['hjepa_4level_mfis']['mean_hf_query_fraction']:.1%}` | **{'PASS' if p3['gate_P3_pass'] else 'FAIL'}** |",
+        f"| **P2** | L2 / L3 Neural Wavelet-Packet Generator (`NeuralL2Generator`) & 3-Fidelity Wrapper | Girsanov tail rel. error / Held-out `ln(mu)` RMSE / Gate C6 Elastic Slope | `{p2['girsanov_relative_error']:.2%}` / `{p2.get('heldout_lf_vs_hf_mdof_rmse_ln_mu', p2['lf_rmse_ln_mu']):.4f}` / `{p2['gate_c6_elastic_slope']:.4f}` | **{'PASS' if p2['gate_P2_pass'] else 'FAIL'}** |",
+        f"| **P3** | L4 4-Level Epistemic H-JEPA + MFIS (3D Finite-Fault) | Work-norm MSE VRF vs. MC, Disagg & Flat AMIS / Mean PSIS `k_hat` / HF Query Share | `{p3['work_normalized_mse_reduction_vs_mc']:.2f}x` vs MC, `{p3['work_normalized_mse_reduction_vs_disagg']:.2f}x` vs Disagg, `{p3.get('work_normalized_mse_reduction_vs_flat_amis', 1.0):.2f}x` vs Flat AMIS / `k_hat = {p3['hjepa_4level_mfis']['mean_psis_k_hat']:.3f}` / `{p3['hjepa_4level_mfis']['mean_hf_query_fraction']:.1%}` | **{'PASS' if p3['gate_P3_pass'] else 'FAIL'}** |",
         f"| **P4** | L5 Two-Timescale POMDP-MPC & Ridgecrest | Safety violation rate (H-JEPA vs Risk-Neutral) / Lifecycle `CVaR_0.95` | `{lc['hjepa_two_timescale_mpc']['cvar_violation_rate']:.1%}` vs `{lc['risk_neutral_mpc']['cvar_violation_rate']:.1%}` / `{lc['hjepa_two_timescale_mpc']['cvar_95_lifecycle_cost']:.3f}` vs `{lc['risk_neutral_mpc']['cvar_95_lifecycle_cost']:.3f}` | **{'PASS' if p4['gate_P4_pass'] else 'FAIL'}** |",
         "",
         "## Phase 4A: Real July 2019 Ridgecrest Sequence Walkthrough (`Ridgecrest_Hwy178_Overpass`)",
@@ -396,7 +398,7 @@ def generate_all_plots_and_markdown(out_dir: str | Path) -> list[Path]:
     if cat_comp:
         md_lines.extend([
             "",
-            "## Phase 4B: Catastrophic M7.5 Soft-Soil Action Differentiation (`Vs30 = 240 m/s`, `R_epi = 3-18 km`)",
+            "## Phase 4B: Catastrophic M7.5 Finite-Fault Soft-Soil Action Differentiation (`Vs30 = 240 m/s`, `R_JB = 3-18 km`)",
             "",
             "| Action | Direct Cost | `CVaR_0.99` | Expected Total Cost | Mean Peak `IDR` | Mean Base Shear `V_b/W` | Mean `PFA` (g) |",
             "|---|---|---|---|---|---|---|",

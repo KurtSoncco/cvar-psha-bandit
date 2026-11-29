@@ -694,6 +694,9 @@ class AnisotropicPointProcessHead(nn.Module):
         site_lon: float | None = None,
         local_radius_km: float | None = 150.0,
         spatial_temp: float = 0.8,
+        include_finite_fault_buffer: bool = False,
+        fault_focus: float = 0.0,
+        fault_focus_scale: float = 0.28,
     ) -> dict[str, np.ndarray]:
         """Sample ``n_draws`` earthquake scenarios with exact importance weights ``w = p/q``.
 
@@ -732,9 +735,17 @@ class AnisotropicPointProcessHead(nn.Module):
         w_comp_prior = np.append((1.0 - c.bg_uniform_eps) * w_fg, c.bg_uniform_eps)
 
         if site_lat is not None and site_lon is not None and local_radius_km is not None:
+            # Expand sampling disc by half-length of an M7.6 rupture (~52 km) when finite-fault buffer is requested
+            eff_radius_km = (
+                float(local_radius_km) + 0.5 * min(120.0, 10.0 ** (-2.44 + 0.59 * min(mmax, 7.6)))
+                if include_finite_fault_buffer
+                else float(local_radius_km)
+            )
             cos_lat = math.cos(math.radians(site_lat))
-            # Estimate per-component capture probability P(R_epi <= local_radius_km | k) via 256-pt quasi-MC
-            n_probe = 256
+            use_focus = float(fault_focus) > 0.0
+            def_loc_eps = 0.22
+            tau_loc = float(np.clip(fault_focus_scale, 0.16, 1.0))
+            n_probe = 1024 if use_focus else 256
             p_in_disc = np.zeros(K + 1, dtype=np.float64)
             u1 = rng.standard_normal((K, n_probe))
             u2 = rng.standard_normal((K, n_probe))
@@ -743,12 +754,39 @@ class AnisotropicPointProcessHead(nn.Module):
             yp = mu_lat[:, None] + u1 * s_maj[:, None] * st + u2 * s_min[:, None] * ct
             in_dom = (xp >= c.min_lon) & (xp <= c.max_lon) & (yp >= c.min_lat) & (yp <= c.max_lat)
             r_km = np.hypot((xp - site_lon) * 111.32 * cos_lat, (yp - site_lat) * 110.57)
+            in_disc_p = in_dom & (r_km <= eff_radius_km)
             for k in range(K):
                 valid = in_dom[k]
-                p_in_disc[k] = float(np.mean(r_km[k, valid] <= local_radius_km)) if np.any(valid) else 0.0
+                p_in_disc[k] = float(np.mean(r_km[k, valid] <= eff_radius_km)) if np.any(valid) else 0.0
+
+            Z_p = np.mean(in_disc_p, axis=1)
+            if use_focus:
+                dx_s = site_lon - mu_lon
+                dy_s = site_lat - mu_lat
+                ct_1, st_1 = np.cos(theta), np.sin(theta)
+                z_par_site = (dx_s * ct_1 + dy_s * st_1) / np.maximum(s_maj, 1e-4)
+                z_perp_site = (-dx_s * st_1 + dy_s * ct_1) / np.maximum(s_min, 1e-4)
+                focus_active = Z_p >= 0.08
+                d_par = np.where(focus_active, np.clip(float(fault_focus) * z_par_site, -2.5, 2.5), 0.0)
+                d_perp = np.where(focus_active, np.clip(float(fault_focus) * z_perp_site, -2.5, 2.5), 0.0)
+                tau_k = np.where(focus_active, tau_loc, 1.0)
+                z1_q = d_par[:, None] + tau_k[:, None] * u1
+                z2_q = d_perp[:, None] + tau_k[:, None] * u2
+                xq = mu_lon[:, None] + z1_q * s_maj[:, None] * ct - z2_q * s_min[:, None] * st
+                yq = mu_lat[:, None] + z1_q * s_maj[:, None] * st + z2_q * s_min[:, None] * ct
+                in_dom_q = (xq >= c.min_lon) & (xq <= c.max_lon) & (yq >= c.min_lat) & (yq <= c.max_lat)
+                in_disc_q = in_dom_q & (np.hypot((xq - site_lon) * 111.32 * cos_lat, (yq - site_lat) * 110.57) <= eff_radius_km)
+                Z_q = np.where(focus_active, (1.0 - def_loc_eps) * np.mean(in_disc_q, axis=1) + def_loc_eps * Z_p, Z_p)
+            else:
+                focus_active = np.zeros(K, dtype=bool)
+                d_par = np.zeros(K, dtype=np.float64)
+                d_perp = np.zeros(K, dtype=np.float64)
+                tau_k = np.ones(K, dtype=np.float64)
+                Z_q = Z_p.copy()
+
             # Uniform background disc fraction
             dom_area_km2 = ((c.max_lon - c.min_lon) * 111.32 * cos_lat) * ((c.max_lat - c.min_lat) * 110.57)
-            p_in_disc[K] = min(1.0, math.pi * (local_radius_km ** 2) / max(dom_area_km2, 1.0))
+            p_in_disc[K] = min(1.0, math.pi * (eff_radius_km ** 2) / max(dom_area_km2, 1.0))
 
             unnorm_local_p = w_comp_prior * p_in_disc
             p_spatial_thin = float(unnorm_local_p.sum())
@@ -758,6 +796,15 @@ class AnisotropicPointProcessHead(nn.Module):
                 p_spatial_thin = 1e-8
                 w_p_cond = w_comp_prior.copy()
         else:
+            use_focus = False
+            def_loc_eps = 0.22
+            focus_active = np.zeros(K, dtype=bool)
+            d_par = np.zeros(K, dtype=np.float64)
+            d_perp = np.zeros(K, dtype=np.float64)
+            tau_k = np.ones(K, dtype=np.float64)
+            Z_p = np.ones(K, dtype=np.float64)
+            Z_q = np.ones(K, dtype=np.float64)
+            eff_radius_km = 0.0
             p_spatial_thin = 1.0
             w_p_cond = w_comp_prior.copy()
 
@@ -782,6 +829,7 @@ class AnisotropicPointProcessHead(nn.Module):
         lons = np.empty(n_draws, dtype=np.float64)
         lats = np.empty(n_draws, dtype=np.float64)
         deps = np.empty(n_draws, dtype=np.float64)
+        iw_loc = np.ones(n_draws, dtype=np.float64)
 
         cos_lat = math.cos(math.radians(site_lat)) if site_lat is not None else 0.82
         todo = np.arange(n_draws)
@@ -792,22 +840,52 @@ class AnisotropicPointProcessHead(nn.Module):
             is_bg = kk == K
             x_try = np.empty(len(todo), dtype=np.float64)
             y_try = np.empty(len(todo), dtype=np.float64)
+            iw_try = np.ones(len(todo), dtype=np.float64)
 
             if np.any(is_bg):
+                nb = int(is_bg.sum())
                 if site_lat is not None and site_lon is not None and local_radius_km is not None:
-                    rad = local_radius_km * np.sqrt(rng.random(int(is_bg.sum())))
-                    ang = 2.0 * math.pi * rng.random(int(is_bg.sum()))
+                    if use_focus:
+                        use_def_b = rng.random(nb) < def_loc_eps
+                        rad = np.where(use_def_b, eff_radius_km * np.sqrt(rng.random(nb)), eff_radius_km * rng.random(nb))
+                        q_over_p_b = (1.0 - def_loc_eps) * (eff_radius_km / np.maximum(2.0 * rad, 1e-4)) + def_loc_eps
+                        iw_try[is_bg] = 1.0 / q_over_p_b
+                    else:
+                        rad = eff_radius_km * np.sqrt(rng.random(nb))
+                    ang = 2.0 * math.pi * rng.random(nb)
                     x_try[is_bg] = site_lon + (rad * np.cos(ang)) / (111.32 * cos_lat)
                     y_try[is_bg] = site_lat + (rad * np.sin(ang)) / 110.57
                 else:
-                    x_try[is_bg] = rng.uniform(c.min_lon, c.max_lon, int(is_bg.sum()))
-                    y_try[is_bg] = rng.uniform(c.min_lat, c.max_lat, int(is_bg.sum()))
+                    x_try[is_bg] = rng.uniform(c.min_lon, c.max_lon, nb)
+                    y_try[is_bg] = rng.uniform(c.min_lat, c.max_lat, nb)
 
             fg_m = ~is_bg
             if np.any(fg_m):
                 kf = kk[fg_m]
-                u_par = rng.normal(0.0, s_maj[kf])
-                u_perp = rng.normal(0.0, s_min[kf])
+                nf = int(fg_m.sum())
+                if use_focus:
+                    act_f = focus_active[kf]
+                    use_def_f = (~act_f) | (rng.random(nf) < def_loc_eps)
+                    t_f = tau_k[kf]
+                    z1 = np.where(use_def_f, rng.standard_normal(nf), d_par[kf] + t_f * rng.standard_normal(nf))
+                    z2 = np.where(use_def_f, rng.standard_normal(nf), d_perp[kf] + t_f * rng.standard_normal(nf))
+                    u_par = z1 * s_maj[kf]
+                    u_perp = z2 * s_min[kf]
+                    log_ratio = (
+                        -2.0 * np.log(t_f)
+                        + 0.5 * (z1 ** 2 + z2 ** 2)
+                        - 0.5 * (((z1 - d_par[kf]) ** 2 + (z2 - d_perp[kf]) ** 2) / (t_f ** 2))
+                    )
+                    q_over_p_loc = np.where(
+                        act_f,
+                        (1.0 - def_loc_eps) * np.exp(np.clip(log_ratio, -40.0, 40.0)) + def_loc_eps,
+                        1.0,
+                    )
+                    norm_ratio = np.where(act_f, Z_q[kf] / np.maximum(Z_p[kf], 1e-8), 1.0)
+                    iw_try[fg_m] = norm_ratio / np.maximum(q_over_p_loc, 1e-30)
+                else:
+                    u_par = rng.normal(0.0, s_maj[kf])
+                    u_perp = rng.normal(0.0, s_min[kf])
                 ct, st = np.cos(theta[kf]), np.sin(theta[kf])
                 x_try[fg_m] = mu_lon[kf] + u_par * ct - u_perp * st
                 y_try[fg_m] = mu_lat[kf] + u_par * st + u_perp * ct
@@ -815,16 +893,17 @@ class AnisotropicPointProcessHead(nn.Module):
             ok = (x_try >= c.min_lon) & (x_try <= c.max_lon) & (y_try >= c.min_lat) & (y_try <= c.max_lat)
             if site_lat is not None and site_lon is not None and local_radius_km is not None:
                 r_try = np.hypot((x_try - site_lon) * 111.32 * cos_lat, (y_try - site_lat) * 110.57)
-                ok &= r_try <= local_radius_km
+                ok &= r_try <= eff_radius_km
 
             lons[todo[ok]] = x_try[ok]
             lats[todo[ok]] = y_try[ok]
+            iw_loc[todo[ok]] = iw_try[ok]
             todo = todo[~ok]
 
         if todo.size > 0:
             # Fallback inside local disc if a distant tail component took >40 tries
             if site_lat is not None and site_lon is not None and local_radius_km is not None:
-                rad = 0.8 * local_radius_km * np.sqrt(rng.random(len(todo)))
+                rad = 0.8 * eff_radius_km * np.sqrt(rng.random(len(todo)))
                 ang = 2.0 * math.pi * rng.random(len(todo))
                 lons[todo] = np.clip(site_lon + (rad * np.cos(ang)) / (111.32 * cos_lat), c.min_lon, c.max_lon)
                 lats[todo] = np.clip(site_lat + (rad * np.sin(ang)) / 110.57, c.min_lat, c.max_lat)
@@ -860,10 +939,16 @@ class AnisotropicPointProcessHead(nn.Module):
             - math.log(beta_q / norm_q)
             - (beta_p - beta_q) * (mags - m_lower)
         )
-        iw = np.exp(np.clip(log_iw_comp + log_iw_mag, -40.0, 40.0))
+        iw = np.exp(np.clip(log_iw_comp + log_iw_mag, -40.0, 40.0)) * iw_loc
 
         raw_total = float(par["total"][b].detach().cpu())
         thinned_expected_count = raw_total * p_mag_thin * p_spatial_thin
+
+        strike_rad = np.empty(n_draws, dtype=np.float64)
+        if np.any(is_bg_all):
+            strike_rad[is_bg_all] = rng.uniform(-0.5 * math.pi, 0.5 * math.pi, int(is_bg_all.sum()))
+        if np.any(~is_bg_all):
+            strike_rad[~is_bg_all] = theta[comp[~is_bg_all]]
 
         return {
             "lon": lons,
@@ -871,6 +956,7 @@ class AnisotropicPointProcessHead(nn.Module):
             "depth_km": deps,
             "mag": mags,
             "comp": comp,
+            "strike_rad": strike_rad,
             "iw_scenario": iw,
             "expected_count": thinned_expected_count,
             "raw_statewide_count": raw_total,

@@ -247,6 +247,62 @@ class TestHJEPAFrontiersAndIngestion(unittest.TestCase):
         self.assertLess(comp["seismic_retrofit"]["cvar_alpha"], comp["noop"]["cvar_alpha"])
         self.assertLess(comp["temporary_closure"]["cvar_alpha"], comp["noop"]["cvar_alpha"])
 
+    def test_etas_baseline_and_neural_l2_duration(self):
+        from cvar_psha.eq_jepa.etas_baseline import SpatiotemporalETASBaseline
+        from cvar_psha.eq_jepa.l2_generator import NeuralL2Generator
+
+        nl2 = NeuralL2Generator(calib_steps=0, seed=7)
+        rng = np.random.default_rng(7)
+        z = rng.standard_normal((4, nl2.cfg.k_gm))
+        spec = nl2.generate_spectra(np.array([5.2, 5.2, 7.1, 7.1]), np.array([15.0, 15.0, 15.0, 15.0]), np.zeros(4), z)
+        acc, dt = nl2.synthesize_waveforms(
+            spec["sa_g"], T1=0.60, z_gm=z, mag=np.array([5.2, 5.2, 7.1, 7.1]), r_hyp_km=np.array([15.0, 15.0, 15.0, 15.0]),
+            z_dur=np.array([-1.0, 0.0, 0.0, 1.5]),
+        )
+        self.assertEqual(acc.shape[0], 4)
+        self.assertGreater(acc.shape[1], int(round(14.0 / dt)))
+        # Verify z_dur > 0 increases realized D_{5-95} relative to z_dur = 0 for M7.1
+        ia_c = np.cumsum(acc[2:] ** 2, axis=1)
+        fr = ia_c / np.maximum(ia_c[:, -1:], 1e-12)
+        d0 = (np.searchsorted(fr[0], 0.95) - np.searchsorted(fr[0], 0.05)) * dt
+        d1 = (np.searchsorted(fr[1], 0.95) - np.searchsorted(fr[1], 0.05)) * dt
+        self.assertGreater(d1, d0)
+
+        # Verify SpatiotemporalETASBaseline fits and predicts finite rates/probabilities
+        etas = SpatiotemporalETASBaseline(AnisotropicPPConfig())
+        evs = _make_synthetic_events(RegionBounds(
+            name="CA", min_latitude=32.0, max_latitude=42.0, min_longitude=-125.0, max_longitude=-114.0
+        ))
+        ds = MultiScaleCatalogDataset(evs, [evs[0].time + timedelta(days=40), evs[0].time + timedelta(days=70)], horizons_days=7.0)
+        items = [ds[0], ds[1]]
+        etas.fit(items, [0])
+        ll, mu, probs = etas.log_likelihood_item(items[1])
+        self.assertTrue(math.isfinite(ll) and mu > 0.0)
+        self.assertAlmostEqual(float(probs.sum()), 1.0, places=5)
+
+    def test_l4_hjepa_mfis_with_zdur_girsanov(self):
+        from cvar_psha.eq_jepa.l2_generator import NeuralL2Generator
+        from cvar_psha.methods.hjepa_pipeline_is import EpistemicHJEPAConfig, run_hjepa_mfis_pipeline
+
+        nl2 = NeuralL2Generator(calib_steps=0, seed=11)
+        l3 = MultiFidelityL3(nl2.periods, seed=11)
+        pp_cfg = AnisotropicPPConfig(dim_slow=16, dim_fast=32, n_components=4)
+        model = TwoScaleHJEPA(TwoScaleHJEPAConfig(dim_slow=16, dim_fast=32, pp=pp_cfg))
+        evs = _make_synthetic_events(RegionBounds(
+            name="CA", min_latitude=32.0, max_latitude=42.0, min_longitude=-125.0, max_longitude=-114.0
+        ))
+        ds = MultiScaleCatalogDataset(evs, [evs[0].time + timedelta(days=40)], horizons_days=7.0)
+        batch = {k: v.unsqueeze(0) for k, v in ds[0].items()}
+        with torch.no_grad():
+            par = model.decode_intensity(batch)
+        asset = AssetCapacityState(eta=0.22, alpha_pv=-0.06, damage=0.25, T1=0.60)
+        res = run_hjepa_mfis_pipeline(
+            model.pp_head, par, nl2, l3, asset, EpistemicHJEPAConfig(batch_size=32, n_batches=2, seed=11)
+        )
+        self.assertTrue(math.isfinite(res["report"].cvar_alpha))
+        self.assertTrue(math.isfinite(res["mean_zdur_tilt"]))
+        self.assertLess(res["report"].psis_k_hat, 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()

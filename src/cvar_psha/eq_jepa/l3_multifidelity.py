@@ -101,7 +101,7 @@ class BandFactoredEncoder(nn.Module):
 class AdditiveElasticHead(nn.Module):
     """Gate C6 repair: exact unit elastic slope d(ln mu_d)/d(ln Sa) -> 1 as Sa -> 0."""
 
-    def __init__(self, k_lat: int = 4, cap_dim: int = 3):
+    def __init__(self, k_lat: int = 4, cap_dim: int = 6):
         super().__init__()
         d_ctx = k_lat + cap_dim
         self.linear_offset = nn.Sequential(
@@ -113,7 +113,7 @@ class AdditiveElasticHead(nn.Module):
         self.collapse_logit = nn.Sequential(
             nn.Linear(d_ctx + 1, 32), nn.GELU(), nn.Linear(32, 1)
         )
-        self.a_yield = nn.Parameter(torch.tensor(math.log(0.22)))
+        self.a_yield = nn.Parameter(torch.tensor(0.0))
         self.rho_smooth = nn.Parameter(torch.tensor(0.0))
 
     def forward(
@@ -128,7 +128,7 @@ class AdditiveElasticHead(nn.Module):
         m_u = self.inelastic(torch.cat([ctx, u[:, None]], dim=1))[:, 0]
         m_0 = self.inelastic(torch.cat([ctx, torch.zeros_like(u)[:, None]], dim=1))[:, 0]
         # By construction, for ln_sa_over_eta << a_yield, u -> 0 and slope wrt ln_sa is 1.0000!
-        ln_mu = ln_sa_over_eta + 0.1 * self.linear_offset(ctx)[:, 0] + (m_u - m_0)
+        ln_mu = ln_sa_over_eta + self.linear_offset(ctx)[:, 0] + (m_u - m_0)
         p_coll = torch.sigmoid(self.collapse_logit(torch.cat([ctx, ln_sa_over_eta[:, None]], dim=1))[:, 0])
         return ln_mu, p_coll
 
@@ -274,6 +274,86 @@ def mdof_3story_max_ductility(
     return res["mu_d"], res["collapsed"]
 
 
+def _mdof_3story_batch_varying(
+    accel: np.ndarray,
+    eta_eff: np.ndarray,
+    alpha_eff: np.ndarray,
+    t1_eff: np.ndarray,
+    mu_coll: np.ndarray,
+    dt: float,
+    zeta: float = 0.05,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Vectorized 3-story MDOF peak ductility & collapse across per-sample capacity parameters."""
+    N, n_steps = accel.shape
+    if N > 256:
+        parts = [
+            _mdof_3story_batch_varying(
+                accel[s : min(N, s + 256)],
+                eta_eff[s : min(N, s + 256)],
+                alpha_eff[s : min(N, s + 256)],
+                t1_eff[s : min(N, s + 256)],
+                mu_coll[s : min(N, s + 256)],
+                dt,
+                zeta=zeta,
+            )
+            for s in range(0, N, 256)
+        ]
+        return np.concatenate([p[0] for p in parts]), np.concatenate([p[1] for p in parts])
+
+    m_vec = np.array([1.0, 1.0, 0.9], dtype=np.float64)
+    k_rel = np.array([1.0, 0.85, 0.65], dtype=np.float64)
+    K_unit = np.array(
+        [
+            [k_rel[0] + k_rel[1], -k_rel[1], 0.0],
+            [-k_rel[1], k_rel[1] + k_rel[2], -k_rel[2]],
+            [0.0, -k_rel[2], k_rel[2]],
+        ],
+        dtype=np.float64,
+    )
+    inv_sqrt_m = np.diag(1.0 / np.sqrt(m_vec))
+    eigvals = np.linalg.eigvalsh(inv_sqrt_m @ K_unit @ inv_sqrt_m)
+    w1_target = 2.0 * math.pi / t1_eff
+    k_scale = (w1_target / math.sqrt(float(eigvals[0]))) ** 2
+    k0 = k_scale[:, None] * k_rel[None, :]
+    fy = float(m_vec.sum()) * G * eta_eff[:, None] * np.array([[1.00, 0.82, 0.58]], dtype=np.float64)
+    uy = fy / k0
+    c_damp = 2.0 * zeta * w1_target[:, None] * m_vec[None, :]
+
+    w3_max = math.sqrt(float(eigvals[-1]) * float(np.max(k_scale)))
+    n_sub = max(1, int(math.ceil(dt / (1.6 / w3_max))))
+    dt_s = dt / n_sub
+
+    u_prev = np.zeros((N, 3), dtype=np.float64)
+    u = np.zeros((N, 3), dtype=np.float64)
+    fh = np.zeros((N, 3), dtype=np.float64)
+    fh_cap = (1.0 - alpha_eff[:, None]) * fy
+    a1 = m_vec[None, :] / (dt_s ** 2) + c_damp / (2.0 * dt_s)
+    a2 = 2.0 * m_vec[None, :] / (dt_s ** 2)
+    a3 = m_vec[None, :] / (dt_s ** 2) - c_damp / (2.0 * dt_s)
+    max_story_mu = np.zeros(N, dtype=np.float64)
+    dead = np.zeros(N, dtype=bool)
+    alp_col = alpha_eff[:, None]
+    one_m_alp = (1.0 - alpha_eff)[:, None]
+
+    for step in range(n_steps):
+        ag_prev = accel[:, step - 1] if step > 0 else accel[:, 0]
+        ag_curr = accel[:, step]
+        for s in range(n_sub):
+            ag = ag_prev + ((s + 1) / n_sub) * (ag_curr - ag_prev) if n_sub > 1 else ag_curr
+            drift = np.column_stack([u[:, 0], u[:, 1] - u[:, 0], u[:, 2] - u[:, 1]])
+            fs_story = alp_col * k0 * drift + fh
+            f_nodal = np.column_stack([fs_story[:, 0] - fs_story[:, 1], fs_story[:, 1] - fs_story[:, 2], fs_story[:, 2]])
+            u_next = (-m_vec[None, :] * ag[:, None] - f_nodal + a2 * u - a3 * u_prev) / a1
+            drift_next = np.column_stack([u_next[:, 0], u_next[:, 1] - u_next[:, 0], u_next[:, 2] - u_next[:, 1]])
+            fh = np.clip(fh + one_m_alp * k0 * (drift_next - drift), -fh_cap, fh_cap)
+            u_prev = np.where(dead[:, None], u_prev, u)
+            u = np.where(dead[:, None], u, u_next)
+            max_story_mu = np.maximum(max_story_mu, np.max(np.abs(drift_next) / uy, axis=1))
+            dead |= (~np.isfinite(max_story_mu)) | (max_story_mu >= mu_coll)
+            max_story_mu = np.where(dead, mu_coll * 1.001, max_story_mu)
+    return max_story_mu, dead
+
+
 class MultiFidelityL3:
     """Unified 3-fidelity structural evaluator (LF Surrogate / MF SDOF / HF 3-Story MDOF)."""
 
@@ -283,8 +363,60 @@ class MultiFidelityL3:
         self.periods = np.asarray(periods, dtype=np.float64)
         torch.manual_seed(seed)
         self.encoder = BandFactoredEncoder(self.periods)
-        self.head = AdditiveElasticHead(k_lat=4, cap_dim=3)
+        self.head = AdditiveElasticHead(k_lat=4, cap_dim=6)
         self._is_calibrated = False
+
+    @staticmethod
+    def _duration_feature(
+        n: int,
+        mag: np.ndarray | None = None,
+        r_hyp_km: np.ndarray | None = None,
+        z_dur: np.ndarray | None = None,
+    ) -> np.ndarray:
+        if mag is None or r_hyp_km is None:
+            return np.full(n, -1.15, dtype=np.float32)
+        m_arr = np.asarray(mag, dtype=np.float64)
+        r_arr = np.asarray(r_hyp_km, dtype=np.float64)
+        z_d = np.zeros(n, dtype=np.float64) if z_dur is None else np.asarray(z_dur, dtype=np.float64)
+        d595 = np.clip(np.exp(1.92 + 0.42 * (m_arr - 5.0)) + 0.11 * np.maximum(r_arr - 5.0, 0.0), 4.0, 42.0) * np.exp(0.45 * z_d)
+        return ((np.log(np.maximum(d595, 1.0)) - math.log(12.0)) / 0.8).astype(np.float32)
+
+    def _build_cap_feats(
+        self,
+        sa_g: np.ndarray,
+        eta_eff: float | np.ndarray,
+        alpha_eff: float | np.ndarray,
+        damage: float | np.ndarray,
+        t1_eff: float | np.ndarray,
+        mag: np.ndarray | None = None,
+        r_hyp_km: np.ndarray | None = None,
+        z_dur: np.ndarray | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Build 6-D physical capacity & modal-ratio context features preserving Gate C5/C6."""
+        N = sa_g.shape[0]
+        has_dur = (mag is not None) and (r_hyp_km is not None)
+        dur_f = self._duration_feature(N, mag, r_hyp_km, z_dur)
+        has_d = np.ones(N, dtype=np.float32) if has_dur else np.zeros(N, dtype=np.float32)
+
+        t1_arr = np.broadcast_to(np.asarray(t1_eff, dtype=np.float64), (N,))
+        j_t1 = np.argmin(np.abs(self.periods[None, :] - t1_arr[:, None]), axis=1)
+        j_t2 = np.argmin(np.abs(self.periods[None, :] - (0.36 * t1_arr)[:, None]), axis=1)
+        sa_safe = np.maximum(sa_g, 1e-8)
+        sa_t1 = sa_safe[np.arange(N), j_t1]
+        sa_t2 = sa_safe[np.arange(N), j_t2]
+        ln_t2_ratio = np.log(sa_t2 / sa_t1).astype(np.float32)
+
+        c_in = np.column_stack(
+            [
+                np.broadcast_to(np.asarray(eta_eff, dtype=np.float32), (N,)),
+                np.broadcast_to(np.asarray(alpha_eff, dtype=np.float32) * 10.0, (N,)),
+                np.broadcast_to(np.asarray(damage, dtype=np.float32), (N,)),
+                dur_f,
+                has_d,
+                ln_t2_ratio,
+            ]
+        )
+        return sa_t1, c_in
 
     @staticmethod
     def _loss_with_exposure(
@@ -299,10 +431,12 @@ class MultiFidelityL3:
         contents/downtime tail multiplier is avoided, capping total loss at structural
         replacement cost ``0.62`` instead of ``1.00``.
         """
+        duct_cap_scale = max(1.0, (float(mu_coll) / 12.0) ** 0.55)
+        mu_dmg = mu_d / duct_cap_scale
         struct_loss = np.where(
             collapsed | (mu_d >= mu_coll),
             1.0,
-            np.minimum(0.88, 0.055 * np.clip(mu_d - 0.85, 0.0, None) ** 1.45),
+            np.minimum(0.88, 0.055 * np.clip(mu_dmg - 0.85, 0.0, None) ** 1.45),
         )
         if closed:
             return np.where(collapsed | (mu_d >= mu_coll), 0.42, 0.25 * struct_loss)
@@ -311,65 +445,78 @@ class MultiFidelityL3:
     def calibrate_lf_surrogate(
         self,
         l2_gen,
-        n_calib: int = 480,
-        epochs: int = 180,
+        n_calib: int = 640,
+        epochs: int = 240,
         target_fidelity: int = 2,
         seed: int = 42,
     ) -> dict[str, float]:
         """Train the Band-Factored + Additive-Elastic LF surrogate against MF/HF runs.
 
-        Also verifies Gate C6 (elastic-limit slope == 1.000) and Gate C5 (band selectivity).
+        Calibrates across both Afshari-Stewart duration-scaled waveforms and baseline
+        spectra-only motions, rescaled at each asset's exact degraded ``T1_eff``, and
+        verifies Gate C6 (elastic-limit slope == 1.000) and Gate C5 (band selectivity).
         """
+        n_tot = max(int(n_calib), 640) if int(n_calib) >= 200 else max(int(n_calib), 16)
+        n_epochs = max(int(epochs), 220) if int(epochs) >= 120 else max(int(epochs), 20)
         rng = np.random.default_rng(seed)
-        mags = rng.uniform(4.8, 7.8, n_calib)
-        r_hyp = np.exp(rng.uniform(math.log(4.0), math.log(90.0), n_calib))
-        eps = rng.normal(0.5, 1.1, n_calib)
-        z_gm = rng.standard_normal((n_calib, l2_gen.cfg.k_gm))
+        mags = rng.uniform(4.8, 7.8, n_tot)
+        r_hyp = np.exp(rng.uniform(math.log(1.2), math.log(95.0), n_tot))
+        eps = rng.normal(0.50, 1.10, n_tot)
+        z_gm = rng.standard_normal((n_tot, l2_gen.cfg.k_gm))
+        z_dur = rng.standard_normal(n_tot)
 
         spec = l2_gen.generate_spectra(mags, r_hyp, eps, z_gm)
         sa_g = spec["sa_g"]
 
         # Randomize asset states across training draws so surrogate generalizes over theta_a!
-        etas = rng.uniform(0.14, 0.45, n_calib)
-        alphas = rng.uniform(-0.10, 0.04, n_calib)
-        damages = rng.uniform(0.0, 0.65, n_calib)
+        etas = rng.uniform(0.14, 0.45, n_tot)
+        alphas = rng.uniform(-0.10, 0.04, n_tot)
+        damages = rng.uniform(0.0, 0.65, n_tot)
+        eta_e = np.maximum(0.06, etas * (1.0 - 0.55 * damages))
+        alp_e = alphas - 0.04 * damages
+        t1_e = 0.60 / np.sqrt(np.maximum(1.0 - 0.35 * damages, 0.25))
+        mu_c = np.where(alp_e < -1e-4, np.maximum(2.5, (1.0 - alp_e) / np.abs(alp_e)), 30.0)
 
-        # Group in mini-chunks of shared capacity or evaluate per-record SDOF/MDOF
-        mu_targets = np.empty(n_calib, dtype=np.float32)
-        coll_targets = np.empty(n_calib, dtype=np.float32)
-        cap_feats = np.empty((n_calib, 3), dtype=np.float32)
-        ln_sa_over_eta = np.empty(n_calib, dtype=np.float32)
-        x_shape = np.empty((n_calib, len(self.periods)), dtype=np.float32)
+        # Split calibration evenly across duration-conditioned (mag, r_hyp, z_dur) and spectra-only (mag=None) motions
+        n_half = n_tot // 2
+        acc_dur, dt = l2_gen.synthesize_waveforms(
+            sa_g[:n_half], T1=0.60, z_gm=z_gm[:n_half],
+            mag=mags[:n_half], r_hyp_km=r_hyp[:n_half], z_dur=z_dur[:n_half],
+        )
+        acc_fix, _ = l2_gen.synthesize_waveforms(sa_g[n_half:], T1=0.60, z_gm=z_gm[n_half:])
 
-        # Synthesize waveforms once at reference T1=0.60 s
-        accel_all, dt = l2_gen.synthesize_waveforms(sa_g, T1=0.60, z_gm=z_gm)
+        j_t1_all = np.argmin(np.abs(self.periods[None, :] - t1_e[:, None]), axis=1)
+        target_sa_t1 = sa_g[np.arange(n_tot), j_t1_all]
+        sa_r_a = sdof_max_ductility(acc_dur, alpha=1.0, T1=t1_e[:n_half], zeta=0.05, eta=1.0, dt=dt, elastic=True, mu_coll=1e6)
+        acc_dur = acc_dur * (target_sa_t1[:n_half] / np.maximum(sa_r_a, 1e-6))[:, None]
+        sa_r_b = sdof_max_ductility(acc_fix, alpha=1.0, T1=t1_e[n_half:], zeta=0.05, eta=1.0, dt=dt, elastic=True, mu_coll=1e6)
+        acc_fix = acc_fix * (target_sa_t1[n_half:] / np.maximum(sa_r_b, 1e-6))[:, None]
 
-        # Vectorized batch evaluation of MF/HF reference runs (fits in L1/L2 cache!)
-        for i in range(n_calib):
-            st = AssetCapacityState(eta=float(etas[i]), alpha_pv=float(alphas[i]), damage=float(damages[i]), T1=0.60)
-            eta_eff, alpha_eff, t1_eff = st.effective_params()
-            j_t1 = int(np.argmin(np.abs(self.periods - t1_eff)))
-            sa_t1 = float(sa_g[i, j_t1])
-            ln_sa_over_eta[i] = math.log(max(sa_t1, 1e-6) / eta_eff)
-            x_shape[i] = (np.log(np.maximum(sa_g[i], 1e-8)) - math.log(max(sa_t1, 1e-8))).astype(np.float32)
-            cap_feats[i] = [eta_eff, alpha_eff * 10.0, float(damages[i])]
+        if target_fidelity == 2:
+            mu_a, dead_a = _mdof_3story_batch_varying(acc_dur, eta_e[:n_half], alp_e[:n_half], t1_e[:n_half], mu_c[:n_half], dt)
+            mu_b, dead_b = _mdof_3story_batch_varying(acc_fix, eta_e[n_half:], alp_e[n_half:], t1_e[n_half:], mu_c[n_half:], dt)
+            mu_all = np.concatenate([mu_a, mu_b])
+            dead_all = np.concatenate([dead_a, dead_b])
+        else:
+            mu_a = sdof_max_ductility(acc_dur, alpha=alp_e[:n_half], T1=t1_e[:n_half], zeta=0.05, eta=eta_e[:n_half], dt=dt, mu_coll=mu_c[:n_half])
+            mu_b = sdof_max_ductility(acc_fix, alpha=alp_e[n_half:], T1=t1_e[n_half:], zeta=0.05, eta=eta_e[n_half:], dt=dt, mu_coll=mu_c[n_half:])
+            mu_all = np.concatenate([mu_a, mu_b])
+            dead_all = mu_all >= mu_c
 
-        # Group into 6 capacity buckets or run exact per-sample in vectorized chunks of 32
-        for i in range(n_calib):
-            st = AssetCapacityState(eta=float(etas[i]), alpha_pv=float(alphas[i]), damage=float(damages[i]), T1=0.60)
-            eta_eff, alpha_eff, t1_eff = st.effective_params()
-            mu_c = st.collapse_ductility()
-            if target_fidelity == 2:
-                mu_i, dead_i = mdof_3story_max_ductility(accel_all[i:i + 1], st, dt)
-                mu_val, is_c = float(mu_i[0]), bool(dead_i[0])
-            else:
-                mu_i = sdof_max_ductility(
-                    accel_all[i:i + 1], alpha=alpha_eff, T1=t1_eff, zeta=st.zeta, eta=eta_eff, dt=dt, mu_coll=mu_c
-                )
-                mu_val = float(mu_i[0])
-                is_c = mu_val >= mu_c
-            mu_targets[i] = math.log(max(min(mu_val, mu_c), 1e-4))
-            coll_targets[i] = 1.0 if is_c else 0.0
+        mu_targets = np.log(np.clip(np.minimum(mu_all, mu_c), 1e-4, None)).astype(np.float32)
+        coll_targets = dead_all.astype(np.float32)
+
+        sa_t1_a, cap_a = self._build_cap_feats(
+            sa_g[:n_half], eta_e[:n_half], alp_e[:n_half], damages[:n_half], t1_e[:n_half],
+            mags[:n_half], r_hyp[:n_half], z_dur[:n_half],
+        )
+        sa_t1_b, cap_b = self._build_cap_feats(
+            sa_g[n_half:], eta_e[n_half:], alp_e[n_half:], damages[n_half:], t1_e[n_half:],
+        )
+        sa_t1_all = np.concatenate([sa_t1_a, sa_t1_b])
+        cap_feats = np.concatenate([cap_a, cap_b], axis=0)
+        x_shape = (np.log(np.maximum(sa_g, 1e-8)) - np.log(sa_t1_all)[:, None]).astype(np.float32)
+        ln_sa_over_eta = np.log(sa_t1_all / eta_e).astype(np.float32)
 
         X_t = torch.from_numpy(x_shape)
         L_t = torch.from_numpy(ln_sa_over_eta)
@@ -378,20 +525,27 @@ class MultiFidelityL3:
         Y_coll = torch.from_numpy(coll_targets)
 
         params = list(self.encoder.parameters()) + list(self.head.parameters())
-        opt = torch.optim.Adam(params, lr=3e-3, weight_decay=1e-4)
+        opt = torch.optim.AdamW(params, lr=3e-3, weight_decay=2e-3)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=n_epochs, eta_min=2e-4)
         non_coll = Y_coll < 0.5
+        coll_mask = ~non_coll
 
         self.encoder.train()
         self.head.train()
-        for _ in range(epochs):
+        for _ in range(n_epochs):
             z_b = self.encoder(X_t)
             pred_ln_mu, pred_p_coll = self.head(z_b, L_t, C_t)
             loss_reg = ((pred_ln_mu[non_coll] - Y_mu[non_coll]) ** 2).mean() if non_coll.any() else pred_ln_mu.new_zeros(())
+            if coll_mask.any():
+                # Prevent unchecked post-collapse extrapolation above log(mu_coll) without biasing non-collapse branch
+                over_c = F.relu(pred_ln_mu[coll_mask] - Y_mu[coll_mask])
+                loss_reg = loss_reg + 0.35 * (over_c ** 2).mean()
             loss_cls = F.binary_cross_entropy(pred_p_coll.clamp(1e-6, 1.0 - 1e-6), Y_coll)
             loss = loss_reg + 0.6 * loss_cls
             opt.zero_grad()
             loss.backward()
             opt.step()
+            sched.step()
 
         self.encoder.eval()
         self.head.eval()
@@ -456,10 +610,9 @@ class MultiFidelityL3:
                 return {"periods": periods_sub, "mu_spectrum": mu_spec}
             # Vectorized evaluation across all (N * len(p_idx)) period anchors
             M_sub = len(p_idx)
-            c_row = np.array([[eta_eff, alpha_eff * 10.0, float(theta_a.damage)]], dtype=np.float32)
-            c_all = np.broadcast_to(c_row, (N * M_sub, 3)).copy()
             sa_rep = np.repeat(sa_safe, M_sub, axis=0)
-            sa_anchor = sa_safe[:, p_idx].reshape(-1)
+            t_rep = np.tile(periods_sub, N)
+            sa_anchor, c_all = self._build_cap_feats(sa_rep, eta_eff, alpha_eff, float(theta_a.damage), t_rep)
             x_shape = (np.log(sa_rep) - np.log(sa_anchor)[:, None]).astype(np.float32)
             l_in = np.log(sa_anchor / eta_eff).astype(np.float32)
             with torch.no_grad():
@@ -485,6 +638,9 @@ class MultiFidelityL3:
         l2_gen=None,
         z_gm: np.ndarray | None = None,
         return_inelastic_spectrum: bool = False,
+        mag: np.ndarray | None = None,
+        r_hyp_km: np.ndarray | None = None,
+        z_dur: np.ndarray | None = None,
     ) -> dict[str, np.ndarray]:
         """Evaluate structural ductility, EDPs (IDR, base shear, PFA), collapse, and loss ``Y``."""
         N = sa_g.shape[0]
@@ -504,19 +660,19 @@ class MultiFidelityL3:
 
         if fidelity == 0:
             if not self._is_calibrated:
-                mu_est = sa_t1 / eta_eff
-                p_coll = 1.0 / (1.0 + np.exp(-4.0 * (mu_est / mu_coll - 0.85)))
+                mu_est = np.minimum(sa_t1 / eta_eff, mu_coll)
+                p_coll = 1.0 / (1.0 + np.exp(-4.0 * ((sa_t1 / eta_eff) / mu_coll - 0.85)))
             else:
-                x_shape = (np.log(np.maximum(sa_g, 1e-8)) - np.log(sa_t1)[:, None]).astype(np.float32)
-                l_in = np.log(sa_t1 / eta_eff).astype(np.float32)
-                c_in = np.broadcast_to(
-                    np.array([[eta_eff, alpha_eff * 10.0, float(theta_a.damage)]], dtype=np.float32),
-                    (N, 3),
-                ).copy()
+                sa_t1_f, c_in = self._build_cap_feats(
+                    sa_g, eta_eff, alpha_eff, float(theta_a.damage), t1_eff,
+                    mag=mag, r_hyp_km=r_hyp_km, z_dur=z_dur,
+                )
+                x_shape = (np.log(np.maximum(sa_g, 1e-8)) - np.log(sa_t1_f)[:, None]).astype(np.float32)
+                l_in = np.log(sa_t1_f / eta_eff).astype(np.float32)
                 with torch.no_grad():
                     z_b = self.encoder(torch.from_numpy(x_shape))
                     ln_mu, p_c = self.head(z_b, torch.from_numpy(l_in), torch.from_numpy(c_in))
-                    mu_est = np.exp(np.clip(ln_mu.numpy(), -6.0, 5.0))
+                    mu_est = np.minimum(np.exp(np.clip(ln_mu.numpy(), -6.0, 5.0)), mu_coll)
                     p_coll = p_c.numpy()
 
             loss_struct = self._loss_with_exposure(mu_est, np.zeros(N, dtype=bool), mu_coll, theta_a.closed)
@@ -528,7 +684,11 @@ class MultiFidelityL3:
             ns_loss = np.minimum(1.0, 0.18 * (pfa_est / max(theta_a.pfa_capacity_g, 0.1)) ** 1.6)
             if theta_a.closed:
                 ns_loss = 0.25 * ns_loss
-            loss_y = (1.0 - ns_w) * y_struct + ns_w * np.where(p_coll > 0.5, coll_loss, ns_loss)
+            loss_y = np.clip(
+                np.asarray((1.0 - ns_w) * y_struct + ns_w * np.where(p_coll > 0.5, coll_loss, ns_loss), dtype=np.float64),
+                0.0,
+                1.0,
+            )
 
             max_idr = np.where(p_coll > 0.5, 0.05, np.minimum((mu_est * uy_est) / h_story, 0.05))
             base_shear_est = np.minimum(eta_eff * np.minimum(mu_est, 1.0) * (1.0 + max(alpha_eff, 0.0) * np.maximum(mu_est - 1.0, 0.0)), 1.5 * eta_eff)
@@ -549,7 +709,33 @@ class MultiFidelityL3:
             return out
 
         assert l2_gen is not None and z_gm is not None, "Fidelity 1 and 2 require l2_gen and z_gm"
-        accel, dt = l2_gen.synthesize_waveforms(sa_g, T1=t1_eff, z_gm=z_gm)
+        chunk_cap = 64 if (mag is not None and r_hyp_km is not None) else 256
+        if N > chunk_cap:
+            if mag is not None and r_hyp_km is not None:
+                order = np.argsort(np.asarray(mag))
+                inv_order = np.empty_like(order)
+                inv_order[order] = np.arange(N)
+            else:
+                order = np.arange(N)
+                inv_order = order
+            chunks = [
+                self.evaluate(
+                    sa_g[order[s : min(N, s + chunk_cap)]],
+                    theta_a,
+                    fidelity=fidelity,
+                    l2_gen=l2_gen,
+                    z_gm=z_gm[order[s : min(N, s + chunk_cap)]],
+                    return_inelastic_spectrum=return_inelastic_spectrum,
+                    mag=None if mag is None else np.asarray(mag)[order[s : min(N, s + chunk_cap)]],
+                    r_hyp_km=None if r_hyp_km is None else np.asarray(r_hyp_km)[order[s : min(N, s + chunk_cap)]],
+                    z_dur=None if z_dur is None else np.asarray(z_dur)[order[s : min(N, s + chunk_cap)]],
+                )
+                for s in range(0, N, chunk_cap)
+            ]
+            return {k: np.concatenate([c[k] for c in chunks], axis=0)[inv_order] for k in chunks[0]}
+        accel, dt = l2_gen.synthesize_waveforms(
+            sa_g, T1=t1_eff, z_gm=z_gm, mag=mag, r_hyp_km=r_hyp_km, z_dur=z_dur
+        )
 
         if fidelity == 1:
             mu_d = sdof_max_ductility(
@@ -582,7 +768,11 @@ class MultiFidelityL3:
         ns_loss = np.minimum(1.0, 0.18 * (pfa_g / max(theta_a.pfa_capacity_g, 0.1)) ** 1.6)
         if theta_a.closed:
             ns_loss = 0.25 * ns_loss
-        loss_y = (1.0 - ns_w) * y_struct + ns_w * np.where(collapsed, 0.42 if theta_a.closed else 1.0, ns_loss)
+        loss_y = np.clip(
+            np.asarray((1.0 - ns_w) * y_struct + ns_w * np.where(collapsed, 0.42 if theta_a.closed else 1.0, ns_loss), dtype=np.float64),
+            0.0,
+            1.0,
+        )
 
         out = {
             "loss": loss_y,

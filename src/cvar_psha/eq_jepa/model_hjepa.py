@@ -47,6 +47,230 @@ LN10 = math.log(10.0)
 GAMMA_MOMENT = 1.5 * LN10  # M0(m) = 10^(1.5*m + 9.1) N*m
 
 
+def _omori_pdf(s: torch.Tensor, c: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+    """Normalized Omori-Utsu temporal density omega(s; c, p) = (p-1) c^(p-1) / (s+c)^p on s >= 0."""
+    q = p - 1.0
+    s_pos = s.clamp_min(0.0)
+    return (q / c) * torch.exp(-p * torch.log1p(s_pos / c))
+
+
+def _omori_cdf(s: torch.Tensor, c: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+    """Exact Omori-Utsu CDF Omega(s; c, p) = 1 - (1 + s/c)^(-(p-1)) without cancellation."""
+    q = p - 1.0
+    s_pos = s.clamp_min(0.0)
+    return -torch.expm1(-q * torch.log1p(s_pos / c))
+
+
+def _omori_panel_moments(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    c: torch.Tensor,
+    p: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Exact closed-form Omori moments on [a, b] (b >= a >= 0) with zero catastrophic cancellation.
+
+    Returns
+    -------
+    i0 : int_a^b omega(s) ds = Omega(b) - Omega(a)
+    i1_frac : int_a^b ((s - a) / (b - a)) omega(s) ds in [0, i0]
+    """
+    q = p - 1.0
+    a_pos = a.clamp_min(0.0)
+    b_pos = torch.maximum(b, a_pos)
+    delta = b_pos - a_pos
+    A = a_pos + c
+    r = delta / A
+    log1p_r = torch.log1p(r)
+    pref = torch.exp(-q * torch.log(A / c))  # (c / (a + c))^(p - 1)
+
+    i0 = pref * (-torch.expm1(-q * log1p_r))
+
+    # Exact J(a, b) - A * I_0(a, b) = int_a^b (s - a) omega(s) ds
+    # For small r < 1e-3, use exact 4-term Taylor expansion so (i1_rel / delta) never cancels!
+    # int_0^r xi (1 + xi)^(-(q+1)) dxi = r^2 * (1/2 - (q+1)/3 r + (q+1)(q+2)/8 r^2 - (q+1)(q+2)(q+3)/30 r^3)
+    # Wait: (s-a)/(b-a) * omega(s) ds = q * pref / r * [xi (1+xi)^(-(q+1)) dxi]
+    # = q * pref * r * (1/2 - (q+1)/3 r + (q+1)(q+2)/8 r^2 - (q+1)(q+2)(q+3)/30 r^3)
+    q1 = q + 1.0
+    i1_frac_small = q * pref * r * (
+        0.5
+        - (q1 / 3.0) * r
+        + (q1 * (q + 2.0) / 8.0) * r.pow(2)
+        - (q1 * (q + 2.0) * (q + 3.0) / 30.0) * r.pow(3)
+    )
+
+    one_minus_q = 1.0 - q
+    near_two = one_minus_q.abs() < 1e-4
+    safe_omq = torch.where(near_two, torch.ones_like(one_minus_q), one_minus_q)
+    # int_0^r (1 + xi)^(-q) dxi = expm1((1-q) log1p(r)) / (1-q)
+    int_u_mq = torch.where(
+        near_two,
+        log1p_r * (1.0 + 0.5 * one_minus_q * log1p_r + (1.0 / 6.0) * (one_minus_q * log1p_r).pow(2)),
+        torch.expm1(safe_omq * log1p_r) / safe_omq,
+    )
+    # J(a, b) = q * A * pref * int_u_mq; i1_rel / delta = (q * pref * int_u_mq - i0) / r
+    safe_r = torch.where(r > 1e-3, r, torch.ones_like(r))
+    i1_frac_large = (q * pref * int_u_mq - i0) / safe_r
+    i1_frac = torch.where(r > 1e-3, i1_frac_large, i1_frac_small)
+    i1_frac = torch.clamp(i1_frac, min=torch.zeros_like(i0), max=i0)
+    return i0, i1_frac
+
+
+def _solve_volterra_cascade_grid(
+    n_branch: torch.Tensor,
+    c: torch.Tensor,
+    p: torch.Tensor,
+    t_max: float,
+    n_grid: int = 48,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Solve W(tau) = 1 + int_0^tau W(tau - u) * n * omega(u; c, p) du via product integration.
+
+    Computes W(tau) = 1 + int_0^tau R_bar(v) dv on a log-spaced grid 0 = tau_0 < ... < tau_M = t_max
+    using exact closed-form Omori moments (I_0, I_1) in float64 with full autograd support.
+    """
+    dev = n_branch.device
+    n64 = n_branch.to(torch.float64)
+    c64 = c.to(torch.float64)
+    p64 = p.to(torch.float64)
+    t_hi = max(float(t_max), 1.0)
+    t_lo = min(5e-4, float(c64.detach().item()) * 0.05)
+    t_lo = max(t_lo, 1e-6)
+    n_pts = max(int(n_grid), 8)
+    log_pts = torch.logspace(math.log10(t_lo), math.log10(t_hi), steps=n_pts, device=dev, dtype=torch.float64)
+    tau = torch.cat([torch.zeros(1, device=dev, dtype=torch.float64), log_pts], dim=0)  # (M+1,)
+    M = tau.shape[0] - 1
+
+    # Solve strictly lower-triangular linear system W_i = 1 + sum_{k=1}^i (w_{k-1} a_{i,k} + w_k b_{i,k})
+    # Change of variables v in [tau_{k-1}, tau_k] => s = tau_i - v in [tau_i - tau_k, tau_i - tau_{k-1}] = [A, B]
+    # W(v) = W_{k-1} * (s - A)/h_k + W_k * (1 - (s - A)/h_k)
+    W_list: list[torch.Tensor] = [torch.ones((), device=dev, dtype=torch.float64)]
+    for i in range(1, M + 1):
+        t_i = tau[i]
+        a_vec = t_i - tau[1 : i + 1]   # (i,) >= 0
+        b_vec = t_i - tau[0:i]         # (i,) > a_vec
+        i0_vec, i1f_vec = _omori_panel_moments(a_vec, b_vec, c64, p64)
+        # Coeff on W_{k-1} is n * i1f_vec; coeff on W_k is n * (i0_vec - i1f_vec)
+        coef_lo = n64 * i1f_vec
+        coef_hi = n64 * (i0_vec - i1f_vec)
+        w_prev = torch.stack(W_list, dim=0)  # (i,) = [W_0, ..., W_{i-1}]
+        rhs = 1.0 + (coef_lo * w_prev).sum()
+        if i > 1:
+            rhs = rhs + (coef_hi[:-1] * w_prev[1:]).sum()
+        diag = (1.0 - coef_hi[-1]).clamp_min(1e-6)
+        W_list.append(rhs / diag)
+
+    W = torch.stack(W_list, dim=0)  # (M+1,)
+    R_slope = (W[1:] - W[:-1]) / (tau[1:] - tau[:-1]).clamp_min(1e-12)  # (M,) exact piecewise-constant W'(v)
+    return tau, W, R_slope
+
+
+def _eval_W_at(s: torch.Tensor, tau: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
+    """Evaluate piecewise-linear W(s) on grid tau (exact inside [0, tau[-1]])."""
+    s64 = s.to(torch.float64).clamp(min=0.0, max=float(tau[-1].item()))
+    idx = torch.searchsorted(tau, s64, right=True) - 1
+    idx = idx.clamp(0, tau.shape[0] - 2)
+    t0 = tau[idx]
+    t1 = tau[idx + 1]
+    frac = (s64 - t0) / (t1 - t0).clamp_min(1e-12)
+    return W[idx] + frac * (W[idx + 1] - W[idx])
+
+
+def _eval_volterra_bg_integral(delta: torch.Tensor, tau: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
+    """Exact integral int_0^delta W(v) dv for piecewise-linear W on grid tau. Shape: delta (B,) -> (B,)."""
+    d64 = delta.to(torch.float64).clamp(min=0.0, max=float(tau[-1].item()))
+    # Panel integrals over [tau_k, tau_{k+1}]
+    t0 = tau[:-1][None, :]  # (1, M)
+    t1 = tau[1:][None, :]   # (1, M)
+    w0 = W[:-1][None, :]
+    w1 = W[1:][None, :]
+    hi = torch.minimum(d64[:, None], t1)
+    lo = torch.minimum(d64[:, None], t0)
+    dh = (hi - lo).clamp_min(0.0)
+    full_h = (t1 - t0).clamp_min(1e-12)
+    w_hi = w0 + (w1 - w0) * (dh / full_h)
+    return (0.5 * (w0 + w_hi) * dh).sum(dim=-1)
+
+
+def _eval_volterra_psi(
+    ages: torch.Tensor,
+    delta: torch.Tensor,
+    tau: torch.Tensor,
+    W: torch.Tensor,
+    c: torch.Tensor,
+    p: torch.Tensor,
+) -> torch.Tensor:
+    """Exact integral Psi(a, delta) = int_0^delta W(v) omega(a + delta - v; c, p) dv.
+
+    Integrates the Omori kernel analytically over each panel of piecewise-linear W(v).
+    Shapes: ages (B, E), delta (B,) -> (B, E) in float64.
+    """
+    a64 = ages.to(torch.float64).clamp_min(0.0)
+    d64 = delta.to(torch.float64).clamp(min=0.0, max=float(tau[-1].item()))
+    c64 = c.to(torch.float64)
+    p64 = p.to(torch.float64)
+
+    # Panel endpoints [v0, v1] clipped to [0, delta]: shape (B, M)
+    t0 = tau[:-1][None, :]          # (1, M)
+    t1 = tau[1:][None, :]           # (1, M)
+    w0 = W[:-1][None, :]            # (1, M)
+    w1 = W[1:][None, :]             # (1, M)
+    v_lo = torch.minimum(d64[:, None], t0)  # (B, M)
+    v_hi = torch.minimum(d64[:, None], t1)  # (B, M)
+    active = (v_hi > v_lo)                  # (B, M)
+    dh = (v_hi - v_lo).clamp_min(0.0)
+    full_h = (t1 - t0).clamp_min(1e-12)
+    w_hi = w0 + (w1 - w0) * (dh / full_h)   # (B, M) exact W(v_hi)
+
+    # For each (b, e, m): s = a + delta - v in [A, B] = [a + delta - v_hi, a + delta - v_lo]
+    # Note: v = v_lo => s = B; v = v_hi => s = A.
+    # Linear W(v) = w0 * (s - A)/(B - A) + w_hi * (1 - (s - A)/(B - A))
+    A = a64[:, :, None] + (d64[:, None] - v_hi)[:, None, :]   # (B, E, M)
+    B_end = a64[:, :, None] + (d64[:, None] - v_lo)[:, None, :]
+    i0, i1f = _omori_panel_moments(A, B_end, c64, p64)
+    panel_val = w0[:, None, :] * i1f + w_hi[:, None, :] * (i0 - i1f)
+    panel_val = torch.where(active[:, None, :], panel_val, torch.zeros_like(panel_val))
+    return panel_val.sum(dim=-1)  # (B, E)
+
+
+def _eval_volterra_dpsi_ds(
+    ages: torch.Tensor,
+    s_eval: torch.Tensor,
+    tau: torch.Tensor,
+    R_slope: torch.Tensor,
+    c: torch.Tensor,
+    p: torch.Tensor,
+) -> torch.Tensor:
+    """Exact derivative d/ds Psi(a, s) = omega(a + s) + int_0^s W'(v) omega(a + s - v) dv.
+
+    Exact to machine precision with respect to _eval_volterra_psi (Fundamental Theorem of Calculus).
+    Shapes: ages (B, E), s_eval (B, S) -> (B, S, E) in float64.
+    """
+    a64 = ages.to(torch.float64).clamp_min(0.0)       # (B, E)
+    s64 = s_eval.to(torch.float64).clamp(min=0.0, max=float(tau[-1].item()))  # (B, S)
+    c64 = c.to(torch.float64)
+    p64 = p.to(torch.float64)
+
+    # Direct term: omega(a_j + s) -> (B, S, E)
+    direct = _omori_pdf(a64[:, None, :] + s64[:, :, None], c64, p64)
+
+    # Cascade term: sum_m R_m * [Omega(a + s - v_lo) - Omega(a + s - v_hi)]
+    t0 = tau[:-1][None, None, :]  # (1, 1, M)
+    t1 = tau[1:][None, None, :]   # (1, 1, M)
+    v_lo = torch.minimum(s64[:, :, None], t0)  # (B, S, M)
+    v_hi = torch.minimum(s64[:, :, None], t1)  # (B, S, M)
+    active = v_hi > v_lo
+
+    # Evaluate (B, S, E, M) in compact memory chunks over S if needed
+    A = a64[:, None, :, None] + (s64[:, :, None] - v_hi)[:, :, None, :]
+    B_end = a64[:, None, :, None] + (s64[:, :, None] - v_lo)[:, :, None, :]
+    # Exact Omega(B) - Omega(A) without cancellation
+    q = p64 - 1.0
+    A_c = A.clamp_min(0.0) + c64
+    r = (B_end - A).clamp_min(0.0) / A_c
+    i0 = torch.exp(-q * torch.log(A_c / c64)) * (-torch.expm1(-q * torch.log1p(r)))
+    cascade = (R_slope[None, None, None, :] * torch.where(active[:, :, None, :], i0, torch.zeros_like(i0))).sum(dim=-1)
+    return direct + cascade
+
+
 def _dt_to_days(t: datetime) -> float:
     if t.tzinfo is None:
         t = t.replace(tzinfo=timezone.utc)
@@ -355,9 +579,15 @@ class AnisotropicPointProcessHead(nn.Module):
             nn.GELU(),
             nn.Linear(cfg.dim_fast, 1),
         )
-        # Additive Hawkes/ETAS local triggering amplitude, productivity alpha, & spatial mixture coupling
-        self.local_trig_gain = nn.Parameter(torch.tensor(-2.0))
+        # Additive Hawkes/ETAS unified kernel parameters:
+        #   - local_trig_gain -> explicit subcritical branching ratio n = 0.95 * sigmoid(local_trig_gain)
+        #   - raw_alpha_etas  -> productivity exponent alpha in (0.45, 1.05)
+        #   - raw_log_c       -> Omori time offset c in [0.005, 0.50] days (init ~0.05 d)
+        #   - raw_p_omori     -> Omori decay exponent p in (1.05, 1.60) (init ~1.15)
+        self.local_trig_gain = nn.Parameter(torch.tensor(-0.40))
         self.raw_alpha_etas = nn.Parameter(torch.tensor(-0.55))
+        self.raw_log_c = nn.Parameter(torch.tensor(-1.35))
+        self.raw_p_omori = nn.Parameter(torch.tensor(-1.50))
         self.local_mix_gain = nn.Parameter(torch.tensor(0.85))
 
         self.mix = nn.Linear(d_in, K)
@@ -421,6 +651,39 @@ class AnisotropicPointProcessHead(nn.Module):
     def mmax(self) -> torch.Tensor:
         return 6.8 + 1.5 * torch.sigmoid(self.mmax_raw)
 
+    def hawkes_params(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return unified subcritical Hawkes/ETAS kernel parameters ``(n_branch, alpha_etas, c_days, p_omori)``."""
+        n_branch = 0.95 * torch.sigmoid(self.local_trig_gain)
+        alpha_etas = 0.45 + 0.60 * torch.sigmoid(self.raw_alpha_etas)
+        c_days = 0.005 + 0.495 * torch.sigmoid(self.raw_log_c)
+        p_omori = 1.05 + 0.55 * torch.sigmoid(self.raw_p_omori)
+        return n_branch, alpha_etas, c_days, p_omori
+
+    def mean_productivity(
+        self,
+        alpha_etas: torch.Tensor,
+        beta: torch.Tensor,
+        mmax: torch.Tensor,
+    ) -> torch.Tensor:
+        """Exact truncated Gutenberg-Richter mean productivity ``E[10^(alpha*(M - m0))]`` (T1-1).
+
+        Handles the ``alpha * ln(10) >= beta`` regime cleanly via the upper truncation ``mmax``
+        so the branching ratio ``n = K_eff * E[kappa(M)]`` stays strictly subcritical (< 0.95).
+        """
+        m0 = self.cfg.mag_min
+        dm = (mmax - m0).clamp_min(0.1)
+        norm = (1.0 - torch.exp(-beta * dm)).clamp_min(1e-8)
+        d = alpha_etas * LN10 - beta
+        z = d * dm
+        small = z.abs() < 1e-4
+        safe_d = torch.where(small, torch.ones_like(d), d)
+        integral = torch.where(
+            small,
+            dm * (1.0 + 0.5 * z + (1.0 / 6.0) * z.pow(2)),
+            torch.expm1(z.clamp(-60.0, 60.0)) / safe_d,
+        )
+        return (beta / norm) * integral.clamp_min(1e-8)
+
     @staticmethod
     def _rotated_log_kernel(
         x: torch.Tensor,
@@ -454,18 +717,87 @@ class AnisotropicPointProcessHead(nn.Module):
         B, K = mu_lon.shape
         if events is None or event_mask is None or not bool(event_mask.any()):
             return mu_lon.new_zeros((B, K))
-        dt = events[..., 0].clamp_min(1e-3)                        # (B, E) days ago
+        dt = events[..., 0].clamp_min(0.0)                         # (B, E) days ago
         lat = events[..., 1]
         lon = events[..., 2]
         mag = events[..., 4]
-        # Omori-like temporal kernel * productivity 10^(alpha*(M - m0)) * Gaussian spatial kernel (~35 km)
-        alpha_etas = 0.45 + 0.60 * torch.sigmoid(self.raw_alpha_etas)
-        temp_prod = (10.0 ** (alpha_etas * (mag - self.cfg.mag_min).clamp(0.0, 5.5))) / (dt + 0.08) ** 1.05
+        # Unified Omori-Utsu temporal density * productivity 10^(alpha*(M - m0)) * Gaussian spatial kernel (~35 km)
+        _, alpha_etas, c_days, p_omori = self.hawkes_params()
+        dm_max = float((self.mmax().detach() - self.cfg.mag_min).clamp_min(0.5).item())
+        temp_prod = (10.0 ** (alpha_etas * (mag - self.cfg.mag_min).clamp(0.0, dm_max))) * _omori_pdf(dt, c_days, p_omori)
         temp_prod = temp_prod * event_mask.float()                 # (B, E)
         d2_deg = (lon[..., None] - mu_lon[:, None, :]).pow(2) * 0.68 + (lat[..., None] - mu_lat[:, None, :]).pow(2)
         spatial_k = torch.exp(-0.5 * d2_deg / (0.32 ** 2))         # (B, E, K)
         exc_k = (temp_prod[..., None] * spatial_k).sum(dim=1)      # (B, K)
         return exc_k
+
+    def _compute_volterra_counts(
+        self,
+        mu_bg: torch.Tensor,
+        horizon_days: torch.Tensor,
+        beta: torch.Tensor,
+        events: torch.Tensor | None,
+        event_mask: torch.Tensor | None,
+        n_volterra_grid: int = 48,
+        t_max_override: float | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Compute exact Hawkes/ETAS Volterra renewal marginal forecast F_t(Delta) = int_0^Delta m_t(s) ds.
+
+        Uses one unified kernel g(tau; M) = (n / kappa_bar) * 10^(alpha*(M-m0)) * omega(tau; c, p)
+        and solves W(tau) = 1 + int_0^tau W(tau-u) * n * omega(u) du by product integration on a log grid.
+        """
+        B = mu_bg.shape[0]
+        dtype = mu_bg.dtype
+        n_branch, alpha_etas, c_days, p_omori = self.hawkes_params()
+        mmax_val = self.mmax()
+        kappa_bar = self.mean_productivity(alpha_etas, beta, mmax_val)  # (B,)
+        k_eff = n_branch / kappa_bar.clamp_min(1e-8)                    # (B,)
+
+        t_hi = max(float(horizon_days.detach().max().item()) * 1.05, 7.0)
+        if t_max_override is not None:
+            t_hi = max(t_hi, float(t_max_override))
+        tau_grid, W_grid, R_slope = _solve_volterra_cascade_grid(
+            n_branch, c_days, p_omori, t_max=t_hi, n_grid=n_volterra_grid
+        )
+
+        # Background immigration + all its future cascades on [0, Delta]: mu_bg * int_0^Delta W(v) dv
+        bg_int_W = _eval_volterra_bg_integral(horizon_days, tau_grid, W_grid).to(dtype)
+        bg_count = mu_bg * bg_int_W
+
+        # Past-event triggered counts (both full Volterra cascade and 1st-generation diagnostic)
+        if events is not None and event_mask is not None and bool(event_mask.any()):
+            ages = events[..., 0].clamp_min(0.0)
+            mag = events[..., 4]
+            dm_max = float((mmax_val.detach() - self.cfg.mag_min).clamp_min(0.5).item())
+            kappa_ev = (10.0 ** (alpha_etas * (mag - self.cfg.mag_min).clamp(0.0, dm_max))) * event_mask.to(dtype)
+            prod_w = k_eff[:, None] * kappa_ev  # (B, E)
+
+            psi_ev = _eval_volterra_psi(ages, horizon_days, tau_grid, W_grid, c_days, p_omori).to(dtype)
+            trig_count = (prod_w * psi_ev).sum(dim=-1)
+
+            # First-generation per-event Omori antiderivative (exact for n -> 0)
+            i0_1st, _ = _omori_panel_moments(ages, ages + horizon_days[:, None], c_days, p_omori)
+            first_gen_trig = (prod_w * i0_1st.to(dtype)).sum(dim=-1)
+        else:
+            trig_count = mu_bg.new_zeros((B,))
+            first_gen_trig = mu_bg.new_zeros((B,))
+            prod_w = None
+
+        return {
+            "bg_count": bg_count,
+            "trig_count": trig_count,
+            "first_gen_trig": first_gen_trig,
+            "n_branch": n_branch,
+            "alpha_etas": alpha_etas,
+            "c_days": c_days,
+            "p_omori": p_omori,
+            "kappa_bar": kappa_bar,
+            "k_eff": k_eff,
+            "tau_grid": tau_grid,
+            "W_grid": W_grid,
+            "R_slope": R_slope,
+            "prod_w": prod_w,
+        }
 
     def forward(
         self,
@@ -474,11 +806,13 @@ class AnisotropicPointProcessHead(nn.Module):
         horizon_days: torch.Tensor,
         events: torch.Tensor | None = None,
         event_mask: torch.Tensor | None = None,
+        n_volterra_grid: int = 48,
+        t_max_override: float | None = None,
     ) -> dict[str, torch.Tensor]:
         c, K = self.cfg, self.cfg.n_components
         B = z_slow.shape[0]
         z = torch.cat([z_slow, z_fast], dim=-1)
-        h = self.horizon_emb(torch.log(horizon_days.clamp_min(1e-3))[:, None])
+        h = self.horizon_emb(torch.log(horizon_days.clamp_min(1e-6))[:, None])
 
         mu_lon_1 = self.mu_lon_param.clamp(c.min_lon + 0.08, c.max_lon - 0.08)[None, :]
         mu_lat_1 = self.mu_lat_param.clamp(c.min_lat + 0.08, c.max_lat - 0.08)[None, :]
@@ -508,30 +842,53 @@ class AnisotropicPointProcessHead(nn.Module):
         cell_k = cell_k_norm_1.expand(B, -1, -1)
 
         exc_k = self.compute_component_excitation(events, event_mask, mu_lon.detach(), mu_lat.detach())
-        exc_total = exc_k.sum(dim=-1)
-
-        daily_bg = F.softplus(self.base_rate(z_slow)).squeeze(-1) + 0.05
-        # A5 (Invariant I2 structural temporal additivity): zero out horizon embedding inside fast_gain
-        # so Lambda(Delta) = int_0^Delta [daily_bg * neural_gain(z) + c*exc/(tau + 0.25)] dtau
-        # satisfies Lambda(Delta_1 + Delta_2) = Lambda(Delta_1) + Lambda(Delta_2) by exact calculus!
-        h_zero = torch.zeros_like(h)
-        neural_gain = 0.35 + 1.65 * torch.sigmoid(self.fast_gain(torch.cat([z, h_zero], dim=-1)).squeeze(-1))
-        omori_h_factor = torch.log1p(horizon_days / 0.25) / horizon_days.clamp_min(0.1)
-        trig_count = F.softplus(self.local_trig_gain) * exc_total * omori_h_factor * horizon_days
-        total = (daily_bg * horizon_days * neural_gain + trig_count).clamp_min(1e-5)
-
-        mix_logits = self.mix(z) + F.softplus(self.local_mix_gain) * torch.log1p(exc_k)
-        logw = F.log_softmax(mix_logits, dim=-1)
 
         b_val = 0.60 + 0.82 * torch.sigmoid(self.bval(z).squeeze(-1))
         beta = b_val * LN10
         r_disp = F.softplus(self.disp_r(z)).squeeze(-1).clamp(0.15, 250.0)
 
+        daily_bg = F.softplus(self.base_rate(z_slow)).squeeze(-1) + 0.05
+        # A5 + T1-1 (Invariant I2): zero out horizon embedding so immigration rate mu_bg(z_t) is
+        # independent of Delta; then exact Hawkes Volterra renewal integrates m_t(s) = (delta + R_bar) * f_t
+        # over [0, Delta] so Lambda_t([t+Delta_1, t+Delta_1+Delta_2]) = F_t(Delta_1+Delta_2) - F_t(Delta_1)
+        # holds exactly for both background and age-aware multi-generation aftershock cascades!
+        h_zero = torch.zeros_like(h)
+        neural_gain = 0.35 + 1.65 * torch.sigmoid(self.fast_gain(torch.cat([z, h_zero], dim=-1)).squeeze(-1))
+        mu_bg = daily_bg * neural_gain
+
+        volt = self._compute_volterra_counts(
+            mu_bg,
+            horizon_days,
+            beta,
+            events=events,
+            event_mask=event_mask,
+            n_volterra_grid=n_volterra_grid,
+            t_max_override=t_max_override,
+        )
+        bg_count = volt["bg_count"]
+        trig_count = volt["trig_count"]
+        total = (bg_count + trig_count).clamp_min(1e-6)
+
+        mix_logits = self.mix(z) + F.softplus(self.local_mix_gain) * torch.log1p(exc_k)
+        logw = F.log_softmax(mix_logits, dim=-1)
+
         return {
             "total": total,
             "r_disp": r_disp,
             "daily_bg": daily_bg,
+            "mu_bg": mu_bg,
+            "bg_count": bg_count,
             "trig_count": trig_count,
+            "first_gen_trig": volt["first_gen_trig"],
+            "branching_ratio": volt["n_branch"],
+            "alpha_etas": volt["alpha_etas"],
+            "omori_c": volt["c_days"],
+            "omori_p": volt["p_omori"],
+            "kappa_bar": volt["kappa_bar"],
+            "k_eff": volt["k_eff"],
+            "volterra_tau": volt["tau_grid"],
+            "volterra_W": volt["W_grid"],
+            "volterra_R_slope": volt["R_slope"],
             "exc_k": exc_k,
             "logw": logw,
             "mu_lon": mu_lon,
@@ -547,6 +904,187 @@ class AnisotropicPointProcessHead(nn.Module):
             "norm_k": norm_k,
             "cell_k": cell_k,
         }
+
+    def conditional_mean_intensity(
+        self,
+        par: dict[str, torch.Tensor],
+        s_days: torch.Tensor,
+        events: torch.Tensor | None = None,
+        event_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Evaluate exact conditional mean intensity ``m_t(s) = d/ds F_t(s) = E[lambda(t+s) | H_t]``.
+
+        Parameters
+        ----------
+        par : dict returned by ``forward(...)`` (containing Volterra grid ``volterra_tau/W/R_slope``)
+        s_days : ``(B, S)`` or ``(S,)`` elapsed times in days after issue time ``t``
+        events, event_mask : past catalog tokens at issue time ``t``
+        """
+        mu_bg = par["mu_bg"]
+        B = mu_bg.shape[0]
+        dtype = mu_bg.dtype
+        s_t = s_days.to(device=mu_bg.device, dtype=torch.float64)
+        if s_t.ndim == 1:
+            s_t = s_t[None, :].expand(B, -1)
+
+        tau = par["volterra_tau"]
+        W = par["volterra_W"]
+        R_slope = par["volterra_R_slope"]
+        c_days = par["omori_c"]
+        p_omori = par["omori_p"]
+        alpha_etas = par["alpha_etas"]
+        k_eff = par["k_eff"]
+        mmax_val = par["mmax"]
+
+        # Background + cascades: mu_bg * W(s)
+        m_vals = mu_bg.to(torch.float64)[:, None] * _eval_W_at(s_t, tau, W)  # (B, S)
+        if events is not None and event_mask is not None and bool(event_mask.any()):
+            ages = events[..., 0].clamp_min(0.0)
+            mag = events[..., 4]
+            dm_max = float((mmax_val.detach() - self.cfg.mag_min).clamp_min(0.5).item())
+            kappa_ev = (10.0 ** (alpha_etas.to(torch.float64) * (mag.to(torch.float64) - self.cfg.mag_min).clamp(0.0, dm_max)))
+            prod_w = k_eff.to(torch.float64)[:, None] * kappa_ev * event_mask.to(torch.float64)  # (B, E)
+            dpsi = _eval_volterra_dpsi_ds(ages, s_t, tau, R_slope, c_days, p_omori)  # (B, S, E)
+            m_vals = m_vals + (dpsi * prod_w[:, None, :]).sum(dim=-1)
+        return m_vals.to(dtype).clamp_min(1e-12)
+
+    def interval_expected_count(
+        self,
+        z_slow: torch.Tensor,
+        z_fast: torch.Tensor,
+        t_start_days: torch.Tensor,
+        t_end_days: torch.Tensor,
+        events: torch.Tensor | None = None,
+        event_mask: torch.Tensor | None = None,
+        n_volterra_grid: int = 48,
+        t_max_override: float | None = None,
+    ) -> torch.Tensor:
+        """Exact conditional expected count ``Lambda_t([t + t_start, t + t_end]) = F_t(t_end) - F_t(t_start)``.
+
+        Uses a single shared Volterra grid (``t_max >= max(t_end)``) so interval additivity
+        ``Lambda_t([0, d1]) + Lambda_t([d1, d1+d2]) == Lambda_t([0, d1+d2])`` holds identically.
+        """
+        t_hi = max(float(t_end_days.detach().max().item()) * 1.05, 7.0)
+        if t_max_override is not None:
+            t_hi = max(t_hi, float(t_max_override))
+        par_end = self.forward(
+            z_slow, z_fast, t_end_days, events=events, event_mask=event_mask,
+            n_volterra_grid=n_volterra_grid, t_max_override=t_hi,
+        )
+        if float(t_start_days.detach().max().item()) <= 0.0:
+            return par_end["bg_count"] + par_end["trig_count"]
+        par_start = self.forward(
+            z_slow, z_fast, t_start_days, events=events, event_mask=event_mask,
+            n_volterra_grid=n_volterra_grid, t_max_override=t_hi,
+        )
+        return ((par_end["bg_count"] + par_end["trig_count"]) - (par_start["bg_count"] + par_start["trig_count"])).clamp_min(0.0)
+
+    @torch.no_grad()
+    def simulate_hawkes_window(
+        self,
+        par: dict[str, torch.Tensor],
+        horizon_days: float,
+        batch_idx: int = 0,
+        past_events: torch.Tensor | None = None,
+        past_mask: torch.Tensor | None = None,
+        n_sim: int = 1,
+        seed: int = 0,
+        max_generations: int = 32,
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        """Exact branching-cluster simulation of the temporal-magnitude Hawkes/ETAS process on ``[0, Delta]``.
+
+        Uses exact inverse-CDF sampling of the truncated Omori-Utsu kernel and truncated
+        Gutenberg-Richter magnitude law. Returns a list of ``n_sim`` pairs ``(u_times, mags)``
+        where ``u_times in [0, horizon_days]`` are sorted arrival offsets after issue time ``t``.
+        """
+        rng = np.random.default_rng(seed)
+        mu_bg = float(par["mu_bg"][batch_idx].detach().cpu())
+        k_eff = float(par["k_eff"][batch_idx].detach().cpu())
+        alpha_etas = float(par["alpha_etas"].detach().cpu())
+        c_d = float(par["omori_c"].detach().cpu())
+        p_o = float(par["omori_p"].detach().cpu())
+        q = p_o - 1.0
+        beta = float(par["beta"][batch_idx].detach().cpu())
+        m0 = float(self.cfg.mag_min)
+        mmax = float(par["mmax"].detach().cpu())
+        dm_max = max(mmax - m0, 0.1)
+        norm_m = max(1.0 - math.exp(-beta * dm_max), 1e-12)
+        Delta = float(horizon_days)
+
+        p_ages = np.empty(0, dtype=np.float64)
+        p_lam = np.empty(0, dtype=np.float64)
+        p_om_span = np.empty(0, dtype=np.float64)
+        if past_events is not None and past_mask is not None:
+            mk = past_mask[batch_idx].detach().cpu().numpy().astype(bool)
+            if np.any(mk):
+                pe = past_events[batch_idx].detach().cpu().numpy()[mk].astype(np.float64)
+                p_ages = np.maximum(pe[:, 0], 0.0)
+                p_mags = pe[:, 4]
+                A = p_ages + c_d
+                om_span = -np.expm1(-q * np.log1p(Delta / A))
+                pref = (c_d / A) ** q
+                i0 = pref * om_span
+                kappa = 10.0 ** (alpha_etas * np.clip(p_mags - m0, 0.0, dm_max))
+                p_lam = k_eff * kappa * i0
+                p_om_span = om_span
+
+        def _sample_mags(n_ev: int) -> np.ndarray:
+            u = rng.random(n_ev)
+            return m0 - np.log1p(-u * norm_m) / beta
+
+        results: list[tuple[np.ndarray, np.ndarray]] = []
+        for _ in range(int(n_sim)):
+            all_u: list[np.ndarray] = []
+            all_m: list[np.ndarray] = []
+
+            n_bg = int(rng.poisson(max(mu_bg * Delta, 0.0)))
+            gen_u_list: list[np.ndarray] = []
+            if n_bg > 0:
+                gen_u_list.append(rng.uniform(0.0, Delta, size=n_bg))
+
+            if p_ages.size > 0:
+                n_ch = rng.poisson(np.maximum(p_lam, 0.0))
+                tot_ch = int(n_ch.sum())
+                if tot_ch > 0:
+                    par_idx = np.repeat(np.arange(p_ages.size), n_ch)
+                    A_par = p_ages[par_idx] + c_d
+                    u_rand = rng.random(tot_ch)
+                    s_off = A_par * (np.power(1.0 - u_rand * p_om_span[par_idx], -1.0 / q) - 1.0)
+                    gen_u_list.append(np.clip(s_off, 0.0, Delta))
+
+            if gen_u_list:
+                cur_u = np.concatenate(gen_u_list)
+                cur_m = _sample_mags(cur_u.size)
+            else:
+                cur_u = np.empty(0, dtype=np.float64)
+                cur_m = np.empty(0, dtype=np.float64)
+
+            gen = 0
+            while cur_u.size > 0 and gen < max_generations:
+                all_u.append(cur_u)
+                all_m.append(cur_m)
+                rem = np.maximum(Delta - cur_u, 0.0)
+                om_rem = -np.expm1(-q * np.log1p(rem / c_d))
+                lam_c = k_eff * (10.0 ** (alpha_etas * np.clip(cur_m - m0, 0.0, dm_max))) * om_rem
+                n_off = rng.poisson(np.maximum(lam_c, 0.0))
+                tot_off = int(n_off.sum())
+                if tot_off == 0:
+                    break
+                p_idx = np.repeat(np.arange(cur_u.size), n_off)
+                u_r = rng.random(tot_off)
+                tau_c = c_d * (np.power(1.0 - u_r * om_rem[p_idx], -1.0 / q) - 1.0)
+                cur_u = np.clip(cur_u[p_idx] + tau_c, 0.0, Delta)
+                cur_m = _sample_mags(tot_off)
+                gen += 1
+
+            if all_u:
+                u_cat = np.concatenate(all_u)
+                m_cat = np.concatenate(all_m)
+                order = np.argsort(u_cat)
+                results.append((u_cat[order], m_cat[order]))
+            else:
+                results.append((np.empty(0, dtype=np.float64), np.empty(0, dtype=np.float64)))
+        return results
 
     def set_historical_spatial_prior(self, lons: np.ndarray, lats: np.ndarray, smoothing: float = 0.5) -> None:
         """Set smoothed historical seismicity cell prior (Helmstetter et al. 2007 CSEP floor)."""
@@ -649,6 +1187,10 @@ class AnisotropicPointProcessHead(nn.Module):
         use_nb_dispersion: bool = False,
         future_count: torch.Tensor | None = None,
         ht_scale: torch.Tensor | None = None,
+        fut_dt: torch.Tensor | None = None,
+        past_events: torch.Tensor | None = None,
+        past_mask: torch.Tensor | None = None,
+        teacher_forced_hawkes: bool = False,
     ) -> torch.Tensor:
         if mask.ndim == 2 and mask.shape[1] > 1:
             m_act = max(1, int(mask.sum(dim=-1).max().item()))
@@ -658,6 +1200,8 @@ class AnisotropicPointProcessHead(nn.Module):
                 dep = dep[:, :m_act]
                 mag = mag[:, :m_act]
                 mask = mask[:, :m_act]
+                if fut_dt is not None:
+                    fut_dt = fut_dt[:, :m_act]
 
         mask_f = mask.float()
         n_sub = mask_f.sum(dim=-1)
@@ -669,12 +1213,64 @@ class AnisotropicPointProcessHead(nn.Module):
         else:
             ht = torch.ones_like(n_sub)
 
+        # T1-1 Role 1: Exact teacher-forced continuous-time Hawkes/ETAS log-likelihood
+        # lambda(tau_i | H_{t + tau_i}) = mu_bg + sum_{past} g(a_j + tau_i; M_j) + sum_{tau_k < tau_i} g(tau_i - tau_k; M_k)
+        # Compensator Lambda_tf = mu_bg * Delta + sum_{past} K_eff kappa_j [Omega(a_j + Delta) - Omega(a_j)]
+        #                         + ht * sum_{i} K_eff kappa_i Omega(Delta - tau_i)
+        if teacher_forced_hawkes and fut_dt is not None and not use_nb_dispersion:
+            dtype = par["total"].dtype
+            tau_ev = fut_dt.to(dtype).clamp_min(0.0)
+            tau_ev = torch.minimum(tau_ev, horizon_days[:, None].to(dtype))
+            mu_bg = par["mu_bg"]
+            c_days = par["omori_c"]
+            p_omori = par["omori_p"]
+            alpha_etas = par["alpha_etas"]
+            k_eff = par["k_eff"]
+            mmax_val = par["mmax"]
+            dm_max = float((mmax_val.detach() - self.cfg.mag_min).clamp_min(0.5).item())
+
+            lam_ev = mu_bg[:, None].expand_as(tau_ev)  # (B, M)
+            comp_tf = mu_bg * horizon_days.to(dtype)
+
+            # Contribution of pre-window past events (exact age-aware Omori!)
+            if past_events is not None and past_mask is not None and bool(past_mask.any()):
+                p_ages = past_events[..., 0].to(dtype).clamp_min(0.0)
+                p_mag = past_events[..., 4].to(dtype)
+                p_prod = k_eff[:, None] * (10.0 ** (alpha_etas * (p_mag - self.cfg.mag_min).clamp(0.0, dm_max))) * past_mask.to(dtype)
+                dt_pe = p_ages[:, None, :] + tau_ev[:, :, None]  # (B, M, E_past)
+                lam_ev = lam_ev + (p_prod[:, None, :] * _omori_pdf(dt_pe, c_days, p_omori)).sum(dim=-1)
+                i0_past, _ = _omori_panel_moments(p_ages, p_ages + horizon_days[:, None].to(dtype), c_days, p_omori)
+                comp_tf = comp_tf + (p_prod * i0_past.to(dtype)).sum(dim=-1)
+
+            # Causal in-window self-triggering (tau_k < tau_i, scaled by HT factor if subsampled)
+            f_prod = k_eff[:, None] * (10.0 ** (alpha_etas * (mag.to(dtype) - self.cfg.mag_min).clamp(0.0, dm_max))) * mask_f
+            diff_in = tau_ev[:, :, None] - tau_ev[:, None, :]  # (B, M, M): tau_i - tau_k
+            causal_in = (diff_in > 1e-7) & mask[:, None, :]
+            om_in = torch.where(causal_in, _omori_pdf(diff_in.clamp_min(0.0), c_days, p_omori), torch.zeros_like(diff_in))
+            lam_ev = lam_ev + ht[:, None] * (om_in * f_prod[:, None, :]).sum(dim=-1)
+            comp_tf = comp_tf + ht * (f_prod * _omori_cdf((horizon_days[:, None].to(dtype) - tau_ev).clamp_min(0.0), c_days, p_omori)).sum(dim=-1)
+
+            ll_ev_tf = (
+                self.log_space_depth(par, lon, lat, dep)
+                + self.log_magnitude(par, mag)
+                + torch.log(lam_ev.clamp_min(1e-12))
+            )
+            return ht * (ll_ev_tf * mask_f).sum(dim=-1) - comp_tf
+
+        # T1-1 Role 2: Marginal issued-forecast scoring using exact Volterra time density m_t(tau)/F_t(Delta)
+        # (falls back cleanly to uniform -log(Delta) when fut_dt is not supplied by legacy callers).
+        if fut_dt is not None and "volterra_tau" in par:
+            m_ev = self.conditional_mean_intensity(par, fut_dt, events=past_events, event_mask=past_mask)
+            log_time_density = torch.log(m_ev.clamp_min(1e-12)) - torch.log(par["total"].clamp_min(1e-12))[:, None]
+        else:
+            log_time_density = -torch.log(horizon_days.clamp_min(1e-6))[:, None].expand_as(mag)
+
         if use_nb_dispersion and "r_disp" in par:
             n_ev = n_sub if future_count is None else future_count.to(par["total"].dtype)
             ll_marks = (
                 self.log_space_depth(par, lon, lat, dep)
                 + self.log_magnitude(par, mag)
-                - torch.log(horizon_days.clamp_min(1e-6))[:, None]
+                + log_time_density
             )
             # A1+A2: Horvitz-Thompson unbiased mark sum consistent with uncapped n_ev!
             return ht * (ll_marks * mask_f).sum(dim=-1) + self.nb_count_log_janossy(n_ev, par["total"], par["r_disp"])
@@ -682,16 +1278,13 @@ class AnisotropicPointProcessHead(nn.Module):
         ll_ev = (
             self.log_space_depth(par, lon, lat, dep)
             + self.log_magnitude(par, mag)
-            + torch.log(par["total"])[:, None]
-            - torch.log(horizon_days.clamp_min(1e-6))[:, None]
+            + torch.log(par["total"].clamp_min(1e-12))[:, None]
+            + log_time_density
         )
         return ht * (ll_ev * mask_f).sum(dim=-1) - par["total"]
 
-    def implied_moment_rate_nm_yr(
-        self,
-        par: dict[str, torch.Tensor],
-        horizon_days: torch.Tensor,
-    ) -> torch.Tensor:
+    def _mean_event_moment_nm(self, par: dict[str, torch.Tensor]) -> torch.Tensor:
+        """Closed-form truncated Gutenberg-Richter mean seismic moment E[M_0] (N*m)."""
         beta = par["beta"]
         m0 = self.cfg.mag_min
         dm = (par["mmax"] - m0).clamp_min(0.1)
@@ -705,9 +1298,22 @@ class AnisotropicPointProcessHead(nn.Module):
             dm * (1.0 + 0.5 * diff * dm),
             (torch.exp(safe_diff * dm) - 1.0) / safe_diff,
         )
-        mean_m0 = m0_min * (beta / norm) * integral
+        return m0_min * (beta / norm) * integral
+
+    def implied_moment_rate_nm_yr(
+        self,
+        par: dict[str, torch.Tensor],
+        horizon_days: torch.Tensor,
+    ) -> torch.Tensor:
         annual_count = par["total"] * (365.25 / horizon_days.clamp_min(1e-6))
-        return annual_count * mean_m0
+        return annual_count * self._mean_event_moment_nm(par)
+
+    def secular_moment_rate_nm_yr(self, par: dict[str, torch.Tensor]) -> torch.Tensor:
+        """Long-run stationary Hawkes secular moment rate ``(mu_bg / (1 - n)) * 365.25 * E[M_0]`` (A4/T1-1)."""
+        mu_bg = par["mu_bg"]
+        n_b = par["branching_ratio"].clamp(0.0, 0.95)
+        secular_annual_count = (mu_bg / (1.0 - n_b)) * 365.25
+        return secular_annual_count * self._mean_event_moment_nm(par)
 
     def spatial_cell_probs(self, par: dict[str, torch.Tensor]) -> torch.Tensor:
         """Normalized spatial cell probabilities ``(B, n_cells)`` including background floor."""
@@ -1137,12 +1743,22 @@ class TwoScaleHJEPA(nn.Module):
         self,
         batch: dict[str, torch.Tensor],
         horizon_days: torch.Tensor | None = None,
+        n_volterra_grid: int = 48,
+        t_max_override: float | None = None,
     ) -> dict[str, torch.Tensor]:
         z_slow, z_fast = self.encode(
             batch["events"], batch["event_mask"], batch["long_history"], batch.get("excitation")
         )
         h = batch["horizon_days"] if horizon_days is None else horizon_days
-        par = self.pp_head(z_slow, z_fast, h, events=batch["events"], event_mask=batch["event_mask"])
+        par = self.pp_head(
+            z_slow,
+            z_fast,
+            h,
+            events=batch["events"],
+            event_mask=batch["event_mask"],
+            n_volterra_grid=n_volterra_grid,
+            t_max_override=t_max_override,
+        )
         par["z_slow"] = z_slow
         par["z_fast"] = z_fast
         return par
@@ -1190,17 +1806,21 @@ class TwoScaleHJEPA(nn.Module):
             horizon_days=h,
             future_count=batch.get("future_count"),
             ht_scale=batch.get("ht_scale"),
+            fut_dt=fut[..., 0],
+            past_events=batch["events"],
+            past_mask=batch["event_mask"],
+            teacher_forced_hawkes=True,
         )
         loss_pp = -ll.mean() / 12.0
 
-        # A4: Kostrov moment-rate constraint on BACKGROUND secular rate only (interval hinge [0.5, 1.6])
-        # Leaves triggered aftershock cascades unconstrained so crisis-window tails are never suppressed!
+        # A4 + T1-1: Kostrov moment-rate constraint on long-run stationary Hawkes secular rate
+        # (mu_bg / (1 - n)) * 365.25 * E[M_0] (interval hinge [0.5, 1.6]), leaving transient
+        # crisis-window aftershock cascades unconstrained!
         m0_full_rate = self.pp_head.implied_moment_rate_nm_yr(par, h)
-        bg_frac = (par["daily_bg"] * h / par["total"].clamp_min(1e-6)).clamp(0.0, 1.0)
-        m0_bg_rate = (m0_full_rate * bg_frac).mean()
+        m0_sec_rate = self.pp_head.secular_moment_rate_nm_yr(par).mean()
         target_m0 = self.cfg.pp.target_moment_rate_nm_yr
-        log_ratio_bg = torch.log(m0_bg_rate.clamp_min(1e12) / target_m0)
-        loss_moment = F.relu(math.log(0.5) - log_ratio_bg).pow(2) + F.relu(log_ratio_bg - math.log(1.6)).pow(2)
+        log_ratio_sec = torch.log(m0_sec_rate.clamp_min(1e12) / target_m0)
+        loss_moment = F.relu(math.log(0.5) - log_ratio_sec).pow(2) + F.relu(log_ratio_sec - math.log(1.6)).pow(2)
         m0_rate = m0_full_rate
 
         # Backbone anti-collapse: VICReg covariance decorrelation + LeJEPA SIGReg

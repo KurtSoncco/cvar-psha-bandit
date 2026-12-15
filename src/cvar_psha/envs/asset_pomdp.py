@@ -77,18 +77,70 @@ class ActionSpec:
     name: str
     direct_cost: float
     obs_sigma: float | None = None  # None => no inspection observation emitted
+    obs_mode: str = "none"          # "none" | "damage_censored" | "modal_frequency"
 
 
 ACTIONS: dict[int, ActionSpec] = {
-    0: ActionSpec("noop", direct_cost=0.000, obs_sigma=None),
-    1: ActionSpec("inspect_visual", direct_cost=0.004, obs_sigma=0.12),
-    2: ActionSpec("inspect_shm_ndt", direct_cost=0.012, obs_sigma=0.035),
-    3: ActionSpec("temporary_closure", direct_cost=0.018, obs_sigma=None),
-    4: ActionSpec("minor_repair", direct_cost=0.055, obs_sigma=None),
-    5: ActionSpec("seismic_retrofit", direct_cost=0.180, obs_sigma=None),
+    0: ActionSpec("noop", direct_cost=0.000, obs_sigma=None, obs_mode="none"),
+    1: ActionSpec("inspect_visual", direct_cost=0.004, obs_sigma=0.12, obs_mode="damage_censored"),
+    # T1-3: Realistic physics-based modal frequency SHM (2% relative frequency noise, sigma_ln_f = 0.02,
+    # corresponding to ~0.11 effective damage uncertainty via f(D) = f_0 * sqrt(1 - 0.35 * D)).
+    2: ActionSpec("inspect_shm_ndt", direct_cost=0.012, obs_sigma=0.02, obs_mode="modal_frequency"),
+    3: ActionSpec("temporary_closure", direct_cost=0.018, obs_sigma=None, obs_mode="none"),
+    4: ActionSpec("minor_repair", direct_cost=0.055, obs_sigma=None, obs_mode="none"),
+    5: ActionSpec("seismic_retrofit", direct_cost=0.180, obs_sigma=None, obs_mode="none"),
 }
 
 ACTION_NAME_TO_ID = {spec.name: k for k, spec in ACTIONS.items()}
+
+
+def _std_norm_cdf(x: np.ndarray | float) -> np.ndarray:
+    """Exact standard normal CDF Phi(x) via scipy.special.erf."""
+    return 0.5 * (1.0 + erf(np.asarray(x, dtype=np.float64) / math.sqrt(2.0)))
+
+
+def modal_frequency_hz(state: AssetCapacityState) -> float:
+    """Fundamental effective modal frequency ``f_1(theta) = 1 / T_{1,eff}(theta)`` (Hz)."""
+    _, _, t1_eff = state.effective_params()
+    return 1.0 / max(float(t1_eff), 1e-6)
+
+
+def composite_im_for_state(
+    state: AssetCapacityState,
+    realized_max_sa_g: float,
+    realized_sa_spectrum: np.ndarray | None = None,
+    periods: np.ndarray | None = None,
+) -> float:
+    """Compute state-specific multi-period composite intensity measure using ONLY ``state.modal_periods()``."""
+    im_eff = float(realized_max_sa_g)
+    if realized_sa_spectrum is not None and realized_sa_spectrum.size > 0:
+        s_arr = np.maximum(np.asarray(realized_sa_spectrum, dtype=np.float64), 1e-8)
+        if periods is not None:
+            p_arr = np.asarray(periods, dtype=np.float64)
+            t1, t2, _ = state.modal_periods()
+            sa1 = float(s_arr[int(np.argmin(np.abs(p_arr - t1)))])
+            sa2 = float(s_arr[int(np.argmin(np.abs(p_arr - t2)))])
+            avg_mask = (p_arr >= 0.2) & (p_arr <= 2.0)
+            avg_sa = float(np.exp(np.mean(np.log(s_arr[avg_mask])))) if np.any(avg_mask) else sa1
+            im_eff = max(im_eff, 0.55 * sa1 + 0.25 * sa2 + 0.20 * avg_sa)
+        else:
+            im_eff = max(im_eff, float(np.exp(np.mean(np.log(s_arr)))))
+    return im_eff
+
+
+def calibrated_park_ang_im_proxy(im_eff: float, eta_eff: float) -> tuple[float, float]:
+    """Calibrated Hill-law IM-to-Park-Ang damage increment ``(mean, std)`` matched to 3-story MDOF truth (T1-3)."""
+    if im_eff <= 0.02:
+        return 0.0, 0.0
+    mu = max(im_eff / max(eta_eff, 0.05), 0.0)
+    # Fitted to mdof_3story_response Park-Ang increments across eta in [0.18, 0.32], Sa in [0.05g, 1.5g]
+    a_sat = 0.4486
+    m0 = 2.0678
+    k_pow = 3.3074
+    mk = mu ** k_pow
+    d_mean = float(a_sat * mk / (mk + m0 ** k_pow))
+    d_std = float(min(0.095, 0.006 + 0.35 * d_mean))
+    return d_mean, d_std
 
 
 def apply_physical_action(state: AssetCapacityState, action_id: int) -> AssetCapacityState:
@@ -113,8 +165,46 @@ def apply_physical_action(state: AssetCapacityState, action_id: int) -> AssetCap
     raise ValueError(f"Unknown action_id={action_id}")
 
 
+# Parameter box bounds for Liu-West logit transformation (eta, alpha_pv, damage).
+# Slight open padding on damage (-0.002, 0.952) lets particles reach exact [0.0, 0.95] bounds cleanly.
+_LW_BOUNDS: tuple[tuple[float, float], ...] = (
+    (0.10, 0.55),     # eta
+    (-0.14, 0.08),    # alpha_pv
+    (-0.002, 0.952),  # damage
+)
+
+
+def _to_logit_space(theta: np.ndarray) -> np.ndarray:
+    """Map bounded (N, 3) parameters (eta, alpha_pv, damage) to unbounded logit coordinates."""
+    out = np.empty_like(theta, dtype=np.float64)
+    eps = 1e-4
+    for j, (lo, hi) in enumerate(_LW_BOUNDS):
+        u = np.clip((theta[:, j] - lo) / (hi - lo), eps, 1.0 - eps)
+        out[:, j] = np.log(u / (1.0 - u))
+    return out
+
+
+def _from_logit_space(phi: np.ndarray) -> np.ndarray:
+    """Inverse map from unbounded logit coordinates to bounded (eta, alpha_pv, damage)."""
+    out = np.empty_like(phi, dtype=np.float64)
+    for j, (lo, hi) in enumerate(_LW_BOUNDS):
+        z = np.clip(phi[:, j], -20.0, 20.0)
+        u = 1.0 / (1.0 + np.exp(-z))
+        out[:, j] = lo + (hi - lo) * u
+    out[:, 0] = np.clip(out[:, 0], 0.12, 0.50)
+    out[:, 1] = np.clip(out[:, 1], -0.12, 0.05)
+    out[:, 2] = np.clip(out[:, 2], 0.0, 0.95)
+    return out
+
+
 class ParticleBeliefState:
-    """Bayesian particle filter representing belief ``b_t = p(theta_a | history)``."""
+    """Bayes-consistent particle filter representing belief ``b_t = p(theta_a | history)`` (T1-3).
+
+    Uses keyed deterministic RNG streams (G28 CRN invariance), exact Tobit censored likelihoods
+    for visual inspections, physics-based modal-frequency likelihoods for SHM, per-particle
+    post-event shaking propagation (zero true-state leak), and Liu-West (2001) kernel shrinkage
+    over all 3 latent parameters ``(eta, alpha_pv, damage)``.
+    """
 
     def __init__(
         self,
@@ -125,10 +215,12 @@ class ParticleBeliefState:
         damage_std: float = 0.16,
         T1: float = 0.60,
         seed: int = 0,
+        liu_west_delta: float = 0.96,
     ):
         self.n_particles = int(n_particles)
         self._seed = int(seed)
         self._copy_counter = 0
+        self.liu_west_delta = float(np.clip(liu_west_delta, 0.85, 0.995))
         self.rng = np.random.default_rng(seed)
         damages = np.clip(self.rng.normal(damage_mean, damage_std, size=self.n_particles), 0.0, 0.88)
         etas = np.clip(self.rng.normal(eta_init, 0.02, size=self.n_particles), 0.12, 0.50)
@@ -145,15 +237,26 @@ class ParticleBeliefState:
         ]
         self.weights = np.full(self.n_particles, 1.0 / self.n_particles, dtype=np.float64)
 
-    def copy(self) -> "ParticleBeliefState":
-        """CRN-safe copy (A31): never advances ``self.rng`` so planning calls cannot perturb env noise."""
-        self._copy_counter += 1
+    def copy(self, stream_key: tuple[int, ...] | int | None = None) -> "ParticleBeliefState":
+        """Keyed CRN-safe copy (A31 + T1-3): never advances ``self.rng``.
+
+        When ``stream_key`` is supplied, also does not mutate ``self._copy_counter``, so
+        counterfactual branches and VoI quadrature nodes are bit-identical under permutation,
+        extra ``copy()`` calls, and zero-weight node skips (Gate G28).
+        """
         clone = ParticleBeliefState.__new__(ParticleBeliefState)
         clone.n_particles = self.n_particles
         clone._seed = self._seed
         clone._copy_counter = 0
-        # Deterministic independent child stream derived from (self._seed, counter) without consuming self.rng!
-        clone.rng = np.random.default_rng(np.random.SeedSequence([self._seed, 9973, self._copy_counter]))
+        clone.liu_west_delta = self.liu_west_delta
+        if stream_key is not None:
+            key_seq = (int(stream_key),) if isinstance(stream_key, (int, np.integer)) else tuple(int(k) for k in stream_key)
+            # Fold any negative ints safely into unsigned SeedSequence entropy words
+            key_words = [k & 0x7FFFFFFF for k in key_seq]
+            clone.rng = np.random.default_rng(np.random.SeedSequence([self._seed, 9973, 1, *key_words]))
+        else:
+            self._copy_counter += 1
+            clone.rng = np.random.default_rng(np.random.SeedSequence([self._seed, 9973, 0, self._copy_counter]))
         clone.particles = list(self.particles)
         clone.weights = self.weights.copy()
         return clone
@@ -172,6 +275,24 @@ class ParticleBeliefState:
         var = float(np.sum(w * (d - mu) ** 2))
         return mu, math.sqrt(max(var, 0.0))
 
+    def unique_parameter_fraction(self) -> float:
+        """Fraction of unique ``(eta, alpha_pv)`` particle pairs (G29 degeneracy diagnostic)."""
+        pairs = {(round(p.eta, 6), round(p.alpha_pv, 6)) for p in self.particles}
+        return float(len(pairs) / max(self.n_particles, 1))
+
+    def damage_credible_interval(self, level: float = 0.90) -> tuple[float, float]:
+        """Weighted equal-tailed credible interval ``[q_lo, q_hi]`` for latent damage D."""
+        w = self.weights / max(float(self.weights.sum()), 1e-30)
+        d = np.array([p.damage for p in self.particles], dtype=np.float64)
+        order = np.argsort(d)
+        d_s = d[order]
+        cdf = np.cumsum(w[order])
+        cdf[-1] = 1.0
+        a = 0.5 * (1.0 - level)
+        q_lo = float(np.interp(a, cdf, d_s))
+        q_hi = float(np.interp(1.0 - a, cdf, d_s))
+        return q_lo, q_hi
+
     def transition_action_and_aging(self, action_id: int, dt_days: float, aging_rate_yr: float = 0.015) -> None:
         dt_yr = dt_days / 365.25
         drift = aging_rate_yr * dt_yr
@@ -179,54 +300,133 @@ class ParticleBeliefState:
         new_particles = []
         for p in self.particles:
             p_act = apply_physical_action(p, action_id)
-            d_new = float(np.clip(p_act.damage + drift + self.rng.normal(0.0, noise_sd), 0.0, 0.92))
+            d_new = float(np.clip(p_act.damage + drift + self.rng.normal(0.0, noise_sd), 0.0, 0.95))
             new_particles.append(replace(p_act, damage=d_new))
         self.particles = new_particles
 
-    def assimilate_inspection(self, obs_damage: float, obs_sigma: float) -> None:
-        """Exact Bayesian likelihood update ``w_i <- w_i * N(obs | D_i, obs_sigma^2)``."""
-        d = np.array([p.damage for p in self.particles], dtype=np.float64)
-        log_lik = -0.5 * ((obs_damage - d) / max(obs_sigma, 1e-4)) ** 2
-        log_lik -= np.max(log_lik)
-        w_new = self.weights * np.exp(log_lik)
+    def _apply_log_likelihood(self, log_lik: np.ndarray, resample: bool = True) -> None:
+        """Exact Bayes weight update with optional Liu-West resampling when ESS < 0.5 * N."""
+        ll = np.asarray(log_lik, dtype=np.float64)
+        ll_shift = ll - float(np.max(ll))
+        w_new = self.weights * np.exp(ll_shift)
         total = float(w_new.sum())
-        if total <= 1e-30:
-            self.weights = np.full(self.n_particles, 1.0 / self.n_particles)
+        if total <= 1e-300 or not math.isfinite(total):
+            self.weights = np.full(self.n_particles, 1.0 / self.n_particles, dtype=np.float64)
         else:
             self.weights = w_new / total
 
-        # Systematic resampling if particle ESS drops below 50%
-        ess_p = 1.0 / float(np.sum(self.weights ** 2))
-        if ess_p < 0.5 * self.n_particles:
-            self._systematic_resample()
+        if resample:
+            ess_p = 1.0 / float(np.sum(self.weights ** 2))
+            if ess_p < 0.5 * self.n_particles:
+                self._liu_west_resample()
 
-    def assimilate_post_event_shaking(self, realized_max_sa_g: float) -> None:
-        """Propagate latent seismic fatigue damage given observed ShakeMap Sa(T1)."""
-        if realized_max_sa_g <= 0.02:
-            return
+    def assimilate_inspection(
+        self,
+        obs_damage: float,
+        obs_sigma: float,
+        resample: bool = True,
+        lo: float = 0.0,
+        hi: float = 0.98,
+    ) -> None:
+        """Exact Tobit-censored Bayesian likelihood update on ``[lo, hi]`` for visual damage inspection (T1-3)."""
+        d = np.array([p.damage for p in self.particles], dtype=np.float64)
+        sig = max(float(obs_sigma), 1e-4)
+        if obs_damage <= lo + 1e-12:
+            # Left-censored atom: P(D + eps <= lo | D) = Phi((lo - D) / sigma)
+            probs = np.maximum(_std_norm_cdf((lo - d) / sig), 1e-300)
+            log_lik = np.log(probs)
+        elif obs_damage >= hi - 1e-12:
+            # Right-censored atom: P(D + eps >= hi | D) = Phi((D - hi) / sigma)
+            probs = np.maximum(_std_norm_cdf((d - hi) / sig), 1e-300)
+            log_lik = np.log(probs)
+        else:
+            log_lik = -0.5 * ((obs_damage - d) / sig) ** 2
+        self._apply_log_likelihood(log_lik, resample=resample)
+
+    def assimilate_modal_frequency(
+        self,
+        obs_freq_hz: float,
+        rel_sigma: float = 0.02,
+        resample: bool = True,
+    ) -> None:
+        """Physics-based modal-frequency SHM Bayesian update ``ln f_obs ~ N(ln f_1(theta_i), rel_sigma^2)`` (T1-3)."""
+        f_pred = np.array([modal_frequency_hz(p) for p in self.particles], dtype=np.float64)
+        sig = max(float(rel_sigma), 1e-4)
+        y_obs = math.log(max(float(obs_freq_hz), 1e-6))
+        y_pred = np.log(np.maximum(f_pred, 1e-6))
+        log_lik = -0.5 * ((y_obs - y_pred) / sig) ** 2
+        self._apply_log_likelihood(log_lik, resample=resample)
+
+    def assimilate_post_event_shaking(
+        self,
+        realized_max_sa_g: float,
+        realized_sa_spectrum: np.ndarray | None = None,
+        periods: np.ndarray | None = None,
+    ) -> None:
+        """Propagate latent seismic damage using each particle's OWN modal periods (zero true-state leak, T1-3)."""
         updated = []
         for p in self.particles:
+            im_eff_i = composite_im_for_state(p, realized_max_sa_g, realized_sa_spectrum, periods)
+            if im_eff_i <= 0.02:
+                updated.append(p)
+                continue
             eta_eff, _, _ = p.effective_params()
-            mu_approx = realized_max_sa_g / max(eta_eff, 0.05)
-            d_inc = 0.045 * max(mu_approx - 0.9, 0.0) ** 1.25 + float(self.rng.normal(0.0, 0.01))
+            d_mean, d_sd = calibrated_park_ang_im_proxy(im_eff_i, eta_eff)
+            d_inc = d_mean + float(self.rng.normal(0.0, d_sd))
             d_new = float(np.clip(p.damage + max(d_inc, 0.0), 0.0, 0.95))
             updated.append(replace(p, damage=d_new))
         self.particles = updated
 
-    def _systematic_resample(self) -> None:
+    def _liu_west_resample(self) -> None:
+        """Liu-West (2001) kernel shrinkage resampling over ``(eta, alpha_pv, damage)`` in logit space (T1-3).
+
+        Exactly preserves weighted mean and covariance in transformed coordinates without
+        artificially inflating variance, preventing ``(eta, alpha_pv)`` particle degeneracy.
+        """
         n = self.n_particles
+        w = self.weights / max(float(self.weights.sum()), 1e-30)
+        theta = np.array([[p.eta, p.alpha_pv, p.damage] for p in self.particles], dtype=np.float64)
+        phi = _to_logit_space(theta)  # (N, 3)
+
+        mu_phi = np.sum(w[:, None] * phi, axis=0)
+        diff = phi - mu_phi[None, :]
+        cov_phi = (diff * w[:, None]).T @ diff
+        cov_phi = 0.5 * (cov_phi + cov_phi.T)
+
+        delta = self.liu_west_delta
+        a_lw = (3.0 * delta - 1.0) / (2.0 * delta)
+        h_lw = math.sqrt(max(1.0 - a_lw * a_lw, 0.0))
+
+        # Symmetric square root of cov_phi (zero variance axes stay zero!)
+        eigvals, eigvecs = np.linalg.eigh(cov_phi)
+        eigvals = np.maximum(eigvals, 0.0)
+        chol_like = eigvecs @ np.diag(np.sqrt(eigvals))
+
+        # Systematic resampling indices
         positions = (self.rng.random() + np.arange(n)) / n
-        cdf = np.cumsum(self.weights)
+        cdf = np.cumsum(w)
         cdf[-1] = 1.0
         idx = np.searchsorted(cdf, positions)
+
+        # Shrink resampled centers toward weighted mean & add variance-preserving Gaussian kernel
+        m_phi = a_lw * phi[idx] + (1.0 - a_lw) * mu_phi[None, :]
+        noise = self.rng.standard_normal((n, 3)) @ chol_like.T
+        phi_new = m_phi + h_lw * noise
+        theta_new = _from_logit_space(phi_new)
+
         self.particles = [
             replace(
-                self.particles[int(k)],
-                damage=float(np.clip(self.particles[int(k)].damage + self.rng.normal(0.0, 0.008), 0.0, 0.94)),
+                self.particles[int(idx[j])],
+                eta=float(theta_new[j, 0]),
+                alpha_pv=float(theta_new[j, 1]),
+                damage=float(theta_new[j, 2]),
             )
-            for k in idx
+            for j in range(n)
         ]
         self.weights = np.full(n, 1.0 / n, dtype=np.float64)
+
+    # Alias for backward compatibility
+    _systematic_resample = _liu_west_resample
 
 
 @dataclass
@@ -281,10 +481,15 @@ class SeismicAssetPOMDP:
 
     def observe_inspection(self, action_id: int) -> float | None:
         spec = ACTIONS[action_id]
-        if spec.obs_sigma is None:
+        if spec.obs_sigma is None or spec.obs_mode == "none":
             return None
+        if spec.obs_mode == "modal_frequency":
+            f_true = modal_frequency_hz(self.true_state)
+            f_obs = float(f_true * math.exp(float(self.rng.normal(0.0, spec.obs_sigma))))
+            self.belief.assimilate_modal_frequency(f_obs, spec.obs_sigma, resample=True)
+            return f_obs
         obs = float(np.clip(self.true_state.damage + self.rng.normal(0.0, spec.obs_sigma), 0.0, 0.98))
-        self.belief.assimilate_inspection(obs, spec.obs_sigma)
+        self.belief.assimilate_inspection(obs, spec.obs_sigma, resample=True)
         return obs
 
     def step_physical(
@@ -301,21 +506,6 @@ class SeismicAssetPOMDP:
         # Apply action to true hidden state & belief
         self.true_state = apply_physical_action(self.true_state, action_id)
         self.belief.transition_action_and_aging(action_id, dt_days)
-
-        # Compute multi-period intensity when full spectrum is provided
-        im_eff = float(realized_max_sa_g)
-        if realized_sa_spectrum is not None and realized_sa_spectrum.size > 0:
-            s_arr = np.maximum(np.asarray(realized_sa_spectrum, dtype=np.float64), 1e-8)
-            if periods is not None:
-                p_arr = np.asarray(periods, dtype=np.float64)
-                t1, t2, _ = self.true_state.modal_periods()
-                sa1 = float(s_arr[int(np.argmin(np.abs(p_arr - t1)))])
-                sa2 = float(s_arr[int(np.argmin(np.abs(p_arr - t2)))])
-                avg_mask = (p_arr >= 0.2) & (p_arr <= 2.0)
-                avg_sa = float(np.exp(np.mean(np.log(s_arr[avg_mask])))) if np.any(avg_mask) else sa1
-                im_eff = max(im_eff, 0.55 * sa1 + 0.25 * sa2 + 0.20 * avg_sa)
-            else:
-                im_eff = max(im_eff, float(np.exp(np.mean(np.log(s_arr)))))
 
         # Aging + post-shaking hidden damage transition on true asset (A35: single Park-Ang path, no double counting!)
         dt_yr = dt_days / 365.25
@@ -334,15 +524,21 @@ class SeismicAssetPOMDP:
             beta_pa = 0.15
             d_eq = 0.35 * max(max_idr / idr_u - 0.08, 0.0) + beta_pa * 0.12 * min(max(hyst_r, 0.0), 10.0)
         else:
-            # Calibrated IM-proxy fallback when structural EDPs are not supplied
-            mu_real = im_eff / max(eta_eff, 0.05) if im_eff > 0.02 else 0.0
-            d_eq = 0.045 * max(mu_real - 0.9, 0.0) ** 1.25
+            # Calibrated IM-proxy fallback evaluated strictly on true_state (never leaked to belief!)
+            im_eff_true = composite_im_for_state(
+                self.true_state, realized_max_sa_g, realized_sa_spectrum, periods
+            )
+            d_eq, _ = calibrated_park_ang_im_proxy(im_eff_true, eta_eff)
         if realized_loss >= 0.99:
             new_d = 0.95
         else:
             new_d = float(np.clip(self.true_state.damage + d_age + d_eq, 0.0, 0.95))
         self.true_state = replace(self.true_state, damage=new_d)
-        self.belief.assimilate_post_event_shaking(im_eff)
+        # T1-3 (Zero true-state leak!): feed ONLY public exogenous ShakeMap spectrum to belief;
+        # each particle computes its own composite IM at its own effective modal periods!
+        self.belief.assimilate_post_event_shaking(
+            realized_max_sa_g, realized_sa_spectrum=realized_sa_spectrum, periods=periods
+        )
 
         return {
             "action_cost": spec.direct_cost,

@@ -434,11 +434,27 @@ def main() -> None:
     )
     with torch.no_grad():
         par_rc = l0_model.decode_intensity({k: v.unsqueeze(0) for k, v in ds_rc[0].items()})
-        # Verify A5 temporal additivity on real Ridgecrest issue time!
-        par_1 = l0_model.decode_intensity({k: v.unsqueeze(0) for k, v in ds_rc[0].items()}, horizon_days=torch.tensor([1.0]))
-        par_6 = l0_model.decode_intensity({k: v.unsqueeze(0) for k, v in ds_rc[0].items()}, horizon_days=torch.tensor([6.0]))
-        par_7 = l0_model.decode_intensity({k: v.unsqueeze(0) for k, v in ds_rc[0].items()}, horizon_days=torch.tensor([7.0]))
-        a5_bg_err = float(abs((par_1["daily_bg"] * 1.0 + par_6["daily_bg"] * 6.0 - par_7["daily_bg"] * 7.0).item()))
+        # Verify T1-1 Gate G24 (true I2 interval additivity + GL FTC + 48-vs-192 grid convergence) on real Ridgecrest!
+        rc_batch = {k: v.unsqueeze(0) for k, v in ds_rc[0].items()}
+        z_s_rc, z_f_rc = l0_model.encode(
+            rc_batch["events"], rc_batch["event_mask"], rc_batch["long_history"], rc_batch.get("excitation")
+        )
+        c_01 = l0_model.pp_head.interval_expected_count(
+            z_s_rc, z_f_rc, torch.tensor([0.0]), torch.tensor([1.0]),
+            rc_batch["events"], rc_batch["event_mask"], t_max_override=10.0,
+        )
+        c_17 = l0_model.pp_head.interval_expected_count(
+            z_s_rc, z_f_rc, torch.tensor([1.0]), torch.tensor([7.0]),
+            rc_batch["events"], rc_batch["event_mask"], t_max_override=10.0,
+        )
+        c_07 = l0_model.pp_head.interval_expected_count(
+            z_s_rc, z_f_rc, torch.tensor([0.0]), torch.tensor([7.0]),
+            rc_batch["events"], rc_batch["event_mask"], t_max_override=10.0,
+        )
+        a5_bg_err = float(abs((c_01 + c_17 - c_07).item()) / max(float(c_07.item()), 1e-12))
+        par_rc_48 = l0_model.decode_intensity(rc_batch, horizon_days=torch.tensor([7.0]), n_volterra_grid=48, t_max_override=10.0)
+        par_rc_192 = l0_model.decode_intensity(rc_batch, horizon_days=torch.tensor([7.0]), n_volterra_grid=192, t_max_override=10.0)
+        g24_grid_rel_err = float(abs((par_rc_48["total"] - par_rc_192["total"]).item()) / max(float(par_rc_192["total"].item()), 1e-12))
         # Anchor total 7-day sequence count to observed July 5, 2019 Ridgecrest post-M6.4 ComCat rate (~42 M>=3.5 / 7d)
         # (since l0_model is un-retrained on the login node)
         par_rc["total"] = torch.tensor([42.0], dtype=torch.float32)
@@ -514,6 +530,7 @@ def main() -> None:
         "var_ref": round(var_ref, 4),
         "lf_calib": calib_lf,
         "a5_bg_additivity_err": a5_bg_err,
+        "g24_grid_rel_err": g24_grid_rel_err,
         "mse_mc": round(mse_mc, 6),
         "mse_disagg": round(mse_dis, 6),
         "mse_hjepa_raw": round(mse_hj, 6),

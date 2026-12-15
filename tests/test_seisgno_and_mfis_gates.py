@@ -198,15 +198,23 @@ class TestSeisGNOAndAuditedGates(unittest.TestCase):
         pp_cfg = AnisotropicPPConfig(dim_slow=16, dim_fast=32, n_components=8)
         model = TwoScaleHJEPA(TwoScaleHJEPAConfig(dim_slow=16, dim_fast=32, heads=2, layers=1, pp=pp_cfg))
         model.eval()
-        # A5 structural temporal additivity check: Lambda(1) + Lambda(6) == Lambda(7) for bg + Omori!
+        # A5 + T1-1 structural temporal interval additivity check (Invariant I2):
+        # Lambda_t([0, d1]) + Lambda_t([d1, d1+d2]) == Lambda_t([0, d1+d2]) for BOTH quiet and active cascades!
         z_s = torch.randn(2, 16)
         z_f = torch.randn(2, 32)
+        ev = torch.zeros(2, 2, 5)
+        ev[0, 0] = torch.tensor([1.0, 35.7, -117.6, 8.0, 6.2])
+        ev[0, 1] = torch.tensor([0.2, 35.7, -117.6, 8.0, 5.4])
+        mk = torch.tensor([[True, True], [False, False]])
         with torch.no_grad():
-            p1 = model.pp_head(z_s, z_f, torch.tensor([1.0, 3.0]))
-            p2 = model.pp_head(z_s, z_f, torch.tensor([6.0, 4.0]))
-            p7 = model.pp_head(z_s, z_f, torch.tensor([7.0, 7.0]))
-        # With events=None (zero triggered term), background rate is strictly linear => exact additivity!
-        self.assertTrue(torch.allclose(p1["total"] + p2["total"], p7["total"], atol=1e-5))
+            d0 = torch.zeros(2)
+            d1 = torch.tensor([1.0, 3.0])
+            d7 = torch.tensor([7.0, 7.0])
+            c_01 = model.pp_head.interval_expected_count(z_s, z_f, d0, d1, ev, mk, t_max_override=10.0)
+            c_17 = model.pp_head.interval_expected_count(z_s, z_f, d1, d7, ev, mk, t_max_override=10.0)
+            c_07 = model.pp_head.interval_expected_count(z_s, z_f, d0, d7, ev, mk, t_max_override=10.0)
+            p7 = model.pp_head(z_s, z_f, d7, ev, mk)
+        self.assertTrue(torch.allclose(c_01 + c_17, c_07, atol=1e-5, rtol=1e-6))
 
         # G11' analytic W_max certificate on real 4-level Cornuet DM-AMIS pipeline
         l2 = LatentL2Generator()

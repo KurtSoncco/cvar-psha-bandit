@@ -30,6 +30,44 @@ import torch.nn.functional as F
 from cvar_psha.eq_jepa.sdof import G, loss_from_ductility, sdof_max_ductility
 
 
+# Collapse-ductility bounds shared by every L3 code path (numpy state and torch fragility head).
+MU_COLL_MIN = 2.5
+MU_COLL_MAX = 30.0
+
+
+def collapse_ductility_from_alpha(alpha_eff):
+    """Single definition of the collapse (dynamic-instability) ductility ``mu_c(alpha_eff)``.
+
+    Physical basis: for the kinematic bilinear backbone used in ``sdof.py`` / the MDOF
+    (``F/F_y = 1 + alpha (mu - 1)``), a negative post-yield slope is the Ibarra-Medina-Krawinkler
+    softening branch ``K_c = alpha_c K_e`` starting at the cap ``delta_c/delta_y = 1``; the restoring
+    force reaches zero at ``mu_0 = 1 + 1/|alpha| = (1 - alpha)/|alpha|``
+    (Structural Engineering/Performance Based Earthquake Engineering/2005 - Ibarra - Hysteretic models
+    that incorporate strength and stiffness deterioration.md#L49; design note
+    docs/l0_l3/EQ-JEPA_sequential_definition.md#L128-L130).  ``mu_0`` increases monotonically in
+    ``alpha`` and diverges as ``alpha -> 0-``; for ``alpha >= 0`` this backbone has no zero crossing,
+    so the model itself cannot collapse.  ``MU_COLL_MAX`` is therefore the deformation limit beyond
+    which the non-capping bilinear model is not trusted (an IMK capping ductility the authors still
+    have to calibrate); it is applied as a ceiling *continuously*: ``mu_c = clip(mu_0, MU_COLL_MIN,
+    MU_COLL_MAX)`` for ``alpha < 0`` and ``MU_COLL_MAX`` for ``alpha >= 0``.  The result is continuous
+    and non-decreasing in ``alpha`` (a retrofit that raises ``alpha`` never lowers ``mu_c``).
+
+    Accepts a python/numpy scalar (returns ``float``) or a ``torch.Tensor`` (returns a tensor of the
+    same dtype/shape), so the numpy evaluation path and the torch fragility head share one formula.
+    """
+    if isinstance(alpha_eff, torch.Tensor):
+        a = alpha_eff
+        neg = a < 0.0
+        # Guard the division only; for |alpha| <= 1/29 the ceiling binds anyway.
+        denom = torch.where(neg, (-a).clamp_min(1e-6), torch.ones_like(a))
+        mu0 = torch.clamp((1.0 - a) / denom, min=MU_COLL_MIN, max=MU_COLL_MAX)
+        return torch.where(neg, mu0, torch.full_like(a, MU_COLL_MAX))
+    a = float(alpha_eff)
+    if not a < 0.0:
+        return MU_COLL_MAX
+    return float(min(MU_COLL_MAX, max(MU_COLL_MIN, (1.0 - a) / max(-a, 1e-6))))
+
+
 @dataclass(frozen=True)
 class AssetCapacityState:
     """Physical capacity parameters ``theta_a`` of an infrastructure asset."""
@@ -58,11 +96,13 @@ class AssetCapacityState:
         return t1_eff, 0.36 * t1_eff, 0.22 * t1_eff
 
     def collapse_ductility(self) -> float:
-        """Dynamic instability threshold where backbone restoring force crosses zero."""
+        """Dynamic instability threshold where backbone restoring force crosses zero.
+
+        Audit V9: one continuous, monotone definition shared with the torch fragility head
+        (see ``collapse_ductility_from_alpha``).
+        """
         _, alpha_eff, _ = self.effective_params()
-        if alpha_eff < -1e-4:
-            return max(2.5, (1.0 - alpha_eff) / abs(alpha_eff))
-        return 30.0
+        return collapse_ductility_from_alpha(alpha_eff)
 
 
 class BandFactoredEncoder(nn.Module):
@@ -139,13 +179,9 @@ class AdditiveElasticHead(nn.Module):
         beta_c = F.softplus(frag_p[:, 1]) + 0.12
         if ln_mu_coll is None:
             # Infer approximate collapse ductility from cap_feats[:, 1] == 10 * alpha_eff
+            # Audit V9: same mu_c(alpha) as AssetCapacityState.collapse_ductility (numpy path).
             alpha_eff = cap_feats[:, 1] / 10.0
-            mu_c = torch.where(
-                alpha_eff < -1e-4,
-                torch.clamp((1.0 - alpha_eff) / torch.abs(alpha_eff).clamp_min(1e-4), min=2.5, max=30.0),
-                torch.full_like(alpha_eff, 30.0),
-            )
-            ln_mu_coll = torch.log(mu_c)
+            ln_mu_coll = torch.log(collapse_ductility_from_alpha(alpha_eff))
         z_coll = (ln_mu - ln_mu_coll + delta_c) / beta_c
         p_coll = 0.5 * (1.0 + torch.erf(z_coll / math.sqrt(2.0)))
         return ln_mu, p_coll
@@ -590,6 +626,14 @@ class MultiFidelityL3:
             if theta_a.closed:
                 ns_loss = 0.25 * ns_loss
             loss_y = (1.0 - ns_w) * y_struct + ns_w * ((1.0 - p_coll) * ns_loss + p_coll * coll_loss)
+            # Audit V7: ``loss_y`` is the conditional mean E[Y | Sa] of a two-point mixture
+            #   Y | Sa = loss_if_no_collapse  w.p. 1 - p_coll,   = coll_loss  w.p. p_coll,
+            # i.e. loss_y == (1 - p_coll) * loss_if_no_collapse + p_coll * coll_loss exactly.
+            # Tail risk (VaR/CVaR) must be taken of Y itself, not of E[Y | Sa]; expose the components.
+            loss_if_no_collapse = (1.0 - ns_w) * loss_struct + ns_w * ns_loss
+            # Within the "no collapse draw" branch the median demand can still exceed mu_c, in which
+            # case ``_loss_with_exposure`` already books the collapse loss; flag it as collapse too.
+            collapse_if_no_collapse = np.asarray(mu_est >= mu_coll, dtype=bool)
 
             max_idr = (1.0 - p_coll) * np.minimum((mu_est * uy_est) / h_story, 0.05) + p_coll * 0.05
             base_shear_est = np.minimum(eta_eff * np.minimum(mu_est, 1.0) * (1.0 + max(alpha_eff, 0.0) * np.maximum(mu_est - 1.0, 0.0)), 1.5 * eta_eff)
@@ -603,6 +647,9 @@ class MultiFidelityL3:
                 "mu_d": np.minimum(mu_est, mu_coll),
                 "collapsed": p_coll > 0.5,
                 "p_collapse": p_coll,
+                "loss_if_no_collapse": loss_if_no_collapse,
+                "loss_if_collapse": np.full(N, coll_loss, dtype=np.float64),
+                "collapse_if_no_collapse": collapse_if_no_collapse,
                 "story_idr": np.repeat(max_idr[:, None], 3, axis=1),
                 "max_idr": max_idr,
                 "base_shear_ratio": base_shear_est,

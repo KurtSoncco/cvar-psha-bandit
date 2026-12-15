@@ -44,8 +44,13 @@ def run_gpmc_ais(
     log_ys: list = []
     log_iws: list = []
 
-    # Defensive prior mixture uses a Gaussian anchored at prior means.
-    prior_gauss = GaussianProposal.from_spec(env.spec)
+    # Proposal draws are restricted to the prior support and weighted by the
+    # restricted density (no clipping: audit V2). The defensive component is
+    # the (truncated) prior itself, so its density in the mixture is prior.pdf,
+    # the density its draws actually come from (Hesterberg 1995 defensive
+    # mixture, ".../1995 - Hesterberg - Weighted Average Importance Sampling and
+    # Defensive Mixture Distributions.md#L174-L182": w <= 1/eps).
+    lo, hi = env.spec.prior_bounds
 
     n_done = 0
     while n_done < budget:
@@ -56,14 +61,12 @@ def run_gpmc_ais(
         n_prior = int(use_prior_mask.sum())
         n_prop = m - n_prior
         if n_prop > 0:
-            thetas[~use_prior_mask] = env._clip_theta(proposal.sample(env.rng, n=n_prop))
+            thetas[~use_prior_mask] = proposal.sample_truncated(env.rng, n_prop, lo, hi)
         if n_prior > 0:
             thetas[use_prior_mask] = prior.sample(env.rng, n=n_prior)
 
-        q_mix_pdf = (1 - defensive_eps) * proposal.pdf(thetas) + defensive_eps * prior_gauss.pdf(
-            thetas
-        )
         prior_pdf = prior.pdf(thetas)
+        q_mix_pdf = (1 - defensive_eps) * proposal.pdf_truncated(thetas, lo, hi) + defensive_eps * prior_pdf
 
         ys = env.sample_y(thetas)
         iw = prior_pdf / np.clip(q_mix_pdf, 1e-300, None)

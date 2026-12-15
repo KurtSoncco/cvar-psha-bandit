@@ -168,8 +168,10 @@ def plot_learning_curves(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     fig, axes = plt.subplots(1, 3, figsize=(14, 4.2), constrained_layout=True)
-    titles = ("CVaR Convergence", "Estimator Variance", "Effective Sample Size")
-    ylabels = ("CVaR estimate", "Rolling variance", "ESS")
+    # "variance" is now the SNIS MCSE^2 of the reported estimate (Vehtari Eq. 5),
+    # not the variance of the running-estimate trajectory (audit L4 F4).
+    titles = ("CVaR Convergence", "Estimator Variance (MCSE$^2$)", "Effective Sample Size")
+    ylabels = ("CVaR estimate", "SNIS MCSE$^2$", "ESS")
     metric_keys = ("cvar", "variance", "ess")
 
     for name, runs in method_runs.items():

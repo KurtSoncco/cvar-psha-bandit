@@ -14,6 +14,7 @@ from cvar_psha.experiment.io import (
     resolve_out_dir,
     write_summary,
 )
+from cvar_psha.core.estimators import reestimate_at_level, replication_error
 from cvar_psha.ground_truth import compute_ground_truth
 from cvar_psha.methods.cem import run_cem
 from cvar_psha.methods.exp3 import run_exp3
@@ -124,6 +125,14 @@ def run_1node(cfg: dict, config_path: Path | None = None) -> dict:
             )
         )
 
+    # Audit L4 F4/F5: report CVaR at a VaR estimated from each method's own
+    # weighted sample (Hong 2014), not the tail mean at the oracle gt.v95; the
+    # "variance" metric becomes the SNIS MCSE^2 of that estimate.
+    alpha = float(gt.percentile)
+    for runs in method_runs.values():
+        for r in runs:
+            r.metrics = reestimate_at_level(r.metrics, alpha)
+
     out_dir = resolve_out_dir(cfg, config_path)
     fig_path = plot_learning_curves(method_runs, gt.cvar, out_dir, q_star=gt.q_star)
     print(f"\nSaved learning curves to {fig_path}")
@@ -138,6 +147,10 @@ def run_1node(cfg: dict, config_path: Path | None = None) -> dict:
         "q_star": gt.q_star.tolist(),
         "q_disagg": gt.q_disagg.tolist(),
         "final_policies": {},
+        "cvar_error_vs_truth": {
+            name: replication_error([r.metrics["cvar"][-1] for r in runs], gt.cvar)
+            for name, runs in method_runs.items()
+        },
     }
     print("\nFinal policies (mean over replications):")
     for name, runs in method_runs.items():

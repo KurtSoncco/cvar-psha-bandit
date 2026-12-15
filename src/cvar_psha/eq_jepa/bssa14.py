@@ -10,7 +10,7 @@ predicting PGA, PGV, and 5% damped PSA for shallow crustal earthquakes.md``
 (``BSSA14#Lx``). The coefficient table (published in the paper's electronic
 supplement, not in the library text) is ported from the user's verified
 implementation ``Projects/Seismic Agents/IS 1893 2025 MCP/GMMs/BSSA_2014_nga.py``
-and checked against OpenQuake ``BooreEtAl2014`` (tests/test_audit_l2.py).
+and checked against OpenQuake ``BooreEtAl2014`` (tests/test_audit_fixes.py).
 
 Scope: RotD50 PGA and 5%-damped PSA (g) for 0.01 <= T <= 10 s; PGV is in the table
 but not exposed. The basin term uses the BSSA14 default dz1 = 0 (BSSA14#L560-L565),

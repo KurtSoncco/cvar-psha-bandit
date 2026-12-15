@@ -671,7 +671,7 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
     MMAX_SPAN = 1.5
     SIGMA_MIN_DEG = 0.025  # smallest kernel width allowed by the ls_min clamp in forward()
     # Latitude panels of width <= 2 * SIGMA_MIN_DEG with 4-point GL: normaliser error
-    # <= 2e-5 vs scipy's bivariate-normal CDF for sigma_min = 0.025 deg (tests/test_audit_l0.py).
+    # <= 2e-5 vs scipy's bivariate-normal CDF for sigma_min = 0.025 deg (tests/test_audit_fixes.py).
     CELL_PANEL_DEG = 2.0 * SIGMA_MIN_DEG
     CELL_GL_ORDER = 4
 

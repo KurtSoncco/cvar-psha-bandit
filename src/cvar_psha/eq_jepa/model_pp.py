@@ -53,6 +53,69 @@ def _trunc_norm_cell_mass(lo_edge, hi_edge, mu, log_sigma, lo, hi):
     return (num / den).clamp_min(0.0)
 
 
+def truncated_gr_logpdf(mag: torch.Tensor, beta: torch.Tensor, m0: float,
+                        mmax: torch.Tensor) -> torch.Tensor:
+    """log-density of the doubly truncated Gutenberg-Richter law.
+
+    Baker 2022 Eq. 3.19 (Books/Seismology/2022 - Baker - Seismic Hazard and Risk
+    Analysis.md#L1114-L1116): f(m) = beta e^{-beta(m-m0)} / (1 - e^{-beta(mmax-m0)})
+    for m0 <= m <= mmax and f(m) = 0 outside. The upper support indicator is what
+    makes mmax identifiable: the log-likelihood is -inf for any mmax below an
+    observed magnitude. The lower bound m >= m0 is enforced by the catalogue cut
+    (padded tokens carry mag = 0 and are masked by callers), so it is not
+    re-imposed here.
+    """
+    norm = (1.0 - torch.exp(-beta * (mmax - m0))).clamp_min(1e-8)
+    lp = torch.log(beta) - beta * (mag - m0) - torch.log(norm)
+    return torch.where(mag <= mmax, lp, torch.full_like(lp, -math.inf))
+
+
+def kijko_sellevoll_mmax(mags, m_min: float, beta: float | None = None,
+                         tol: float = 1e-5, max_iter: int = 1000) -> float:
+    """Kijko-Sellevoll estimate of the truncated-GR upper bound from a catalogue.
+
+    Baker 2022 Eq. B.21 (#L6143-L6169): mmax = m_obs + int_{m_min}^{mmax} F_M(m)^n dm,
+    solved by fixed-point iteration from mmax = m_obs. The plain maximum-likelihood
+    estimate (= m_obs) is biased low; this adds the expected shortfall of the
+    largest of n draws. ``beta`` defaults to the Aki estimate 1 / mean(m - m_min).
+    Raises ``ValueError`` when the iteration does not converge, which Baker (L6169)
+    notes happens for m_obs > m_min + (0.5772 + ln n) / beta.
+    """
+    from scipy.integrate import quad
+    m = np.asarray(mags, dtype=np.float64)
+    m = m[m >= m_min]
+    n = m.size
+    if n == 0:
+        raise ValueError("no magnitudes at or above m_min")
+    m_obs = float(m.max())
+    if beta is None:
+        beta = 1.0 / max(float(np.mean(m - m_min)), 1e-6)
+
+    def shortfall(mx: float) -> float:
+        span = mx - m_min
+        log_den = math.log(-math.expm1(-beta * span))
+        # integrand F_M(mx - u)^n, u = distance below mx; F_M from Baker Eq. 3.20
+        def g(u: float) -> float:
+            x = span - u
+            if x <= 0.0:
+                return 0.0
+            return math.exp(n * (math.log(-math.expm1(-beta * x)) - log_den))
+        scale = 1.0 / max(n * beta * math.exp(-beta * span) / -math.expm1(-beta * span), 1e-300)
+        pts = [p for p in (scale, 10 * scale, 100 * scale) if p < span]
+        val, _ = quad(g, 0.0, span, points=pts or None, limit=400)
+        return val
+
+    mx = m_obs
+    for _ in range(max_iter):
+        nxt = m_obs + shortfall(mx)
+        if abs(nxt - mx) < tol:
+            return float(nxt)
+        if nxt - m_obs > 50.0:
+            break
+        mx = nxt
+    raise ValueError("Kijko-Sellevoll iteration did not converge (m_obs above the critical value)")
+
+
 @dataclass
 class PPConfig:
     dim: int = 128
@@ -67,7 +130,70 @@ class PPConfig:
     horizon_dim: int = 16
 
 
-class PointProcessHead(nn.Module):
+class MmaxFloorMixin:
+    """Keeps the learned truncated-GR upper bound at or above the observed maximum.
+
+    mmax = mmax_obs + MMAX_SPAN * sigmoid(mmax_raw), where the buffer ``mmax_obs`` is
+    max(MMAX_PRIOR_LO, largest training/conditioning magnitude seen so far). Under the
+    truncated law the likelihood is -inf for mmax < m_obs and decreasing in mmax above
+    it, so its maximiser is m_obs (Koravos 2006 Eq. 2, Hazards/Japan/Earthquake/2006 -
+    Koravos - Probabilistic Seismic Hazard Assessment for Japan.md#L67-L71); gradient
+    training therefore drives mmax towards the observed maximum, never below it. For a
+    bias-corrected point estimate use ``set_mmax_from_catalog`` (Kijko-Sellevoll) and
+    freeze ``mmax_raw``.
+    """
+    MMAX_PRIOR_LO: float = 6.5
+    MMAX_SPAN: float = 2.0
+
+    def mmax(self) -> torch.Tensor:
+        return self.mmax_obs + self.MMAX_SPAN * torch.sigmoid(self.mmax_raw)
+
+    @torch.no_grad()
+    def observe_magnitudes(self, mag: torch.Tensor, mask: torch.Tensor | None = None) -> None:
+        """Raise the mmax floor to the largest (masked) magnitude in ``mag``."""
+        m = mag.detach().to(self.mmax_obs.dtype)
+        if mask is not None:
+            m = torch.where(mask.bool(), m, torch.full_like(m, -math.inf))
+        if m.numel() > 0:
+            self.mmax_obs.copy_(torch.maximum(self.mmax_obs, m.max()))
+
+    @torch.no_grad()
+    def set_mmax_from_catalog(self, mags, method: str = "kijko_sellevoll",
+                              beta: float | None = None) -> float:
+        """Set the floor to the catalogue maximum and mmax to a data-based estimate.
+
+        ``method="mle"`` puts mmax at the observed maximum (the truncated-GR MLE);
+        ``"kijko_sellevoll"`` uses Baker 2022 Eq. B.21 and falls back to the MLE if the
+        iteration diverges. Returns the value set.
+        """
+        m = np.asarray(mags, dtype=np.float64)
+        m = m[m >= self.cfg.mag_min]
+        self.observe_magnitudes(torch.as_tensor(m))
+        floor = float(self.mmax_obs)
+        target = floor
+        if method == "kijko_sellevoll":
+            try:
+                target = kijko_sellevoll_mmax(m, self.cfg.mag_min, beta)
+            except ValueError:
+                target = floor
+        elif method != "mle":
+            raise ValueError(f"unknown method {method!r}")
+        frac = min(max((target - floor) / self.MMAX_SPAN, 1e-6), 1.0 - 1e-6)
+        self.mmax_raw.copy_(torch.tensor(math.log(frac / (1.0 - frac)), dtype=self.mmax_raw.dtype))
+        return float(self.mmax())
+
+    def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict,
+                              missing_keys, unexpected_keys, error_msgs):
+        # checkpoints written before the mmax floor existed: use the prior bound,
+        # which reproduces their mmax exactly (old mmax = prior_lo + span*sigmoid(raw)).
+        key = prefix + "mmax_obs"
+        if key not in state_dict:
+            state_dict[key] = torch.tensor(self.MMAX_PRIOR_LO)
+        super()._load_from_state_dict(state_dict, prefix, local_metadata, strict,
+                                      missing_keys, unexpected_keys, error_msgs)
+
+
+class PointProcessHead(MmaxFloorMixin, nn.Module):
     """Decodes a latent into total count plus normalized space/depth/magnitude densities."""
     def __init__(self, cfg: PPConfig):
         super().__init__()
@@ -83,6 +209,9 @@ class PointProcessHead(nn.Module):
         self.dep = nn.Linear(cfg.dim, 2 * K)          # depth mu, log sigma
         self.bval = nn.Linear(cfg.dim, 1)
         self.mmax_raw = nn.Parameter(torch.tensor(0.0))   # global upper magnitude bound
+        # Lower bound of mmax = max(prior bound 6.5, largest magnitude seen in training
+        # data). Updated by ``observe_magnitudes`` (automatically in training mode).
+        self.register_buffer("mmax_obs", torch.tensor(self.MMAX_PRIOR_LO))
         # initialize component means spread over the region, sigmas ~ 1 degree
         with torch.no_grad():
             self.loc.bias[:K].uniform_(cfg.min_lon + 1, cfg.max_lon - 1)
@@ -92,9 +221,6 @@ class PointProcessHead(nn.Module):
             self.dep.bias[K:].fill_(math.log(5.0))
             self.bval.bias.fill_(0.0)
             self.loc.weight.mul_(0.01); self.dep.weight.mul_(0.01); self.mix.weight.mul_(0.1)
-
-    def mmax(self) -> torch.Tensor:
-        return 6.5 + 2.0 * torch.sigmoid(self.mmax_raw)      # in [6.5, 8.5]
 
     def forward(self, z: torch.Tensor, horizon_days: torch.Tensor) -> dict:
         c, K = self.cfg, self.cfg.n_components
@@ -127,15 +253,23 @@ class PointProcessHead(nn.Module):
         return torch.logsumexp(par["logw"][:, None] + lp, -1)
 
     def log_magnitude(self, par: dict, mag) -> torch.Tensor:
-        beta, mmax, m0 = par["beta"][:, None], par["mmax"], self.cfg.mag_min
-        norm = 1.0 - torch.exp(-beta * (mmax - m0))
-        return torch.log(beta) - beta * (mag - m0) - torch.log(norm.clamp_min(1e-8))
+        # Baker 2022 Eq. 3.19 with the support indicator m <= mmax (-inf above mmax);
+        # mmax is never below the floor seen so far (the floor may have just been raised).
+        mmax = torch.maximum(par["mmax"], self.mmax_obs)
+        return truncated_gr_logpdf(mag, par["beta"][:, None], self.cfg.mag_min, mmax)
 
     def log_likelihood(self, par: dict, lon, lat, dep, mag, mask, horizon_days) -> torch.Tensor:
-        """Inhomogeneous marked-Poisson log-likelihood per batch element."""
+        """Inhomogeneous marked-Poisson log-likelihood per batch element.
+
+        In training mode the mmax floor is first raised to the largest training magnitude,
+        so mmax can never be fitted below the data; in eval mode an event above mmax
+        scores -inf, as the truncated law requires.
+        """
+        if self.training:
+            self.observe_magnitudes(mag, mask)
         ll_ev = (self.log_space_depth(par, lon, lat, dep) + self.log_magnitude(par, mag)
                  + torch.log(par["total"])[:, None] - torch.log(horizon_days)[:, None])
-        return (ll_ev * mask).sum(-1) - par["total"]
+        return torch.where(mask.bool(), ll_ev, torch.zeros_like(ll_ev)).sum(-1) - par["total"]
 
     # ---------- grid integration (exact, for the gridded CSEP tests) ----------
     def grid_rates(self, par: dict, lon_edges, lat_edges, mag_edges) -> torch.Tensor:

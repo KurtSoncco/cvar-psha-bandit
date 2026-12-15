@@ -27,8 +27,11 @@ from pathlib import Path
 
 import numpy as np
 
+from cvar_psha.eq_jepa.bssa14 import bssa14, rjb_from_rhyp_point_source
+
 AVG_SA_PERIODS = np.round(np.geomspace(0.2, 2.0, 10), 5)
 DEFAULT_PERIODS = np.round(np.geomspace(0.04, 5.0, 40), 5)
+DEFAULT_HYPO_DEPTH_KM = 8.0  # point-source depth used to convert R_hyp -> R_JB for BSSA14
 
 
 def baker_jayaram_2008_rho(t1: float | np.ndarray, t2: float | np.ndarray) -> np.ndarray:
@@ -104,48 +107,27 @@ def ergodic_crustal_gmm(
     periods: np.ndarray = DEFAULT_PERIODS,
     vs30: float = 760.0,
     med_scale: float = 1.0,
+    hypo_depth_km: float | np.ndarray = DEFAULT_HYPO_DEPTH_KM,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Self-contained NGA-West2 / BSSA14-calibrated active-crustal spectral GMM.
+    """Active-crustal spectral GMM: Boore, Stewart, Seyhan & Atkinson (2014), BSSA14.
 
-    Returns ``(mu_ln_g, sigma_ln, tau_ln, phi_ln)`` each of shape ``(n_periods, n_events)``.
-    Captures bilinear magnitude scaling + corner saturation around M=6.75,
-    magnitude-dependent near-source geometric spreading on ``R_hyp``, anelastic
-    attenuation, ``Vs30`` linear site scaling, and empirical inter/intra-event
-    standard deviations ``sigma_ln ~ 0.65-0.71``.
+    Returns ``(mu_ln_g, sigma_ln, tau_ln, phi_ln)`` each of shape ``(n_periods, n_events)``:
+    the BSSA14 ln-median (g) times ``med_scale``, and the BSSA14 total, between-event
+    and within-event standard deviations (BSSA14 Eqs. 1-17; see ``bssa14.py``).
+
+    Assumptions (the repo passes hypocentral distance, BSSA14 needs R_JB):
+    * point source: ``R_JB = R_epi = sqrt(R_hyp^2 - z^2)`` with hypocentral depth ``z``
+      (``hypo_depth_km``, default 8 km, the depth used by ``hjepa_mpc``); finite-rupture
+      effects (R_JB < R_epi at large M) are not represented;
+    * mechanism unspecified, global/California region (dc3 = 0), dz1 = 0 (no basin term);
+    * periods off the BSSA14 table are interpolated in ln Y vs ln T; ``T = 0`` is PGA;
+      periods must lie in [0.01, 10] s.
     """
-    m = np.atleast_1d(np.asarray(mag, dtype=np.float64))[None, :]        # (1, N)
-    r = np.atleast_1d(np.asarray(r_hyp_km, dtype=np.float64))[None, :]   # (1, N)
-    T = np.atleast_1d(np.asarray(periods, dtype=np.float64))[:, None]    # (P, 1)
-
-    # Spectral bell shape peaking near T ~ 0.22 s (standard rock response spectrum)
-    logT = np.log(np.clip(T, 0.02, 10.0))
-    c0 = -0.35 - 0.42 * (logT + 1.45) ** 2 * np.where(T < 0.25, 0.45, 0.28)
-    # Period-dependent magnitude scaling (longer periods scale more strongly with M)
-    b1 = 0.72 + 0.22 * np.tanh(0.85 * (logT + 1.0))
-    b2 = -0.11
-    mh = 6.75
-    dm = m - mh
-    f_mag = np.where(dm <= 0.0, b1 * dm + b2 * (dm ** 2), (0.32 + 0.18 * np.tanh(logT + 0.8)) * dm)
-
-    # Near-source saturation h(M) and geometric + anelastic attenuation
-    h_sat = 4.5 * np.exp(0.22 * np.clip(m - 5.0, 0.0, 3.5))
-    r_eff = np.hypot(r, h_sat)
-    c_geom = -1.18 + 0.055 * (m - 6.0) - 0.04 * logT
-    c_anel = -0.0045 * np.clip(0.25 / np.maximum(T, 0.05), 0.15, 2.5)
-    f_path = c_geom * np.log(r_eff / 10.0) + c_anel * (r_eff - 10.0)
-
-    # Linear Vs30 site response relative to 760 m/s BC reference
-    c_site = -0.36 - 0.28 * np.tanh(logT + 0.7)
-    f_site = c_site * math.log(max(vs30, 150.0) / 760.0)
-
-    mu_ln_g = c0 + f_mag + f_path + f_site + math.log(max(med_scale, 1e-6))
-
-    # Empirical NGA-West2 / BSSA14 variance components (tau, phi, sigma = hypot(tau, phi))
-    tau_base = 0.35 + 0.05 * np.tanh(0.8 * (logT + 0.5))
-    phi_base = 0.55 + 0.04 * np.tanh(0.7 * (logT + 0.8))
-    tau_ln = np.broadcast_to(tau_base, mu_ln_g.shape).copy()
-    phi_ln = np.broadcast_to(phi_base, mu_ln_g.shape).copy()
-    sigma_ln = np.hypot(tau_ln, phi_ln)
+    rjb = rjb_from_rhyp_point_source(
+        np.atleast_1d(np.asarray(r_hyp_km, dtype=np.float64)), hypo_depth_km
+    )
+    mu_ln_g, sigma_ln, tau_ln, phi_ln = bssa14(mag, rjb, periods, vs30=vs30)
+    mu_ln_g = mu_ln_g + math.log(max(med_scale, 1e-6))
     return mu_ln_g, sigma_ln, tau_ln, phi_ln
 
 
@@ -281,6 +263,7 @@ class LatentL2Generator:
         z_gm: np.ndarray,
         epistemic_ln_scale: float = 0.0,
         vs30: float | None = None,
+        hypo_depth_km: float | np.ndarray | None = None,
     ) -> dict[str, np.ndarray]:
         """Generate conditional response spectra ``Sa(T)`` (in g) from ``(M, R_hyp, eps, z_gm)``.
 
@@ -289,10 +272,13 @@ class LatentL2Generator:
         mag, r_hyp_km, eps : (N,) arrays
         z_gm : (N, k_gm) array
         epistemic_ln_scale : additive epistemic log-median shift from Level-0 sampler
+        hypo_depth_km : hypocentral depth(s) used to recover R_JB from R_hyp for BSSA14
+            (default ``DEFAULT_HYPO_DEPTH_KM``)
         """
         v = self.cfg.vs30 if vs30 is None else vs30
         med_scale = self.cfg.med_scale * math.exp(epistemic_ln_scale)
-        mu, sig, _, _ = ergodic_crustal_gmm(mag, r_hyp_km, self.periods, vs30=v, med_scale=med_scale)
+        z_h = DEFAULT_HYPO_DEPTH_KM if hypo_depth_km is None else hypo_depth_km
+        mu, sig, _, _ = ergodic_crustal_gmm(mag, r_hyp_km, self.periods, vs30=v, med_scale=med_scale, hypo_depth_km=z_h)
         # mu, sig are (P, N) -> transpose to (N, P)
         mu_np = mu.T
         sig_np = sig.T
@@ -345,7 +331,10 @@ class LatentL2Generator:
         sa_sites = np.empty((n_ev, n_sites), dtype=np.float64)
         for s_idx in range(n_sites):
             _, r_hyp = hypocentral_distance_km(lat_s[s_idx], lon_s[s_idx], ev_lat, ev_lon, ev_depth_km)
-            mu, _, tau, phi = ergodic_crustal_gmm(mag, r_hyp, np.array([T1]), vs30=self.cfg.vs30, med_scale=self.cfg.med_scale)
+            mu, _, tau, phi = ergodic_crustal_gmm(
+                mag, r_hyp, np.array([T1]), vs30=self.cfg.vs30, med_scale=self.cfg.med_scale,
+                hypo_depth_km=ev_depth_km,
+            )
             ln_sa = mu[0] + tau[0] * eta_std + phi[0] * phi_std[:, s_idx]
             sa_sites[:, s_idx] = np.exp(np.clip(ln_sa, -12.0, 4.0))
 

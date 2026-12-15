@@ -18,6 +18,7 @@ import html
 import io
 import json
 from pathlib import Path
+import subprocess
 import sys
 
 from PIL import Image
@@ -28,6 +29,14 @@ sys.path.insert(0, str(SCRIPT_DIR))
 
 from eq_jepa_html_assets import build_svg_drawings, render_all_equations
 from eq_jepa_html_primer import build_inline_explainers, build_primer_section
+from eq_jepa_html_review import (
+    EQ_SRC_MAP,
+    FIG_SRC_MAP,
+    SVG_SRC_MAP,
+    review_css,
+    review_html_shell,
+    review_js,
+)
 
 
 def encode_figure_webp(path: Path, max_width: int = 1800, quality: int = 90) -> dict:
@@ -50,8 +59,9 @@ def eq_block(eqs: dict, key: str, highlight: bool = False) -> str:
     e = eqs[key]
     cls = "eq-row eq-highlight" if highlight else "eq-row"
     tex_esc = html.escape(e["tex"], quote=True)
+    src_esc = html.escape(EQ_SRC_MAP.get(key, "src/cvar_psha/"), quote=True)
     return (
-        f'<div class="{cls}" id="{key}">'
+        f'<div class="{cls}" id="{key}" data-agy-id="{key}" data-agy-kind="eq" data-agy-src="{src_esc}">'
         f'<div class="eq-scroll">'
         f'<img class="eq-img" src="data:image/png;base64,{e["b64"]}" '
         f'style="width:{e["w"]}px;" alt="{tex_esc}" loading="lazy">'
@@ -66,8 +76,9 @@ def eq_block(eqs: dict, key: str, highlight: bool = False) -> str:
 
 def fig_card(figs: dict, key: str, fig_num: int, caption_html: str, idx: int) -> str:
     f = figs[key]
+    src_esc = html.escape(FIG_SRC_MAP.get(key, "scripts/render_eq_jepa_seisgno_figures.py"), quote=True)
     return (
-        f'<figure class="fig-card" data-fig-idx="{idx}">'
+        f'<figure class="fig-card" data-fig-idx="{idx}" data-agy-id="{key}" data-agy-kind="fig" data-agy-src="{src_esc}">'
         f'<div class="fig-frame" onclick="openLightbox({idx})" title="Click to inspect full resolution">'
         f'<img src="{f["uri"]}" width="{f["w"]}" height="{f["h"]}" alt="Figure {fig_num}" loading="lazy">'
         f'<span class="zoom-pill">&#x1F50D; Expand</span>'
@@ -78,12 +89,21 @@ def fig_card(figs: dict, key: str, fig_num: int, caption_html: str, idx: int) ->
 
 
 def svg_card(svgs: dict, key: str, draw_num: int | str, caption_html: str) -> str:
+    src_esc = html.escape(SVG_SRC_MAP.get(key, "scripts/eq_jepa_html_assets.py"), quote=True)
     return (
-        f'<figure class="svg-card">'
+        f'<figure class="svg-card" data-agy-id="svg-{key}" data-agy-kind="svg" data-agy-src="{src_esc}">'
         f'<div class="svg-frame">{svgs[key]}</div>'
         f'<figcaption><strong>Drawing {draw_num}:</strong> {caption_html}</figcaption>'
         f'</figure>'
     )
+
+
+def _git_short_sha() -> str:
+    try:
+        r = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+        return r.stdout.strip() or "filippo-local"
+    except Exception:
+        return "filippo-local"
 
 
 def build_html() -> Path:
@@ -103,6 +123,10 @@ def build_html() -> Path:
 
     primer_html = build_primer_section(eq_block, svg_card, eqs, svgs, verif)
     inline_exp = build_inline_explainers(verif)
+    doc_sha = _git_short_sha()
+    rev_css = review_css()
+    rev_shell = review_html_shell()
+    rev_js = review_js(doc_sha)
 
     fig_files = {
         "fig1": fig_dir / "fig1_seisgno_zeroshot_and_energy.png",
@@ -755,6 +779,7 @@ tbody tr.row-warn {{ background: color-mix(in srgb, var(--amber-soft) 45%, trans
   .layout {{ display: block; padding: 0; max-width: 100%; }}
   .paper {{ border: none; box-shadow: none; padding: 0; }}
 }}
+{rev_css}
 </style>
 </head>
 <body>
@@ -762,6 +787,7 @@ tbody tr.row-warn {{ background: color-mix(in srgb, var(--amber-soft) 45%, trans
 <header class="topbar">
   <div class="topbar-brand">EQ-JEPA + SeisGNO Monograph <span>L0&rarr;L5 Architecture, Physics-Guided Operator &amp; Statistical Derivations</span></div>
   <div class="topbar-actions">
+    <button type="button" class="btn" onclick="toggleReviewDrawer()">&#x1F4AC; Review / Comment</button>
     <button type="button" class="btn" id="theme-btn" onclick="toggleTheme()">&#x1F319; Dark Mode</button>
     <button type="button" class="btn" onclick="window.print()">&#x1F5A8; Print / PDF</button>
   </div>
@@ -1235,6 +1261,8 @@ tbody tr.row-warn {{ background: color-mix(in srgb, var(--amber-soft) 45%, trans
   <div id="lb-cap"></div>
 </div>
 
+{rev_shell}
+
 <script>
 // 1. Reading progress bar & TOC scroll-spy
 const pBar = document.getElementById('progress-bar');
@@ -1435,6 +1463,7 @@ function updCalcB() {{
     '<div><strong>Overdispersion Zero-Inflation:</strong> <code>&Delta;P(W=0) = ' + ((pZeroNB - pZeroPois) * 100).toFixed(2) + '%</code> (heavier burst tails!)</div>';
 }}
 updCalcB();
+{rev_js}
 </script>
 </body>
 </html>

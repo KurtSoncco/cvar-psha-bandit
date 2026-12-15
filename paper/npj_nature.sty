@@ -1,0 +1,185 @@
+% npj_nature.sty — Clean Nature Portfolio (npj Natural Hazards) manuscript style
+% Compatible with standard TeX Live pdflatex + bibtex (zero external proprietary classes required)
+\NeedsTeXFormat{LaTeX2e}
+\ProvidesPackage{npj_nature}[2026/12/15 Nature Portfolio npj article & supplementary style]
+
+\newif\if@npjsupp
+\@npjsuppfalse
+\DeclareOption{supp}{\@npjsupptrue}
+\ProcessOptions\relax
+
+% Typography & micro-typography
+\RequirePackage[T1]{fontenc}
+\RequirePackage[utf8]{inputenc}
+\RequirePackage{lmodern}
+\RequirePackage[scaled=0.92]{helvet}
+\RequirePackage{microtype}
+
+% Math, tables, graphics, colors
+\RequirePackage{amsmath,amssymb,amsthm,mathtools}
+\RequirePackage{graphicx}
+\RequirePackage{booktabs}
+\RequirePackage{array}
+\RequirePackage{xcolor}
+\RequirePackage{tabularx}
+\RequirePackage{enumitem}
+\RequirePackage{float}
+
+% Nature Portfolio color palette
+\definecolor{npjNavy}{HTML}{0B3C5D}
+\definecolor{npjTeal}{HTML}{0E6E85}
+\definecolor{npjSlate}{HTML}{334155}
+\definecolor{npjMuted}{HTML}{64748B}
+\definecolor{npjRule}{HTML}{CBD5E1}
+\definecolor{npjBg}{HTML}{F8FAFC}
+\definecolor{npjAccent}{HTML}{B91C1C}
+
+% Page geometry
+\if@npjsupp
+  \RequirePackage[a4paper,top=22mm,bottom=22mm,left=22mm,right=22mm,headheight=18pt]{geometry}
+\else
+  \RequirePackage[a4paper,top=19mm,bottom=20mm,left=16mm,right=16mm,columnsep=6.5mm,headheight=18pt]{geometry}
+\fi
+
+% Citations: Nature superscript numbered style
+\RequirePackage[numbers,super,sort&compress]{natbib}
+\setlength{\bibsep}{2pt plus 1pt}
+\renewcommand{\bibfont}{\footnotesize}
+
+% Hyperlinks
+\RequirePackage[colorlinks=true,linkcolor=npjNavy,citecolor=npjTeal,urlcolor=npjTeal,pdfborder={0 0 0}]{hyperref}
+
+% Captions: Nature bold "Fig. 1 |" / "Supplementary Fig. S1 |" style
+\RequirePackage{caption}
+\DeclareCaptionLabelSeparator{npjpipe}{\;\textbar\;}
+\if@npjsupp
+  \captionsetup{
+    font={small,sf},
+    labelfont={bf,color=npjNavy},
+    labelsep=npjpipe,
+    justification=justified,
+    singlelinecheck=false,
+    skip=6pt
+  }
+\else
+  \captionsetup{
+    font={footnotesize,sf},
+    labelfont={bf,color=npjNavy},
+    labelsep=npjpipe,
+    justification=justified,
+    singlelinecheck=false,
+    skip=5pt
+  }
+\fi
+\renewcommand{\figurename}{Fig.}
+\renewcommand{\tablename}{Table}
+
+% Section headings: clean sans-serif Nature npj hierarchy (unnumbered in main text, numbered in Supp)
+\RequirePackage{titlesec}
+\if@npjsupp
+  \titleformat{\section}{\sffamily\large\bfseries\color{npjNavy}}{Supplementary Note \thesection:}{0.45em}{}[\vspace{2pt}\color{npjRule}\titlerule]
+  \titleformat{\subsection}{\sffamily\normalsize\bfseries\color{npjTeal}}{\thesubsection}{0.5em}{}
+  \titleformat{\subsubsection}{\sffamily\small\bfseries\color{npjSlate}}{\thesubsubsection}{0.5em}{}
+  \titlespacing*{\section}{0pt}{14pt plus 3pt minus 2pt}{6pt}
+  \titlespacing*{\subsection}{0pt}{10pt plus 2pt minus 1pt}{4pt}
+\else
+  \titleformat{\section}{\sffamily\normalsize\bfseries\color{npjNavy}}{}{0pt}{}[\vspace{1.5pt}\color{npjRule}\titlerule]
+  \titleformat{\subsection}{\sffamily\small\bfseries\color{npjTeal}}{}{0pt}{}
+  \titleformat{\subsubsection}{\sffamily\footnotesize\bfseries\color{npjSlate}}{}{0pt}{}
+  \titlespacing*{\section}{0pt}{11pt plus 2pt minus 1pt}{4pt}
+  \titlespacing*{\subsection}{0pt}{7pt plus 2pt minus 1pt}{2.5pt}
+  \titlespacing*{\subsubsection}{0pt}{5pt plus 1pt minus 1pt}{1.5pt}
+\fi
+
+% Headers and footers
+\RequirePackage{fancyhdr}
+\pagestyle{fancy}
+\fancyhf{}
+\renewcommand{\headrulewidth}{0.4pt}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{npjRule}\leaders\hrule height \headrulewidth\hfill}}
+\if@npjsupp
+  \fancyhead[L]{\sffamily\scriptsize\bfseries\color{npjNavy} SUPPLEMENTARY INFORMATION \;\textcolor{npjMuted}{\textbar}\; \normalfont\color{npjSlate} EQ-JEPA \& SeisGNO}
+  \fancyhead[R]{\sffamily\scriptsize\color{npjMuted} Target venue: \textit{npj Natural Hazards}}
+  \fancyfoot[C]{\sffamily\scriptsize\color{npjMuted} S\thepage}
+\else
+  \fancyhead[L]{\sffamily\scriptsize\bfseries\color{npjNavy} ARTICLE \;\textcolor{npjMuted}{\textbar}\; \normalfont\color{npjSlate} \textit{npj Natural Hazards} (Manuscript Draft)}
+  \fancyhead[R]{\sffamily\scriptsize\color{npjMuted} Gatti \& Soncco Sinchi}
+  \fancyfoot[C]{\sffamily\scriptsize\color{npjMuted} \thepage}
+\fi
+
+\fancypagestyle{firstpage}{
+  \fancyhf{}
+  \renewcommand{\headrulewidth}{0pt}
+  \fancyfoot[L]{\sffamily\scriptsize\color{npjMuted} Preprint formatted for \textit{npj Natural Hazards} (Nature Portfolio). Code \& verification ledger on branch \texttt{filippo}.}
+  \fancyfoot[R]{\sffamily\scriptsize\color{npjMuted} \thepage}
+}
+
+% Title & Abstract Banner Command for Main Article
+\newcommand{\npjtitleblock}[5]{%
+  % #1 = article type badge, #2 = title, #3 = authors, #4 = affiliations, #5 = abstract
+  \twocolumn[{%
+    \thispagestyle{firstpage}%
+    \vspace*{-8mm}%
+    {\sffamily\scriptsize\bfseries\color{npjTeal}\MakeUppercase{#1}}%
+    \hfill%
+    {\sffamily\scriptsize\color{npjMuted} Target format: \textit{npj Natural Hazards} (Nature Portfolio)}\par\vspace{2pt}%
+    {\noindent\color{npjNavy}\rule{\textwidth}{1.6pt}}\par\vspace{7pt}%
+    {\noindent\sffamily\fontsize{16}{19.5}\selectfont\bfseries\color{npjNavy} #2\par}%
+    \vspace{6pt}%
+    {\noindent\sffamily\normalsize\color{npjSlate} #3\par}%
+    \vspace{4pt}%
+    {\noindent\sffamily\scriptsize\color{npjMuted} #4\par}%
+    \vspace{7pt}%
+    \noindent\colorbox{npjBg}{%
+      \parbox{\dimexpr\textwidth-2\fboxsep\relax}{%
+        \vspace{3pt}%
+        {\sffamily\footnotesize\bfseries\color{npjNavy} ABSTRACT}\par\vspace{2.5pt}%
+        {\sffamily\small\color{npjSlate} #5}%
+        \vspace{3pt}%
+      }%
+    }\par\vspace{6pt}%
+    {\noindent\color{npjRule}\rule{\textwidth}{0.6pt}}\par\vspace{5pt}%
+  }]%
+}
+
+% Supplementary Title Banner
+\newcommand{\npjsupptitleblock}[4]{%
+  \thispagestyle{firstpage}
+  \vspace*{-6mm}
+  {\sffamily\scriptsize\bfseries\color{npjTeal} SUPPLEMENTARY INFORMATION \;\textbar\; \textit{npj Natural Hazards}}\\[2pt]
+  {\color{npjNavy}\rule{\textwidth}{1.6pt}}\\[7pt]
+  {\sffamily\fontsize{15.5}{19}\selectfont\bfseries\color{npjNavy} #1\par}
+  \vspace{5pt}
+  {\sffamily\normalsize\color{npjSlate} #2\par}
+  \vspace{3pt}
+  {\sffamily\scriptsize\color{npjMuted} #3\par}
+  \vspace{7pt}
+  \noindent\colorbox{npjBg}{%
+    \parbox{\dimexpr\textwidth-2\fboxsep\relax}{%
+      \vspace{3pt}
+      {\sffamily\footnotesize\bfseries\color{npjNavy} OVERVIEW OF SUPPLEMENTARY INFORMATION}\\[2pt]
+      {\sffamily\small\color{npjSlate} #4}
+      \vspace{3pt}
+    }%
+  }
+  \vspace{8pt}
+}
+
+% Theorem / Lemma / Proposition / Remark environments for Supplementary Information
+\theoremstyle{plain}
+\newtheorem{theorem}{Theorem}[section]
+\newtheorem{proposition}[theorem]{Proposition}
+\newtheorem{lemma}[theorem]{Lemma}
+\theoremstyle{definition}
+\newtheorem{definition}[theorem]{Definition}
+\newtheorem{invariant}{Invariant}
+\theoremstyle{remark}
+\newtheorem{remark}[theorem]{Remark}
+
+% Clean compact lists
+\setlist[itemize]{leftmargin=1.3em,itemsep=1.5pt,topsep=2.5pt,parsep=0pt}
+\setlist[enumerate]{leftmargin=1.5em,itemsep=1.5pt,topsep=2.5pt,parsep=0pt}
+
+% Slight stretch tolerance to eliminate two-column overfull hboxes cleanly
+\emergencystretch=1.8em
+\sloppy

@@ -20,3 +20,18 @@ results/**
 # L0-L3 build: this subtree's curated data/figures/model ARE tracked (see results/l0_l3/README.md)
 !results/l0_l3/**
 !docs/agentic_psha/figures/*.png
+
+# Paper submodule: track manuscript sources, publication figures, and compiled PDFs; ignore LaTeX aux build files
+!paper/figures/*.pdf
+!paper/figures/*.png
+!paper/main.pdf
+!paper/supplementary.pdf
+paper/build/
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.log
+paper/*.out
+paper/*.toc
+paper/*.fls
+paper/*.fdb_latexmk

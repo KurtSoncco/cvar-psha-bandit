@@ -1,0 +1,345 @@
+\documentclass[10.5pt]{article}
+\usepackage[supp]{npj_nature}
+
+\renewcommand{\thesection}{S\arabic{section}}
+\renewcommand{\thesubsection}{S\arabic{section}.\arabic{subsection}}
+\renewcommand{\theequation}{S\arabic{equation}}
+\renewcommand{\thefigure}{S\arabic{figure}}
+\renewcommand{\thetable}{S\arabic{table}}
+\renewcommand{\figurename}{Supplementary Fig.}
+\renewcommand{\tablename}{Supplementary Table}
+
+\begin{document}
+
+\npjsupptitleblock%
+  {Supplementary Information for: EQ-JEPA: A Physics-Guided, Statistically Unbiased World Model for End-to-End Seismic Tail Risk and Infrastructure Resilience Control}%
+  {Filippo Gatti\textsuperscript{1,*}, Kurt Walter Soncco Sinchi\textsuperscript{2}}%
+  {\textsuperscript{1}Universit\'e Paris-Saclay, CentraleSup\'elec, ENS Paris-Saclay, CNRS, LMPS, Gif-sur-Yvette, France.\quad \textsuperscript{2}CVaR-PSHA Research Initiative.\quad \textsuperscript{*}filippo.gatti@centralesupelec.fr}%
+  {This Supplementary Information provides self-contained mathematical derivations, formal proofs, statistical test explanations, numerical integration algorithms, and complete verification ledgers supporting the main manuscript. \textbf{Note S1} develops point-process foundations, the unified subcritical Hawkes--Volterra renewal solver, exact closed-form Omori moments, and the proof of Chapman--Kolmogorov tower consistency (\textbf{G24--G25}). \textbf{Note S2} details the L1 rotated-fault spatial mixture, 2D Gauss--Legendre normalization, clustered ETAS CSEP S-testing (\textbf{G05}), and out-of-fold Negative-Binomial dispersion (\textbf{G01}). \textbf{Note S3} covers L2 ground-motion synthesis, Baker--Jayaram correlations, exact PSA transfer matching, Afshari--Stewart duration scaling, and defensive Girsanov tilting (\textbf{G06--G08, G13--G14}). \textbf{Note S4} proves all four mathematical amendments to SeisGNO (\textbf{G16--G21}). \textbf{Note S5} establishes four-level Cornuet DM-AMIS analytic weight bounds (\textbf{G11'}), Zhang--Stephens PSIS, Fissler--Ziegel strict consistency (\textbf{I3}), three-tier unbiased MFIS (\textbf{G22}), and the 11-lever CVaR attribution. \textbf{Note S6} derives Bayes-consistent L5 filtering (Tobit censoring, modal-frequency SHM, calibrated Park--Ang Hill transitions, Liu--West shrinkage, exact Gauss--Legendre martingale VoI, Exact MCKP DP, and $O(|E|)$ Danskin sensitivities; \textbf{G28--G29}). \textbf{Note S7} presents the master 27-gate verification ledger (\textbf{Supplementary Table S2}) and reproducibility protocol. \textbf{Note S8} provides a rigorous comparative ablation against Operator Language Models (\texttt{arXiv:2612.22806}; \textbf{Supplementary Table S3}).}
+
+\tableofcontents
+\vspace{8pt}
+{\color{npjRule}\rule{\textwidth}{0.6pt}}
+\vspace{4pt}
+
+% =============================================================================
+\section{Point-Process Foundations and Exact Hawkes--Volterra Renewal (L0, Gates G24--G25)}
+\label{note:s1}
+% =============================================================================
+
+\subsection{Why marked point processes govern earthquake forecasting}
+A seismic catalogue over a spatial domain $\mathcal{S} \subset \mathbb{R}^2 \times [z_{\min}, z_{\max}]$ and magnitude range $\mathcal{M} = [m_0, M_{\max}]$ is a marked temporal point process $\mathcal{H}_t = \{(t_j, x_j, M_j) : t_j < t\}$ uniquely characterized by its conditional intensity function\cite{daley2003pointprocess}
+\begin{equation}
+  \lambda(s, x, m \mid \mathcal{H}_s) = \lim_{\Delta s, |\mathrm{d}x|, \mathrm{d}m \to 0} \frac{\mathbb{P}\big(N([s, s+\Delta s) \times \mathrm{d}x \times \mathrm{d}m) = 1 \mid \mathcal{H}_s\big)}{\Delta s\,|\mathrm{d}x|\,\mathrm{d}m}.
+\end{equation}
+By Daley \& Vere-Jones (Proposition~7.2.III)\cite{daley2003pointprocess}, the exact continuous-time log-likelihood of a realized sequence $\{(t_i, x_i, M_i)\}_{i=1}^{N}$ on an observation window $[t_0, t_0 + \Delta]$ is a strictly proper scoring rule\cite{gneiting2007strictly}:
+\begin{equation}
+  \ell(\theta) = \sum_{i=1}^{N} \log \lambda_\theta(t_i, x_i, M_i \mid \mathcal{H}_{t_i}) - \underbrace{\int_{t_0}^{t_0+\Delta}\!\int_{\mathcal{S}}\!\int_{\mathcal{M}} \lambda_\theta(s, x, m \mid \mathcal{H}_s)\,\mathrm{d}m\,\mathrm{d}x\,\mathrm{d}s}_{\Lambda_{\mathrm{comp}}(t_0, t_0+\Delta)}.
+  \label{eq:pp_ll}
+\end{equation}
+When an extreme aftershock swarm produces $N_{\mathrm{true}} > M_{\max}$ events inside a training window, truncating to the earliest $M_{\max}$ tokens biases both the event-sum term and the self-triggering density. In EQ-JEPA (\textbf{A1--A2}), we instead draw a uniform without-replacement subsample of size $M_{\max}$ and apply the Horvitz--Thompson weight $h_{\mathrm{HT}} = N_{\mathrm{true}} / M_{\max}$ to the mark log-density sum and in-window self-triggering terms, restoring exact unbiasedness of the stochastic log-likelihood gradient.
+
+\subsection{Unified subcritical Hawkes--ETAS kernel and truncated G--R productivity}
+In EQ-JEPA (\textbf{T1-1}), the temporal--magnitude triggering kernel $g(\tau; M)$ is parameterized by four learnable global parameters---branching ratio $n \in (0, 0.95)$, magnitude productivity exponent $\alpha \in (0.45, 1.05)$, Omori time offset $c \in [0.005, 0.50]$\,days, and Omori decay exponent $p \in (1.05, 1.60)$:
+\begin{equation}
+  g(\tau; M) = K_{\mathrm{eff}}\,\kappa(M)\,\omega(\tau; c, p), \qquad
+  \omega(\tau; c, p) = \frac{(p-1)c^{p-1}}{(\tau+c)^p}, \qquad
+  \kappa(M) = 10^{\alpha (M - m_0)}.
+\end{equation}
+Because $\int_0^\infty \omega(\tau; c, p)\,\mathrm{d}\tau = 1$ identically for $p > 1$, the exact branching ratio of the marked Hawkes process equals $n = K_{\mathrm{eff}} \cdot \mathbb{E}[\kappa(M)]$. Under the truncated Gutenberg--Richter magnitude density $f_M(m) = \beta e^{-\beta(m - m_0)}/(1 - e^{-\beta \Delta M})$ ($\beta = b\ln 10$, $\Delta M = M_{\max} - m_0$), the exact mean productivity is
+\begin{equation}
+  \bar{\kappa}(\alpha, \beta, \Delta M) = \frac{\beta}{1 - e^{-\beta\Delta M}} \cdot \frac{e^{(\alpha\ln 10 - \beta)\Delta M} - 1}{\alpha\ln 10 - \beta},
+  \label{eq:mean_prod}
+\end{equation}
+evaluated via its smooth third-order Taylor expansion whenever $|\alpha\ln 10 - \beta|\Delta M < 10^{-4}$. Setting $K_{\mathrm{eff}} = n / \bar{\kappa}$ with $n = 0.95\,\sigma(\theta_n)$ ensures that the mean offspring kernel $\bar{g}(\tau) = \mathbb{E}_M[g(\tau; M)] = n\,\omega(\tau; c, p)$ integrates strictly to $n < 1$ even in the supercritical-exponent regime $\alpha\ln 10 > \beta$ (where productivity is stabilized by the physical upper truncation $M_{\max}$).
+
+\subsection{One kernel, two exact roles: teacher-forced likelihood vs.\ Volterra renewal forecast}
+A critical distinction in self-exciting point processes is that the \emph{teacher-forced conditional intensity} $\lambda(s \mid \mathcal{H}_s)$ (conditioned on realized in-window events up to $s$) differs from the \emph{issued marginal forecast intensity} $m_t(s) = \mathbb{E}[\lambda(t+s) \mid \mathcal{H}_t]$ (conditioned only on pre-issue history $\mathcal{H}_t$):
+
+\paragraph{Role 1 (Training likelihood).} Given realized arrival offsets $0 \le \tau_1 \le \dots \le \tau_N < \Delta$ inside $[t_0, t_0+\Delta]$, the causal intensity and closed-form teacher-forced compensator are
+\begin{align}
+  \lambda(\tau_i \mid \mathcal{H}_{t_0+\tau_i}) &= \mu_{\mathrm{bg}}(z_{t_0}) + \sum_{t_j < t_0} g(a_j + \tau_i; M_j) + h_{\mathrm{HT}}\sum_{\tau_k < \tau_i} g(\tau_i - \tau_k; M_k), \\
+  \Lambda_{\mathrm{tf}} &= \mu_{\mathrm{bg}}(z_{t_0})\Delta + \sum_{t_j < t_0} K_{\mathrm{eff}}\kappa(M_j)\big[\Omega(a_j+\Delta) - \Omega(a_j)\big] + h_{\mathrm{HT}}\sum_{i=1}^{N} K_{\mathrm{eff}}\kappa(M_i)\Omega(\Delta - \tau_i),
+\end{align}
+where $a_j = t_0 - t_j \ge 0$ is past event $j$'s age at issue time and $\Omega(s) = 1 - (1 + s/c)^{-(p-1)}$ is the exact Omori--Utsu CDF.
+
+\paragraph{Role 2 (Issued multi-day marginal forecast via Volterra renewal).} Taking conditional expectation $\mathbb{E}[\cdot \mid \mathcal{H}_t]$ of $\lambda(t+s)$ yields the linear Volterra integral equation of the second kind:
+\begin{equation}
+  m_t(s) = f_t(s) + \int_0^s \bar{g}(s - u)\,m_t(u)\,\mathrm{d}u, \qquad f_t(s) = \mu_{\mathrm{bg}}(z_t) + \sum_{t_j < t} g(a_j + s; M_j).
+  \label{eq:volterra_m}
+\end{equation}
+Since $n < 1$, equation~\eqref{eq:volterra_m} admits a unique resolvent $\bar{R} = \sum_{k=1}^{\infty} \bar{g}^{*k}$ satisfying $m_t = (\delta + \bar{R}) * f_t$. Defining the bounded, smooth, monotonically increasing \emph{cumulative cascade factor} $W(\tau) = 1 + \int_0^\tau \bar{R}(v)\,\mathrm{d}v \in [1, (1-n)^{-1}]$, Fubini's theorem yields:
+\begin{equation}
+  W(\tau) = 1 + \int_0^\tau W(\tau - u)\,n\,\omega(u; c, p)\,\mathrm{d}u, \qquad
+  F_t(\Delta) = \int_0^\Delta m_t(s)\,\mathrm{d}s = \mu_{\mathrm{bg}}\int_0^\Delta W(v)\,\mathrm{d}v + \sum_{t_j < t} K_{\mathrm{eff}}\kappa(M_j)\Psi(a_j, \Delta),
+  \label{eq:volterra_W}
+\end{equation}
+where $\Psi(a, \Delta) = \int_0^\Delta W(\Delta - u)\,\omega(a + u; c, p)\,\mathrm{d}u$.
+
+\subsection{Exact closed-form product integration and Chapman--Kolmogorov tower theorem}
+We solve equation~\eqref{eq:volterra_W} on a 48-point log-spaced grid $0 = \tau_0 < \tau_1 < \dots < \tau_M = \tau_{\max}$ in float64 (preserving full PyTorch autograd through $n, c, p$). Approximating $W(v)$ as piecewise linear on each panel $[\tau_{k-1}, \tau_k]$ requires only two analytic Omori moments on $[A, B]$:
+\begin{equation}
+  I_0(A, B) = \int_A^B \omega(s)\,\mathrm{d}s = \left(\frac{c}{A+c}\right)^{p-1}\!\Big[-\operatorname{expm1}\!\big(-(p-1)\operatorname{log1p}\tfrac{B-A}{A+c}\big)\Big], \qquad
+  I_1^{\mathrm{frac}}(A, B) = \int_A^B \frac{s-A}{B-A}\omega(s)\,\mathrm{d}s,
+\end{equation}
+with a 4-term exact Taylor expansion for $(B-A)/(A+c) < 10^{-3}$ eliminating catastrophic cancellation. Because the resulting discrete Volterra matrix is strictly lower triangular with diagonal $1 - a_{ii} > 1 - n \ge 0.05$, forward substitution is unconditionally stable and runs in $<0.2\,\mathrm{ms}$. Differentiating $F_t(\Delta)$ gives the exact piecewise-smooth conditional intensity
+\begin{equation}
+  m_t(s) = \mu_{\mathrm{bg}} W(s) + \sum_{t_j < t} K_{\mathrm{eff}}\kappa(M_j)\left[\omega(a_j+s) + \int_0^s W'(v)\,\omega(a_j+s-v)\,\mathrm{d}v\right],
+\end{equation}
+which obeys the Fundamental Theorem of Calculus $\int_{\Delta_1}^{\Delta_1+\Delta_2} m_t(s)\,\mathrm{d}s = F_t(\Delta_1+\Delta_2) - F_t(\Delta_1)$ to float32 machine precision ($\le 4.8\times 10^{-7}$; Supplementary Fig.~\ref{fig:s1}b), while 48-vs-192 grid convergence stays below $5.9\times 10^{-4}$ across six orders of magnitude in $\Delta$ (Supplementary Fig.~\ref{fig:s1}a).
+
+\begin{theorem}[Exact Chapman--Kolmogorov tower consistency of the Volterra renewal forecast]
+  Let $\mu_{\mathrm{bg}}$ and $(n, \alpha, c, p, \beta, M_{\max})$ be fixed at issue time $t$ with $n < 1$. For any point-process simulator on $[t, t+\Delta_1]$ whose first-moment intensity is $m_t(s)$, the re-issued Volterra forecast $F_{t+\Delta_1}(\Delta_2)$ satisfies
+  \begin{equation}
+    \mathbb{E}\big[F_{t+\Delta_1}(\Delta_2) \mid \mathcal{H}_t\big] = F_t(\Delta_1 + \Delta_2) - F_t(\Delta_1).
+  \end{equation}
+\end{theorem}
+\begin{proof}
+  For $s > \Delta_1$, the first-generation forcing at re-issue time $t + \Delta_1$ is linear in the realized counting measure $N(\mathrm{d}u, \mathrm{d}m)$ on $[0, \Delta_1]$:
+  $f_{t+\Delta_1}(s - \Delta_1) = f_t(s) + \int_0^{\Delta_1}\!\int_{\mathcal{M}} g(s - u; m)\,N(t+\mathrm{d}u, \mathrm{d}m)$.
+  Taking conditional expectation given $\mathcal{H}_t$ yields $\mathbb{E}[f_{t+\Delta_1}(s-\Delta_1)\mid\mathcal{H}_t] = f_t(s) + \int_0^{\Delta_1} \bar{g}(s-u)\,m_t(u)\,\mathrm{d}u$.
+  Comparing with equation~\eqref{eq:volterra_m} split at $\Delta_1$, $m_t(s) = \mathbb{E}[f_{t+\Delta_1}(s-\Delta_1)\mid\mathcal{H}_t] + \int_{\Delta_1}^s \bar{g}(s-u)\,m_t(u)\,\mathrm{d}u$.
+  By uniqueness of the resolvent solution for $n < 1$, $\mathbb{E}[m_{t+\Delta_1}(v)\mid\mathcal{H}_t] = m_t(\Delta_1 + v)$ for all $v \ge 0$. Integrating $v \in [0, \Delta_2]$ completes the proof.
+\end{proof}
+
+Finally, in a subcritical Hawkes process the long-run stationary event rate is $\mu_{\mathrm{bg}}/(1 - n)$. Accordingly, the \textbf{A4/G04} Kostrov seismic moment-rate hinge constrains $\frac{\mu_{\mathrm{bg}}}{1-n} \cdot 365.25 \cdot \mathbb{E}[M_0]$ within $[0.5, 1.6]\times$ the tectonic target budget ($1.26\times 10^{19}\,\mathrm{N\cdot m/yr}$ for California), leaving transient aftershock cascades completely unconstrained.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/figS1_l0_g24_g25_diagnostics.pdf}
+  \caption{\textbf{Gate G24 numerical verification of the float64 Hawkes--Volterra product-integration solver.} \textbf{a}, Relative discrepancy $|F_M - F_{192}|/F_{192}$ between 32-node (amber dashed) and 48-node default (navy solid) log grids against a 192-node reference across six decades of forecast horizon ($\Delta \in [0.01, 365]$\,days) at $n=0.80$, $c=0.01$\,d, $p=1.10$; the 48-node grid stays strictly below $5.9\times 10^{-4}$ everywhere. \textbf{b}, Fundamental Theorem of Calculus check comparing $F_t(\Delta_1+\Delta_2) - F_t(\Delta_1)$ against independent composite 16-point Gauss--Legendre quadrature of $m_t(s)$, agreeing to $\le 4.8\times 10^{-7}$ across all intervals.}
+  \label{fig:s1}
+\end{figure}
+
+% =============================================================================
+\section{Rotated-Fault Spatial Density, Clustered CSEP S-Test, and OOF NB Dispersion (L1, Gates G01, G05)}
+\label{note:s2}
+% =============================================================================
+
+\subsection{Anisotropic fault mixture and 2D Gauss--Legendre normalization (A6)}
+Spatial--depth density is modeled as a mixture of $K=40$ rotated full-covariance 2D Gaussian fault lineaments (center $(\mu_{\mathrm{lon},k}, \mu_{\mathrm{lat},k})$, along-strike and fault-normal scales $\sigma_{\mathrm{maj},k}, \sigma_{\mathrm{min},k}$, strike angle $\theta_k$) paired with truncated Gaussian depth densities on $[0, 60]$\,km and a $5\%$ historical smoothed CSEP background floor ($\epsilon_{\mathrm{bg}}=0.05$). Exact domain normalization over the rectangular California grid uses $3\times 3$ 2D Gauss--Legendre quadrature per grid cell (hoisted once per batch for a $32\times$ speedup). For local site-hazard importance sampling within radius $R_{\mathrm{loc}}=120$\,km, exact Gauss--Legendre integration of $p_{\mathrm{in\,disc}}$ guarantees unbiased spatial importance weights (\textbf{A6}).
+
+\subsection{Why clustered ETAS nulls are required for CSEP S-testing (G05)}
+Standard CSEP spatial likelihood tests (S-test\cite{zechar2010csep}) simulate synthetic catalogues by drawing $N_{\mathrm{obs}}$ events conditionally i.i.d.\ from the spatial grid probabilities $p_{\mathrm{cell}}$. During dense conjugate cross-fault swarms (such as July 2019 Ridgecrest), i.i.d.\ multinomial draws falsely reject sharp fault-aligned priors ($58.4\%$ pass rate) because real aftershocks cluster tightly within 1--2 cells. Following Savran et al.\cite{savran2020csep}, our clustered ETAS S-test null calibrates the 7-day immigrant rate strictly on 2006--2018 declustered mainshocks ($\lambda_{\mathrm{imm}}=4.10/7\,\mathrm{d}$), samples parent immigrants from $p_{\mathrm{cell}}$, and disperses magnitude-scaled daughter cascades along Utsu--Seki rupture zones, raising the pass rate to $91.6\%$ while preserving $+0.083$\,nats/event spatial gain over isotropic ablations (\textbf{G05}).
+
+\subsection{Strictly out-of-fold Negative-Binomial dispersion $r(z_t)$ (A7, G01)}
+Because undeclustered earthquake counts are strongly over-dispersed relative to Poisson (weekly variance-to-mean ratio $146.73$ vs.\ $1.019$ after declustering), we model marginal window counts via the Gamma--Poisson / Negative-Binomial law $N \sim \mathrm{NB}(\Lambda, r(z_t))$ with variance $\Lambda + \Lambda^2/r(z_t)$. Fitting $r(z_t) = \mathrm{softplus}(W_r z_t)$ in-sample severely biases $r$ upward because the encoder partially memorizes training counts. Using 5-fold strictly out-of-fold training predictions $(\mu_{\mathrm{oof}}, z_{\mathrm{oof}})$ (\textbf{A7}) yields well-calibrated state-dependent dispersion ($r_{\mathrm{quiet,med}}=2.55$ vs.\ $r_{\mathrm{active,med}}=2.00$) and uniform prospective 2019--2024 randomized PIT quantiles (KS $p = 0.3087 \ge 0.05$, \textbf{G01}).
+
+% =============================================================================
+\section{Latent Ground-Motion Synthesis and Defensive Girsanov Tilting (L2, Gates G06--G08, G13--G14)}
+\label{note:s3}
+% =============================================================================
+
+Conditional on earthquake scenario $(M, R_{\mathrm{hyp}}, V_{S30})$, log spectral acceleration across 40 periods $T_1,\dots,T_{40} \in [0.04, 5.0]$\,s is generated from a median NGA-West2-calibrated attenuation surface $\mu_{\ln Sa}(M, R_{\mathrm{hyp}}, V_{S30}, T)$ plus standardized correlated residuals factored into an amplitude coordinate $\varepsilon \sim \mathcal{N}(0,1)$ and a $K_{\mathrm{gm}}$-dimensional spectral-shape latent $z_{\mathrm{gm}} \sim \mathcal{N}(0, I)$ fitted via Ledoit--Wolf shrinkage toward the exact Baker--Jayaram (2008) correlation matrix $R_{\mathrm{BJ}}$\cite{baker2008correlation} (\textbf{G07}: $\mathrm{RMSE}=0.0465$). Non-stationary time-domain accelerograms $a_g(t)$ are modulated by an envelope whose significant duration obeys the Afshari--Stewart (2016) empirical scaling equation $D_{5\text{--}95}(M, R_{\mathrm{hyp}}, V_{S30})$\cite{afshari2016duration} (\textbf{G14}: $3.13\,\mathrm{s}$ at M5.0 to $28.34\,\mathrm{s}$ at M7.5) and spectrally adjusted via the exact 5\%-damped single-degree-of-freedom oscillator transfer function $H_{\mathrm{PSA}}(\omega; T_k, \zeta)$ (\textbf{A11, G13}: median $|\ln\text{err}|=0.0702$ over $[0.2T_1, 2.0T_1]$).
+
+For rare-event tail importance sampling, $(\varepsilon, z_{\mathrm{gm}})$ is sampled from a defensive Gaussian mixture $q_{\mathrm{def}}(u) = (1 - \epsilon_{\mathrm{def}})\mathcal{N}(u; \delta, I) + \epsilon_{\mathrm{def}}\mathcal{N}(u; 0, I)$ with $\epsilon_{\mathrm{def}} > 0$. The exact Radon--Nikodym importance weight
+\begin{equation}
+  w_{\mathrm{GM}}(u) = \frac{p(u)}{q_{\mathrm{def}}(u)} = \Big[(1-\epsilon_{\mathrm{def}})\exp\!\big(\delta^\top u - \tfrac{1}{2}\|\delta\|^2\big) + \epsilon_{\mathrm{def}}\Big]^{-1} \le \frac{1}{\epsilon_{\mathrm{def}}}
+\end{equation}
+is unconditionally bounded, certifying finite variance and passing the 3-moment Girsanov identity check to $2.87\%$ (\textbf{G08}).
+
+% =============================================================================
+\section{SeisGNO Mathematical Amendments and Online Conformal Certification (L3, Gates G16--G21)}
+\label{note:s4}
+% =============================================================================
+
+Our implementation of SeisGNO\cite{li2026seisgno} introduces four mathematical amendments and a finite-difference residual repair that close exact physics and stability gaps:
+
+\begin{proposition}[Amendment 1: Exact Elastic Limit via Non-Negative Mixed-Partial Lemma (Gate G16)]
+  Let $g_e(Y; h) = |s_e|/M_{y,e} - Y_{0,e}(h) - Y_{\beta,e}$ be the member end-hinge yield function and $r_e = \max(g_e, 0)$ the convex non-negative yield margin. If the dual dissipation potential $\Phi^*(Y; h) = \tilde{\Phi}^*(r_1, r_2; h)$ is parameterized by a softplus Partially Input-Convex Neural Network (PICNN) with strictly non-negative input-to-hidden and hidden-to-hidden weights and subtracted origin linear term $\tilde{\Phi}^*(0) + \nabla_r\tilde{\Phi}^*(0)^\top r$, then: (i) $\Phi^*$ is convex in $Y$; (ii) $\nabla_r \tilde{\Phi}^*(r) \ge 0$ on $\mathbb{R}_{\ge 0}^2$ because all mixed partial derivatives satisfy $\partial^2 \tilde{\Phi}^*/\partial r_i \partial r_j \ge 0$; and (iii) whenever $g_e \le 0$ for all $e$, $\dot{\kappa}^p = \partial\Phi^*/\partial s \equiv 0$ and $\dot{\beta} = -\partial\Phi^*/\partial Y_\beta \equiv 0$ identically to machine precision.
+\end{proposition}
+Composing the displacement prediction as $u_{\mathrm{raw}} = u_{\mathrm{lin}} + \gamma(t)\,\Delta u_{\mathrm{nl}}$ where the elastic gate $\gamma(t) \equiv 0$ whenever $\max_e r_e = 0$ yields exact elastic slope $1.000001$ and $0.0$ elastic amplitude error across 3--10-story frames (\textbf{G16}).
+
+\begin{proposition}[Amendment 2: Sign-Agnostic Discrete Second Law Across Softening and Hardening (Gate G17)]
+  Let the member hardening free energy $F^h(\beta; h)$ satisfy $(F^h)'(0) = 0$ without constraining $F^h$ to be convex (so $(F^h)'' < 0$ represents cyclic strength softening $\alpha_{\mathrm{pv}} < 0$). Evaluating the semi-implicit midpoint flow update at $Y^* = (s^*, Y_\beta^*)$ with $s^* = k_{\mathrm{bend}}(\kappa - \kappa^{p,\mathrm{mid}})$ and $Y_\beta^* = -\partial F^h/\partial \beta|_{\beta^{\mathrm{mid}}}$ guarantees exact non-negative stepwise thermodynamic dissipation
+  \begin{equation}
+    D_e^k = Y^{*\top}\frac{z^{k+1} - z^k}{\Delta\tau} = Y^{*\top}\nabla_Y \Phi^*(Y^*; h) \ge \Phi^*(Y^*; h) - \Phi^*(0; h) \ge 0
+  \end{equation}
+  by convexity of $\Phi^*$ in $Y$ alone, independently of the sign of $(F^h)''(\beta)$.
+\end{proposition}
+
+\begin{proposition}[Amendment 3 \& 4: $P\text{-}\Delta$ Geometric Stiffness and Citardauq Energy Contraction (Gate G18)]
+  Including the gravity $P\text{-}\Delta$ geometric stiffness matrix $K_G$ in the seismic energy balance $E_K^k + E_S^k + E_D^k + E_H^k - E_G^k = E_I^k$ leads at each step $k$ to a quadratic equation $a_k \alpha_k^2 + b_k \alpha_k - c_k = 0$ ($a_k \ge 0$, $b_k \ge 0$, $c_k \ge 0$) for the velocity-increment projection factor $\alpha_k \in [0, 1]$. Solving via the Citardauq formula
+  \begin{equation}
+    \alpha_k = \frac{2 c_k}{b_k + \sqrt{b_k^2 + 4 a_k c_k}}
+  \end{equation}
+  eliminates catastrophic cancellation and division-by-zero when $a_k \to 0$ near dynamic collapse instability, guarantees contraction $\rho < 1$, and reduces 4--12-story median energy-balance gap ratios from $30.7\text{--}48.7\%$ to $0.00\text{--}0.59\%$ (\textbf{G18}).
+\end{proposition}
+
+\paragraph{Cluster spectral equivariance (G19) and finite-difference residual repair (G20).}
+Degenerate or closely spaced modal pairs are processed jointly through basis-independent mass-orthogonal eigenspace projectors $P_C = \sum_{m \in C}\phi_m \phi_m^\top M$, guaranteeing exact $S_N$ node-permutation, $\mathbb{Z}_2$ eigenvector sign-flip, and $SO(2)$ repeated-eigenspace rotational equivariance (max error $7.45\times 10^{-8}$, \textbf{G19}). For the ground-truth-free physics-residual indicator $\eta = \gamma_0 r_{\mathrm{EOM}} + \gamma_1 r_{\mathrm{energy}} + \gamma_2 d_M$, replacing FFT differentiation of non-periodic transient displacements with 4th-order central finite differences eliminates $30\text{--}65\times$ wraparound Gibbs ringing at $t=0, T$, lifting calibration Pearson correlation from $-0.322$ to $+0.831$ and achieving $100\%$ split-conformal coverage\cite{romano2019conformal} across unseen 8--, 10--, and 12-story zero-shot frames (\textbf{G20}).
+
+% =============================================================================
+\section{Four-Level Cornuet DM-AMIS, Fissler--Ziegel Scoring, and Three-Tier MFIS (L4, Gates G10--G11', G22)}
+\label{note:s5}
+% =============================================================================
+
+\subsection{Analytic weight ceiling and Zhang--Stephens PSIS (Gate G11')}
+Over $T$ adaptive iterations drawing $n_t$ samples from mixtures $q_t$, the Cornuet Deterministic-Mixture AMIS\cite{cornuet2012amis} weight of sample $x_i$ is
+\begin{equation}
+  w_i = \frac{p(x_i)}{\frac{1}{N}\sum_{t=1}^{T} n_t\,q_t(x_i)}.
+\end{equation}
+Because every proposal level (epistemic logic tree, magnitude tilt, spatial disc tilt, and $(\varepsilon, z_{\mathrm{gm}})$ Girsanov tilt) includes an explicit defensive floor $\epsilon_{\mathrm{def},\ell} > 0$, the denominator is bounded below by $\big(\prod_\ell \epsilon_{\mathrm{def},\ell}\big)\,p(x_i)$, certifying an exact finite analytic ceiling $w_i / \bar{w} \le W_{\max} = \prod_\ell \epsilon_{\mathrm{def},\ell}^{-1}$ ($=331.66$ on our four-level Ridgecrest configuration; measured max $10.68$, \textbf{G11'}). Tail stability of the empirical weight distribution is audited with the Zhang--Stephens empirical-Bayes Generalized Pareto estimator\cite{zhang2009gpd,vehtari2024psis} $\hat{k}_{\mathrm{ZS}}$ (measured $-1.66 < 0.5$, confirming finite variance).
+
+\subsection{Strict joint elicitability via Fissler--Ziegel scoring (Invariant I3)}
+$\mathrm{CVaR}_\alpha$ alone is not elicitable: no strictly consistent loss function $S(c, Y)$ is uniquely minimized by $c = \mathrm{CVaR}_\alpha(Y)$. By Fissler \& Ziegel (2016)\cite{fissler2016higher}, however, the pair $(v, c) = (\mathrm{VaR}_\alpha, \mathrm{CVaR}_\alpha)$ is jointly elicitable under
+\begin{equation}
+  S_{\mathrm{FZ}}(v, c; Y) = \frac{1}{c + \kappa_0}\left[\frac{1}{1-\alpha}(Y - v)^+ + v - c\right] + \log(c + \kappa_0),
+\end{equation}
+which achieves its unique global minimum at $(v^*, c^*) = (\mathrm{VaR}_\alpha(Y), \mathrm{CVaR}_\alpha(Y))$ (verified in Main Text Fig.~5c). Sample $\mathrm{VaR}_\alpha$ is computed via exact $O(n\log n)$ weighted step-CDF inversion (\textbf{A26}), with bootstrap $\hat{v}_b$ re-estimation (\textbf{A25}) and explicit leverage guards (\texttt{max\_hh\_leverage=4.0}, \textbf{A24}).
+
+\subsection{Unbiasedness of three-tier Tier-A + Tier-B MFIS (Gate G22)}
+Let $A_i = \mathbb{I}\{\eta_i > \eta^*\}$ denote deterministic Tier-A routing ($p_i = 1$) and $1 - A_i$ denote Tier-B randomized routing with strictly positive inclusion probability $\pi_i \in [\pi_0, \pi_{\max}]$ conditioned on $\mathcal{F}_i = (\hat{Y}_i, \eta_i, w_i)$. Letting $\xi_i = 1$ if $A_i = 1$ and $\xi_i \sim \mathrm{Bernoulli}(\pi_i)$ otherwise, with $p_i = A_i + (1 - A_i)\pi_i > 0$, we have $\mathbb{E}[\xi_i / p_i \mid \mathcal{F}_i] \equiv 1$ for every draw $i$ in \emph{both} tiers. Consequently, for fixed threshold $v$,
+\begin{equation}
+  \mathbb{E}\!\left[(\hat{Y}_i - v)^+ + \frac{\xi_i}{p_i}\big((Y_i - v)^+ - (\hat{Y}_i - v)^+\big) \,\Big|\, \mathcal{F}_i\right] = (Y_i - v)^+
+\end{equation}
+identically, with zero Horvitz--Thompson variance on all Tier-A draws ($p_i = 1 \implies \operatorname{Var}(\xi_i/p_i)=0$). In contrast, omitting Tier-B ($\xi_i = A_i$ only) leaves an uncorrectable selection bias $\mathbb{E}[(1-A_i)((Y_i-v)^+ - (\hat{Y}_i-v)^+)]$, measured at $-14.49\%$ in our 200-replication Gate G22 test versus $-0.63\%$ for Tier-A+B.
+
+\subsection{Complete 11-lever controlled L0--L5 CVaR attribution}
+Table~\ref{tab:s_attrib} lists all 11 controlled single-lever perturbations underlying Main Text Fig.~5d (from \texttt{DEEP\_AUDIT\_REPORT.md}).
+
+\begin{table}[H]
+  \centering
+  \caption{\textbf{Controlled 11-lever single-factor $\mathrm{CVaR}_{0.99}$ attribution across L0--L5.} Each row perturbs one physical or agentic lever while holding all other layers fixed.}
+  \label{tab:s_attrib}
+  \footnotesize\sffamily
+  \begin{tabularx}{\textwidth}{@{}lXrrr@{}}
+    \toprule
+    \textbf{Layer} & \textbf{Physical / Agentic Lever} & \textbf{Baseline} & \textbf{Perturbed} & \textbf{Rel.\ Effect} \\
+    \midrule
+    L0 (Rate) & Post-M6.4 triggered sequence vs.\ quiet background (7\,d window) & 0.0218 & 0.3075 & \textbf{$+1308.8\%$} \\
+    L0 (Mag) & Open top magnitude bin ($M_{\max}=8.45$) vs.\ truncated G--R & 0.4027 & 0.4184 & $+3.9\%$ \\
+    L1 (Depth) & Surface distance $R_{\mathrm{epi}}$ ($z=0$) vs.\ hypocentral $R_{\mathrm{hyp}}$ & 0.4027 & 0.5311 & $+31.9\%$ \\
+    L1 (Space) & Diffuse isotropic kernel vs.\ anisotropic fault lineaments & 0.4027 & 0.3365 & $-16.4\%$ \\
+    L2 (Sigma) & Half aleatory sigma ($0.33$) vs.\ full ergodic sigma ($0.66$) & 0.4027 & 0.2000 & $-50.3\%$ \\
+    L2 ($z_{\mathrm{gm}}$) & Frozen median shape ($z_{\mathrm{gm}}=0$) vs.\ full waveform latent & 0.4027 & 0.4147 & $+3.0\%$ \\
+    L2 (Spatial) & Correlated 10-site field ($\rho_0=0.49$, $96$\,km) vs.\ independent & 0.0237 & 0.0244 & $+3.2\%$ \\
+    L3 (Hyst) & Linear elastic oscillator vs.\ degrading 3-story MDOF & 0.1344 & 0.4027 & \textbf{$+199.7\%$} \\
+    L3 (Damage) & Hidden prior damage ($D=0.50$) vs.\ pristine asset ($D=0.00$) & 0.2831 & 0.5759 & \textbf{$+103.5\%$} \\
+    L5 (Close) & Evacuated temporary closure vs.\ unmitigated \texttt{noop} & 0.4027 & 0.1429 & \textbf{$-64.5\%$} \\
+    L5 (Retrofit) & Capital seismic retrofit vs.\ unmitigated \texttt{noop} & 0.4027 & 0.0832 & \textbf{$-79.4\%$} \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+% =============================================================================
+\section{Bayes-Consistent L5 Filtering, Exact Preposterior Martingale, and Graph Control (Gates G28--G29)}
+\label{note:s6}
+% =============================================================================
+
+\subsection{Eliminating hidden-state leakage and calibrating shaking transitions}
+In the legacy L5 environment, \texttt{step\_physical} computed the composite spectral intensity $\mathrm{IM}_{\mathrm{eff}} = 0.55 S_a(T_1) + 0.25 S_a(T_2) + 0.20\,\mathrm{AvgSa}$ using \texttt{self.true\_state.modal\_periods()} and fed that scalar into the belief filter, leaking hidden damage into the posterior. In \textbf{T1-3}, \texttt{assimilate\_post\_event\_shaking} receives only the public exogenous ShakeMap spectrum $(S_a(T), T)$ and evaluates $\mathrm{IM}_{\mathrm{eff},i}$ at \emph{each particle's own} effective modal periods $(T_{1,i}, T_{2,i})$. Damage increments are propagated via a 3-parameter Hill proxy calibrated directly to 3-story MDOF Park--Ang truth\cite{park1985seismic} across $\eta \in [0.18, 0.32]$ and $S_a \in [0.05g, 1.5g]$ (Supplementary Fig.~\ref{fig:s2}a):
+\begin{equation}
+  \hat{\Delta D}(\mu) = \frac{A\,\mu^k}{\mu^k + m_0^k}, \quad (A=0.4486,\; m_0=2.0678,\; k=3.3074), \quad \sigma_{\Delta D} = \min(0.095,\; 0.006 + 0.35\hat{\Delta D}),
+\end{equation}
+where $\mu = \mathrm{IM}_{\mathrm{eff},i}/\eta_{\mathrm{eff},i}$ and all particle damage domains are unified to $[0.0, 0.95]$ (eliminating artificial truncation misses at $0.92/0.94$).
+
+\subsection{Tobit-censored visual likelihood and physics-based modal-frequency SHM}
+Visual inspection emits a noisy damage score clipped to $[L, U] = [0.0, 0.98]$. Exact Tobit censoring\cite{tobin1958estimation} assigns boundary point masses $p(o=L\mid D_i) = \Phi((L-D_i)/\sigma_v)$ and $p(o=U\mid D_i) = \Phi((D_i-U)/\sigma_v)$, and interior density $\sigma_v^{-1}\phi((o-D_i)/\sigma_v)$ for $L < o < U$. SHM (\texttt{ACTIONS[2]}) models physical operational modal analysis (Supplementary Fig.~\ref{fig:s2}b):
+\begin{equation}
+  f_1(\theta_i) = \frac{\sqrt{\max(1 - 0.35 D_i, 0.25)}}{T_{1,i}}, \qquad \ln f_{\mathrm{obs}} \mid \theta_i \sim \mathcal{N}\big(\ln f_1(\theta_i),\; \sigma_{\ln f}^2\big), \quad \sigma_{\ln f} = 0.02,
+\end{equation}
+which maps $2\%$ realistic ambient frequency scatter to $\sigma_D \approx 0.02/0.175 \approx 0.114$ rather than an unphysical $\sigma_D = 0.035$.
+
+\subsection{Liu--West (2001) logit-space kernel shrinkage}
+To prevent particle collapse in static capacity parameters $(\eta, \alpha_{\mathrm{pv}})$ without inflating posterior variance, resampling maps bounded $\theta = (\eta, \alpha_{\mathrm{pv}}, D)$ to unbounded logit coordinates $\phi = T(\theta)$ with weighted mean $\bar{\phi}$ and covariance $\Sigma_\phi$. With discount factor $\delta_{\mathrm{LW}} = 0.96$, shrinkage $a = (3\delta_{\mathrm{LW}}-1)/(2\delta_{\mathrm{LW}}) = 0.9792$, and kernel scale $h = \sqrt{1 - a^2}$, resampled particles satisfy
+\begin{equation}
+  \phi'_j \sim \mathcal{N}\big(a\phi_{k_j} + (1-a)\bar{\phi},\; h^2 \Sigma_\phi\big), \qquad \mathbb{E}[\phi'] = \bar{\phi}, \qquad \operatorname{Cov}(\phi') = (a^2 + h^2)\Sigma_\phi = \Sigma_\phi,
+\end{equation}
+preserving exact first and second moments in transformed space and lifting 20-step unique $(\eta, \alpha_{\mathrm{pv}})$ diversity from $0.440$ (legacy) to $1.000$ (\textbf{G29}).
+
+\subsection{Exact Bayes martingale proof and keyed CRN VoI quadrature (Gate G28)}
+In \texttt{compute\_inspection\_voi}, each observation node $o_q$ updates a value-keyed clone \texttt{belief.copy(stream\_key=(action\_id, quantized\_obs))} with \texttt{resample=False}. For any particle $i$ with prior weight $w_i$ and exact likelihood $L_i(o)$, integrating the reweight-only posterior weight $w_i(o) = w_i L_i(o)/p(o)$ against the mixture preposterior $p(o) = \sum_m w_m L_m(o)$ yields
+\begin{equation}
+  \int w_i(o)\,p(o)\,\mathrm{d}o = w_i \int L_i(o)\,\mathrm{d}o = w_i \implies \mathbb{E}_{o \sim p(\cdot\mid b)}\big[\mathbb{E}_{b(o)}[\theta]\big] = \mathbb{E}_b[\theta]
+\end{equation}
+identically for all three coordinates $(D, \eta, \alpha_{\mathrm{pv}})$. Using 21-point Gauss--Legendre quadrature (plus exact Tobit boundary atoms $\{0, 0.98\}$ for visual inspection) realizes this martingale identity to $10^{-16}\text{--}3.8\times 10^{-8}$ (\textbf{G28}). Moreover, because \texttt{belief.particles} never change across reweight-only nodes, precomputing per-particle single-event exceedance matrices $P(Y > g \mid \theta_i, a)$ once cuts VoI runtime by $\sim 100\times$ with exact numerical equivalence.
+
+\begin{figure}[H]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/figS2_l5_censoring_and_portfolio.pdf}
+  \caption{\textbf{Physics-calibrated L5 transition and SHM observation models (T1-3).} \textbf{a}, Calibrated 3-parameter Hill shaking-damage proxy (navy) with 90\% heteroscedastic uncertainty band (blue shading) fitted to 3-story MDOF Park--Ang increments (scatter), correcting the $\sim 4\times$ under-prediction of the legacy proxy (dashed crimson). \textbf{b}, Fundamental modal frequency shift $f_1(D) = f_{1,0}\sqrt{\max(1 - 0.35D, 0.25)}$ and 95\% OMA measurement scatter band ($\sigma_{\ln f}=2\%$), showing why realistic frequency noise implies $\sigma_D \approx 0.11$.}
+  \label{fig:s2}
+\end{figure}
+
+\subsection{Exact MCKP DP portfolio allocation (A36) and $O(|E|)$ Danskin graph retrofit}
+Emergency portfolio allocation over $S$ sites with discrete action costs on a $10^{-3}$ unit grid is solved globally via exact Multiple-Choice Knapsack Dynamic Programming in $O(S \cdot |A| \cdot B/\Delta c)$ time, recovering the shadow dual price $\lambda_{\mathrm{dual}}$ by finite difference on the optimal DP table. At the member level of a structural graph $G=(V,E)$, Rayleigh-quotient eigenvalue sensitivity $\partial \omega_1^2/\partial \ln EI_e = \phi_1^\top K_e \phi_1$ combined with Danskin's envelope theorem on the binding plastic mechanism ranks all $|E|$ member stiffness and strength sensitivities in a single $O(|E|)$ pass.
+
+% =============================================================================
+\section{Master 27-Gate Verification Ledger and Reproducibility Protocol}
+\label{note:s7}
+% =============================================================================
+
+Supplementary Table~\ref{tab:s_gates} compiles all 27 active verification gates across L0--L5 (\texttt{G01--G25}, \texttt{G28--G29}; gates \texttt{G26--G27} are reserved for the planned T1-2 causal pole--residue SeisGNO upgrade discussed in the main text). Automated CI tests (\texttt{python -m unittest discover -s tests -v}) run 17 comprehensive unit tests covering all exact analytical and empirical gates in $31.5\,\mathrm{s}$ on CPU.
+
+\begin{table}[H]
+  \centering
+  \caption{\textbf{Master 27-gate verification ledger (G01--G25, G28--G29).} Provenance distinguishes exact analytical/CPU-verified gates from pre-GPU-retrain California ComCat checkpoints (\texttt{*}: T1-1/A1--A5/A7 code merged on branch \texttt{filippo}, queued for GPU retrain via \texttt{scripts/run\_seisgno\_hjepa\_adastra.slurm}).}
+  \label{tab:s_gates}
+  \scriptsize\sffamily
+  \begin{tabularx}{\textwidth}{@{}>{\raggedright\arraybackslash}p{0.85cm}>{\raggedright\arraybackslash}p{0.85cm}>{\raggedright\arraybackslash}p{1.45cm}>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}p{3.9cm}>{\raggedright\arraybackslash}p{1.05cm}@{}}
+    \toprule
+    \textbf{Gate} & \textbf{Layer} & \textbf{Type} & \textbf{Verification Criterion} & \textbf{Measured Value} & \textbf{Verdict} \\
+    \midrule
+    G01 & L0 & Empirical* & Endogenous OOF NB $r(z_t)$ PIT KS $p \ge 0.05$ & $p = 0.3087$ & PASS \\
+    G02 & L0 & Empirical* & H9 prospective skill vs.\ excitation ($>0$\,nats/ev) & $+2.9888$\,nats/ev* & PASS* \\
+    G03 & L0 & Empirical* & Backbone anti-collapse participation ratio $\ge 8.0$ & $\mathrm{PR} = 17.321$ & PASS \\
+    G04 & L0 & Empirical* & M13 Kostrov moment-rate ratio $\in [0.4, 2.0]$ & $0.6303$* & PASS* \\
+    G05 & L1 & Empirical* & Clustered ETAS CSEP S-test $\ge 80\%$ & $91.6\%$ ($+0.083$\,nats) & PASS \\
+    G06 & L2 & Exact & Standardized GM residual unit SD ($|\mathrm{sd}-1|<0.04$) & $0.0193$ & PASS \\
+    G07 & L2 & Empirical & Baker--Jayaram $40\times 40$ correlation RMSE $<0.08$ & $0.0465$ & PASS \\
+    G08 & L2 & Exact & Joint $(\varepsilon, z_{\mathrm{gm}})$ defensive Girsanov error $<0.05$ & $0.0287$ & PASS \\
+    G09 & L3 & Exact & Band selectivity ($=1$) \& LF elastic slope ($|s-1|<0.02$) & $s=0.9918$, sel $=1.0$ & PASS \\
+    G10 & L4 & Empirical & 4-level DM-AMIS VRF ($\ge 2.5\times$ MC / $\ge 1.25\times$ Disagg) & $8.32\times$ / $3.90\times$ & PASS \\
+    G11' & L4 & Exact & Analytic $W_{\max}$ \& Zhang--Stephens $\hat{k}_{\mathrm{ZS}} < 0.5$ & $\hat{k}_{\mathrm{ZS}}=-1.66$, $10.7\le 331.7$ & PASS \\
+    G12 & L5 & Empirical & Signed VoI, Exact MCKP DP, window tail safety & DP exact, CRN exact & PASS \\
+    G13 & L2 & Empirical & Broadband $[0.2T_1, 2.0T_1]$ exact PSA med $|\ln\text{err}|<0.12$ & $0.0702$ & PASS \\
+    G14 & L2 & Empirical & Afshari--Stewart duration ratio M7.5/M5.0 $\ge 4.0$ & $9.1\times$ ($3.13\to 28.34$\,s) & PASS \\
+    G15 & L0 & Exact & True interval additivity $\Lambda([0,\Delta_1])+\Lambda([\Delta_1,\Delta_1+\Delta_2])$ & $<10^{-6}$ (active+quiet) & PASS \\
+    G16 & L3 & Exact & SeisGNO elastic limit ($|s-1|<10^{-4}$, amp $=0$) & $s=1.000001$, amp $=0.0$ & PASS \\
+    G17 & L3 & Exact & SeisGNO Discrete 2nd Law (softening \& hardening) & $\min D = 0.0$ (exact $\ge 0$) & PASS \\
+    G18 & L3 & Exact & Citardauq energy projection ($\rho < 1$, EGR $<1\%$) & $31\text{--}49\% \to 0.00\text{--}0.59\%$ & PASS \\
+    G19 & L3 & Exact & $S_N \times \mathbb{Z}_2 \times SO(2)$ equivariance ($<10^{-5}$) & $7.45\times 10^{-8}$ & PASS \\
+    G20 & L3 & Empirical & Indicator $\eta$ cal $r \ge 0.70$, zero-shot cov $\ge 90\%$ & $r=0.831$, cov $=100\%$ & PASS \\
+    G21 & L3 & Exact & 4-band raised-cosine partition of unity ($<10^{-6}$) & $0.0$ & PASS \\
+    G22 & L4 & Empirical & 200-rep unbiasedness ($|\text{bias}|<2\%$; Det fails) & Det $-14.49\%$; A+B $-0.63\%$ & PASS \\
+    G23 & L5 & Exact & Comonotone bracket ($\le$ i.i.d.) \& zero NaN collapses & $0.158\le 0.201$, NaN $=0$ & PASS \\
+    G24 & L0 & Exact & Volterra grid ($<10^{-3}$) \& composite GL FTC ($<10^{-5}$) & Grid $\le 5.9\times 10^{-4}$, FTC $\le 4.8\times 10^{-7}$ & PASS \\
+    G25 & L0 & Monte Carlo & Hawkes Chapman--Kolmogorov tower ($n=0.754$) & $z=+0.54$ ($0.45\%$ gap) & PASS \\
+    G28 & L5 & Exact & Bit-identical CRN VoI, martingale $<10^{-3}$, zero leak & Mart $\le 3.8\times 10^{-8}$, leak $=0$ & PASS \\
+    G29 & L5 & Empirical & 200-ep Park--Ang CI $\in[0.85,0.95]$, CRPS $\le$ leg, uniq $\ge 0.5$ & Cov $0.855$, CRPS $0.0201$, uniq $1.0$ & PASS \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+% =============================================================================
+\section{Comparative Architectural Analysis Against Operator Language Models (arXiv:2612.22806)}
+\label{note:s8}
+% =============================================================================
+
+To guard against architectural bloat while harvesting genuine mathematical insights from emerging PDE foundation models, we conducted a formal invariant-by-invariant evaluation of the Operator Language Model (OLM)\cite{toscano2026olm} against EQ-JEPA + SeisGNO. Supplementary Table~\ref{tab:s_olm} summarizes which mathematical principles transferred cleanly (driving our T1-1, T1-3, and planned T1-2 upgrades) versus which literal mechanisms were rejected to protect Invariants I1--I5.
+
+\begin{table}[H]
+  \centering
+  \caption{\textbf{Systematic evaluation of OLM (\texttt{arXiv:2612.22806}) components against EQ-JEPA Invariants I1--I5.}}
+  \label{tab:s_olm}
+  \scriptsize\sffamily
+  \begin{tabularx}{\textwidth}{@{}llXX@{}}
+    \toprule
+    \textbf{OLM Mechanism} & \textbf{Disposition} & \textbf{Mathematical Reason} & \textbf{Adopted / Replaced By in EQ-JEPA} \\
+    \midrule
+    Semigroup loss $\mathcal{L}_{\mathrm{gen}}$ (Eq.~19) & Reject as loss; adopt as gate & L3 is forced and non-smooth at yield kinks; L0 is a jump process where mean flow violates Jensen & Exact Volterra renewal solver + Chapman--Kolmogorov tower gate (\textbf{T1-1, G24--G25}) \\
+    Operator--state split $(O_t, z_t)$ & Reject latent injection in L3 & Injecting $O_t$ into SeisGNO breaks G16/G17/G19/G20; real L3 gap is nonzero initial plastic state $z_0$ & Explicit initial plastic state $z_0$ + causal pole--residue filter (\textbf{T1-2, G26--G27}) \\
+    Classical refinement (\texttt{rOLM}, Alg.~1) & Reject in forward risk & OLM Fig.~8E shows solver projection degrades noisy misspecified real data ($30.5\%\to 37.2\%$) & Conformal 3-tier unbiased MFIS (\textbf{G22}); Alg.~1 reserved for offline block-CV calibration \\
+    Block-sum Energy-Score encoder (Eq.~D.1) & Reject in L4/L5 & Block-sum norm ignores cross-member collapse correlations; implicit sampler lacks density for IS/Bayes & Physics-based modal-frequency likelihood (\textbf{T1-3}); conditional flow IS proposal only at CSMIP scale \\
+    OLM-EnKF (ETKF + Wang--Bishop + $\sigma_{\min}$) & Reject in L5 & Gaussian analysis erases bimodal collapse tails; $\chi^2_{N_m}$ inflation \& $\sigma_{\min}$ break Bayes martingale & Logit-space Liu--West shrinkage + Tobit censoring + keyed CRN (\textbf{T1-3, G28--G29}) \\
+    Eq.~E.9 hard parsimony \& E.10--E.11 restart & Reject in L5 & Hard parsimony drops complex softening/collapse regimes (anti-conservative in CVaR); quake times observed & Full Bayesian model averaging; observed ShakeMap event times \\
+    Text-to-PDE LLM \& 30-family classifier & Reject outright & Pure architectural bloat; non-deterministic inference banned from certified L3--L5 loop & Strictly upstream catalogue QC outside numerical risk loop \\
+    \bottomrule
+  \end{tabularx}
+\end{table}
+
+\bibliographystyle{unsrtnat}
+\bibliography{references}
+
+\end{document}

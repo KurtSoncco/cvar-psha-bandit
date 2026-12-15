@@ -6,8 +6,8 @@ factorized state ``(z_eq, b(theta_a))``:
 1. **Compound-Poisson Window Risk Propagator**: Maps single-event importance-sampled
    loss realizations ``{(y_i, w_i)}`` and L0's predicted window event count
    ``Lambda(z_eq, Delta)`` to the exact window-maximum loss distribution
-   ``F_W(y) = exp(-Lambda * P(Y_cond > y))``, integrating over particle belief
-   uncertainty ``b(theta_a)``.
+   ``F_W(y | theta) = exp(-Lambda * P(Y > y | theta))``, then mixed over the particle belief
+   ``F_W(y | b) = sum_i b_i F_W(y | theta_i)`` (state fixed over the window).
 2. **Macro Strategic Planner (Annual / Multi-Year)**: Uses slow tectonic latent
    ``z_slow`` to decide capital ``seismic_retrofit`` vs. ``minor_repair`` vs. ``noop``
    and sets the operational tail-risk subgoal ``r_bar_op`` passed top-down to the
@@ -17,10 +17,16 @@ factorized state ``(z_eq, b(theta_a))``:
    of ``inspect_shm_ndt`` / ``inspect_visual`` (inspect first, then conditionally
    close/repair if posterior belief reveals severe damage) vs. immediate
    ``temporary_closure``, ``minor_repair``, or ``noop`` under the hard constraint
-   ``CVaR_alpha[W_{t:t+Delta} | b_t, a] <= r_bar_op``.
-4. **Decentralized Multi-Site Portfolio Coordinator (``DDMAC`` Lagrangian Dual)**:
-   Allocates a finite emergency inspection/closure budget across the 10-site
-   California portfolio during mainshock-aftershock crises.
+   ``CVaR_alpha[W_{t:t+Delta} | b_t, a] <= r_bar_op``.  The constraint is enforced by
+   rejection (audit V6): an action that violates the cap is chosen only when no candidate
+   satisfies it, and then the least-violating one is chosen.  The risk of an inspect-then-act
+   option is the CVaR of its *unconditional* window loss (audit F5).
+4. **Multi-Site Portfolio Coordinator**: exact multiple-choice knapsack over a finite
+   emergency budget; an inspection option is charged its own cost plus its follow-up
+   actions (audit F6).
+
+Event losses are the fidelity-0 L3 loss *distribution* (collapse drawn as a Bernoulli
+outcome with probability ``p_collapse``), not its conditional mean (audit V7).
 """
 from __future__ import annotations
 
@@ -48,10 +54,75 @@ class HJEPAMPCConfig:
     alpha: float = 0.99
     macro_cvar_cap: float = 0.28       # Annual acceptable CVaR_0.99 cap
     meso_cvar_cap: float = 0.08        # 7-day operational acceptable CVaR_0.99 cap
-    dual_penalty_lambda: float = 6.0   # Augmented-Lagrangian safety violation weight
+    # Audit V6: the CVaR cap is a HARD constraint (rejection of infeasible actions). Any value > 0
+    # enables it (the magnitude is no longer used); <= 0 disables it (risk-neutral baseline).
+    dual_penalty_lambda: float = 6.0
     n_scenario_samples: int = 320
     n_belief_quad: int = 5             # Quantile particles from b(theta_a) for belief expectation
     n_voi_quad: int = 5                # Gauss-Hermite observation nodes for two-stage VoI
+
+
+# Audit V6: lexicographic hard-constraint objective. Every feasible action scores its expected
+# cost (< 10 by construction: direct cost <= 0.2 plus window mean loss <= 1); every infeasible
+# action scores INFEASIBLE_OFFSET + VIOLATION_SCALE * violation + cost, so it can only win when
+# no feasible candidate exists, and then the smallest violation wins.
+INFEASIBLE_OFFSET = 1.0e3
+VIOLATION_SCALE = 1.0e6
+
+
+def event_loss_mixture(l3_out: dict) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Audit V7: per-event loss distribution from an ``MultiFidelityL3.evaluate`` output.
+
+    At fidelity 0, ``l3_out["loss"]`` is ``E[Y | Sa]`` of the two-point mixture
+    ``Y = loss_if_no_collapse`` w.p. ``1 - p`` and ``Y = loss_if_collapse`` w.p. ``p``.  CVaR is a
+    tail functional of the loss itself (Liu 2020 Eq. 7, "CVaR_alpha = E{P_loss | P_loss >= VaR_alpha}",
+    Multi-Hazard Structures/Urban Lifelines - Water, Drainage and Power/2020 - Liu - Quantifying the
+    seismic risk for electric power distribution systems.md#L151), so the mixture is kept: returns
+    atoms ``y`` (length 2N), probability
+    multipliers ``m = [1 - p, p]`` (to multiply the scenario weights) and collapse flags ``c``.
+    Outputs without the component keys (fidelity >= 1, deterministic collapse) reproduce ``loss``.
+    """
+    loss = np.asarray(l3_out["loss"], dtype=np.float64)
+    p = np.clip(np.asarray(l3_out.get("p_collapse", np.zeros_like(loss)), dtype=np.float64), 0.0, 1.0)
+    y_nc = np.asarray(l3_out.get("loss_if_no_collapse", loss), dtype=np.float64)
+    y_c = np.asarray(l3_out.get("loss_if_collapse", loss), dtype=np.float64)
+    c_nc = np.asarray(l3_out.get("collapse_if_no_collapse", np.zeros(loss.shape, dtype=bool)), dtype=bool)
+    return (
+        np.concatenate([y_nc, y_c]),
+        np.concatenate([1.0 - p, p]),
+        np.concatenate([c_nc, np.ones(loss.shape, dtype=bool)]),
+    )
+
+
+def _as_mixture(entry) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Accept a legacy deterministic loss array or an ``event_loss_mixture`` triple."""
+    if isinstance(entry, tuple):
+        return entry
+    y = np.asarray(entry, dtype=np.float64)
+    return y, np.ones_like(y), y >= 0.999
+
+
+def _window_cdf_from_exceedance(p_single: np.ndarray, lam: float, r_disp: float | None) -> np.ndarray:
+    """P(W <= g) for a compound Poisson / NB window with single-event exceedance ``p_single(g)``."""
+    if r_disp is not None and r_disp > 0.0:
+        return np.power(1.0 + (lam * p_single) / float(r_disp), -float(r_disp))
+    return np.exp(-lam * p_single)
+
+
+def _window_risk_from_cdf(cdf_w: np.ndarray, grid: np.ndarray, alpha: float) -> tuple[float, float, float]:
+    """(mean, VaR_alpha, CVaR_alpha) of a [0, 1]-valued W from its CDF on ``grid``.
+
+    Rockafellar-Uryasev identity, Liu 2020 Eq. 9 (same md file as above, #L159-L161); identical to
+    the arithmetic used inside ``compound_poisson_window_cvar``.
+    """
+    surv_w = 1.0 - cdf_w
+    mean_w = float(np.trapezoid(surv_w, grid))
+    idx_v = int(np.searchsorted(cdf_w, alpha, side="left"))
+    if idx_v >= len(grid):
+        return mean_w, 1.0, 1.0
+    var_w = float(grid[idx_v])
+    cvar_w = float(min(1.0, var_w + float(np.trapezoid(surv_w[idx_v:], grid[idx_v:])) / (1.0 - alpha)))
+    return mean_w, var_w, cvar_w
 
 
 def compound_poisson_window_cvar(
@@ -61,6 +132,7 @@ def compound_poisson_window_cvar(
     alpha: float = 0.99,
     n_grid: int = 1001,
     r_disp: float | None = None,
+    collapse_flags: np.ndarray | None = None,
 ) -> dict[str, float]:
     """Exact VaR & CVaR of window peak loss ``W = max_{j=1..N} Y_j``.
 
@@ -68,6 +140,9 @@ def compound_poisson_window_cvar(
     ``F_W(y) = exp(-Lambda * P(Y > y))``) and endogenous Negative-Binomial /
     Gamma-Poisson cascades ``N ~ NB(Lambda, r(z_t))`` where marginalizing the
     latent Gamma intensity yields ``F_W(y) = (1 + Lambda * P(Y > y) / r)^(-r)``.
+
+    ``collapse_flags`` (optional, same length as ``event_losses``) marks the atoms that are
+    collapse outcomes (see ``event_loss_mixture``); without it, collapse is read as ``y >= 0.999``.
     """
     lam = max(float(expected_window_events), 0.0)
     if lam <= 1e-12 or event_losses.size == 0:
@@ -104,7 +179,10 @@ def compound_poisson_window_cvar(
         tail_integral = float(np.trapezoid(surv_w[idx_var:], grid[idx_var:]))
         cvar_w = float(min(1.0, var_w + tail_integral / (1.0 - alpha)))
 
-    p_coll_single = float(np.sum(w * (y >= 0.999)) / w_sum)
+    if collapse_flags is not None:
+        p_coll_single = float(np.sum(w * np.asarray(collapse_flags, dtype=bool)) / w_sum)
+    else:
+        p_coll_single = float(np.sum(w * (y >= 0.999)) / w_sum)
     p_pos_single = float(np.sum(w * (y > 1e-9)) / w_sum)
     if r_disp is not None and r_disp > 0.0:
         r_f = float(r_disp)
@@ -288,28 +366,79 @@ class TwoTimescaleHJEPAMPC:
 
         losses_all = []
         weights_all = []
+        flags_all = []
         exp_particle_cvar = 0.0
+        w_haz = np.maximum(np.asarray(hazard_cache.weights, dtype=np.float64), 0.0)
+        w_haz_sum = float(w_haz.sum())
+        lam = max(float(hazard_cache.expected_count), 0.0)
+        r_disp = hazard_cache.r_disp
+        live = lam > 1e-12 and w_haz_sum > 0.0
+        grid = np.linspace(0.0, 1.0, 1001)
+        cdf_mix = np.zeros_like(grid)
+        pc_mix = 0.0
+        pzero_mix = 0.0
+        pw_tot = 0.0
         for r_idx, pw in zip(rep_indices, rep_weights):
             if pw <= 1e-12:
                 continue
+            # Audit V7: per-event loss DISTRIBUTION (collapse as a Bernoulli atom), not E[Y | Sa].
             if precomputed_particle_losses is not None:
-                loss_i = precomputed_particle_losses[r_idx]
+                y_i, m_i, c_i = _as_mixture(precomputed_particle_losses[r_idx])
             else:
                 st_post = apply_physical_action(belief.particles[r_idx], action_id)
-                loss_i = self.l3_eval.evaluate(hazard_cache.sa_g, st_post, fidelity=0)["loss"]
-            losses_all.append(loss_i)
-            weights_all.append(hazard_cache.weights * float(pw))
-            r_part = compound_poisson_window_cvar(
-                loss_i, hazard_cache.weights, hazard_cache.expected_count,
-                alpha=self.cfg.alpha, n_grid=201, r_disp=hazard_cache.r_disp,
-            )
-            exp_particle_cvar += float(pw) * r_part["cvar_alpha"]
+                y_i, m_i, c_i = event_loss_mixture(self.l3_eval.evaluate(hazard_cache.sa_g, st_post, fidelity=0))
+            w_i = np.tile(w_haz, len(y_i) // len(w_haz)) * m_i
+            losses_all.append(y_i)
+            weights_all.append(w_i * float(pw))
+            flags_all.append(c_i)
+            # Audit F5 (requires L5 F4): window distribution given theta_i, theta fixed over the window.
+            if live:
+                p_exc = (w_i[:, None] * (y_i[:, None] > grid[None, :])).sum(axis=0) / w_haz_sum
+                cdf_i = _window_cdf_from_exceedance(p_exc, lam, r_disp)
+                pc_i = 1.0 - float(_window_cdf_from_exceedance(np.array([np.sum(w_i * c_i) / w_haz_sum]), lam, r_disp)[0])
+                pz_i = float(_window_cdf_from_exceedance(np.array([np.sum(w_i * (y_i > 1e-9)) / w_haz_sum]), lam, r_disp)[0])
+            else:
+                cdf_i, pc_i, pz_i = np.ones_like(grid), 0.0, 1.0
+            exp_particle_cvar += float(pw) * _window_risk_from_cdf(cdf_i, grid, self.cfg.alpha)[2]
+            cdf_mix += float(pw) * cdf_i
+            pc_mix += float(pw) * pc_i
+            pzero_mix += float(pw) * pz_i
+            pw_tot += float(pw)
 
         y_comb = np.concatenate(losses_all)
         w_comb = np.concatenate(weights_all)
+        c_comb = np.concatenate(flags_all)
+        # Pooled-mark call kept for its diagnostics (lam_p_pos, cvar_comonotone); its main outputs mix
+        # the belief at the single-event level, exp(-Lambda E_b p), and are replaced below.
         risk = compound_poisson_window_cvar(
-            y_comb, w_comb, hazard_cache.expected_count, alpha=self.cfg.alpha, r_disp=hazard_cache.r_disp
+            y_comb, w_comb, hazard_cache.expected_count, alpha=self.cfg.alpha, r_disp=hazard_cache.r_disp,
+            collapse_flags=c_comb,
         )
+        if live and pw_tot > 0.0:
+            # Predictive window CDF P(W <= g | b) = sum_i b_i P(W <= g | theta_i): the belief-weighted
+            # average of state-conditional probabilities (Andriotis 2021 Eq. 5, Methods, ML and Statistics/
+            # AI for Hazards/Multi-Hazard Deep Learning/2021 - Andriotis - Deep reinforcement learning driven
+            # inspection and maintenance planning under incomplete information and constraints.md#L77-L79).
+            # Mixing at this level makes "inspect, then the same action on every outcome" exactly the direct
+            # action (sum_k q_k b^k = b), which the inspect-then-act policy risk below relies on.
+            cdf_mix = np.clip(cdf_mix / pw_tot, 0.0, 1.0)
+            mean_w, var_w, cvar_w = _window_risk_from_cdf(cdf_mix, grid, self.cfg.alpha)
+            idx_var = int(np.searchsorted(cdf_mix, self.cfg.alpha, side="left"))
+            pmf_w = np.empty_like(grid)
+            pmf_w[0] = max(cdf_mix[0], 0.0)
+            pmf_w[1:] = np.maximum(np.diff(cdf_mix), 0.0)
+            if float(pmf_w.sum()) < 1.0 - 1e-12:
+                pmf_w[-1] += 1.0 - float(pmf_w.sum())
+            risk.update({
+                "mean_loss": mean_w,
+                "var_alpha": var_w,
+                "cvar_alpha": cvar_w,
+                "prob_collapse": pc_mix / pw_tot,
+                "p_zero": pzero_mix / pw_tot,
+                "p_exceed_var": float(1.0 - cdf_mix[min(idx_var, len(grid) - 1)]),
+                "cvar_saturated": float(cvar_w >= 0.999),
+                "fz_score": float(fissler_ziegel_score(var_w, cvar_w, grid, alpha=self.cfg.alpha, weights=pmf_w)),
+            })
         direct_cost = ACTIONS[action_id].direct_cost
         risk["direct_cost"] = direct_cost
         risk["expected_total_cost"] = direct_cost + risk["mean_loss"]
@@ -317,8 +446,18 @@ class TwoTimescaleHJEPAMPC:
         return risk
 
     def _penalized_objective(self, expected_total_cost: float, cvar_val: float, cvar_cap: float) -> float:
-        violation = max(0.0, cvar_val - cvar_cap)
-        return expected_total_cost + self.cfg.dual_penalty_lambda * (violation + 2.0 * violation ** 2)
+        """Audit V6: hard CVaR constraint by rejection (lexicographic objective).
+
+        Published problem: ``min_a c(a) s.t. CVaR_alpha[W | a] <= r_bar`` (design note
+        docs/l0_l3/EQ-JEPA_sequential_definition.md#L158).  A fixed finite penalty is exact only if it
+        exceeds every cost-saving/violation ratio, which a constant cannot guarantee.  Over a finite
+        action set the exact solution is: keep feasible actions and minimise cost; if none is
+        feasible, minimise the violation.  ``dual_penalty_lambda <= 0`` disables the constraint.
+        """
+        violation = max(0.0, float(cvar_val) - float(cvar_cap))
+        if self.cfg.dual_penalty_lambda <= 0.0 or violation <= 0.0:
+            return float(expected_total_cost)
+        return float(expected_total_cost) + INFEASIBLE_OFFSET + VIOLATION_SCALE * violation
 
     def plan_macro_annual(
         self,
@@ -338,6 +477,7 @@ class TwoTimescaleHJEPAMPC:
             r = self.evaluate_belief_risk(belief, a, annual_hazard_cache)
             obj = self._penalized_objective(r["expected_total_cost"], r["cvar_alpha"], self.cfg.macro_cvar_cap)
             r["objective"] = obj
+            r["feasible"] = bool(r["cvar_alpha"] <= self.cfg.macro_cvar_cap)
             evals[ACTIONS[a].name] = r
             if obj < best_obj:
                 best_obj = obj
@@ -440,6 +580,11 @@ class TwoTimescaleHJEPAMPC:
           - Value-keyed deterministic CRN streams ``stream_key=(inspect_action_id, quantized_obs)``
             and canonical sorted accumulation so VoI and selected actions are bit-identical under
             node permutation, extra ``copy()`` calls, and zero-weight node skips (Gate G28).
+
+        Policy: at each observation node the follow-up is the min-cost action meeting the cap under
+        the posterior (least violation if none does).  The policy is then scored by its expected cost
+        and by the CVaR of its UNCONDITIONAL window loss (audit F5); ``expected_post_cvar`` keeps the
+        old E_o[CVaR] only as a diagnostic.
         """
         follow_actions = [
             ACTION_NAME_TO_ID["noop"],
@@ -449,7 +594,9 @@ class TwoTimescaleHJEPAMPC:
         ]
         # Because VoI nodes use exact reweight-only Bayes updates (resample=False), belief.particles
         # never change across quadrature nodes; precomputing per-particle exceedance curves once gives
-        # a ~100x speedup with exact equivalence!
+        # a ~100x speedup with exact equivalence!  (Audit F5: the exact per-particle matrix is now used
+        # for every particle count, because the inspect-then-act policy needs each node's full
+        # window-loss CDF, not only its CVaR.)
         n_p = len(belief.particles)
         n_grid_v = 1001
         grid_v = np.linspace(0.0, 1.0, n_grid_v)
@@ -458,48 +605,41 @@ class TwoTimescaleHJEPAMPC:
         lam_v = max(float(hazard_cache.expected_count), 0.0)
         r_disp_v = hazard_cache.r_disp
 
-        precomp_losses: dict[int, list[np.ndarray]] = {}
-        precomp_p_exc: dict[int, np.ndarray] = {}
+        precomp_cdf: dict[int, np.ndarray] = {}
+        precomp_p_coll: dict[int, np.ndarray] = {}
         for a in follow_actions:
-            losses_a = [
-                self.l3_eval.evaluate(hazard_cache.sa_g, apply_physical_action(p, a), fidelity=0)["loss"]
-                for p in belief.particles
-            ]
-            precomp_losses[a] = losses_a
-            if n_p <= 64:
-                p_mat = np.empty((n_p, n_grid_v), dtype=np.float64)
-                for i_p, loss_i in enumerate(losses_a):
-                    p_mat[i_p] = (w_haz[:, None] * (loss_i[:, None] > grid_v[None, :])).sum(axis=0) / w_haz_sum
-                precomp_p_exc[a] = p_mat
+            cdf_mat = np.empty((n_p, n_grid_v), dtype=np.float64)
+            pc_vec = np.empty(n_p, dtype=np.float64)
+            for i_p, p in enumerate(belief.particles):
+                # Audit V7: exceedance of the loss distribution (collapse as a Bernoulli atom).
+                y_i, m_i, c_i = event_loss_mixture(
+                    self.l3_eval.evaluate(hazard_cache.sa_g, apply_physical_action(p, a), fidelity=0)
+                )
+                w_i = np.tile(w_haz, 2) * m_i
+                p_exc = (w_i[:, None] * (y_i[:, None] > grid_v[None, :])).sum(axis=0) / w_haz_sum
+                # Window CDF given theta_i (theta fixed over the window; Andriotis 2021 Eq. 5, see
+                # evaluate_belief_risk), mixed over the (posterior) belief below.
+                cdf_mat[i_p] = _window_cdf_from_exceedance(p_exc, lam_v, r_disp_v)
+                pc_vec[i_p] = 1.0 - float(
+                    _window_cdf_from_exceedance(np.array([float(np.sum(w_i * c_i)) / w_haz_sum]), lam_v, r_disp_v)[0]
+                )
+            precomp_cdf[a] = cdf_mat
+            precomp_p_coll[a] = pc_vec
 
-        def _fast_risk_from_weights(a_id: int, w_vec: np.ndarray) -> tuple[float, float]:
-            """Exact (expected_total_cost, cvar_alpha) from precomputed per-particle exceedance matrix."""
+        def _fast_risk_from_weights(a_id: int, w_vec: np.ndarray) -> tuple[float, float, np.ndarray, float]:
+            """Exact (expected_total_cost, cvar_alpha, window CDF on grid_v, P(collapse in window))."""
             w_n = w_vec / max(float(w_vec.sum()), 1e-30)
-            p_exc_mix = w_n @ precomp_p_exc[a_id]
             if lam_v <= 1e-12:
-                return ACTIONS[a_id].direct_cost, 0.0
-            if r_disp_v is not None and r_disp_v > 0.0:
-                surv_w = 1.0 - np.power(1.0 + (lam_v * p_exc_mix) / float(r_disp_v), -float(r_disp_v))
-            else:
-                surv_w = 1.0 - np.exp(-lam_v * p_exc_mix)
-            cdf_w = 1.0 - surv_w
-            mean_w = float(np.trapezoid(surv_w, grid_v))
-            idx_v = int(np.searchsorted(cdf_w, self.cfg.alpha, side="left"))
-            if idx_v >= n_grid_v:
-                cvar_w = 1.0
-            else:
-                var_w = float(grid_v[idx_v])
-                cvar_w = float(min(1.0, var_w + float(np.trapezoid(surv_w[idx_v:], grid_v[idx_v:])) / (1.0 - self.cfg.alpha)))
-            return ACTIONS[a_id].direct_cost + mean_w, cvar_w
+                return ACTIONS[a_id].direct_cost, 0.0, np.ones(n_grid_v, dtype=np.float64), 0.0
+            cdf_w = np.clip(w_n @ precomp_cdf[a_id], 0.0, 1.0)
+            mean_w, _, cvar_w = _window_risk_from_cdf(cdf_w, grid_v, self.cfg.alpha)
+            p_coll_w = float(w_n @ precomp_p_coll[a_id])
+            return ACTIONS[a_id].direct_cost + mean_w, cvar_w, cdf_w, p_coll_w
 
         prior_objs = {}
         for a in follow_actions:
-            if n_p <= 64:
-                etc, cv = _fast_risk_from_weights(a, belief.weights)
-                prior_objs[a] = self._penalized_objective(etc, cv, cvar_cap)
-            else:
-                r = self.evaluate_belief_risk(belief, a, hazard_cache, precomputed_particle_losses=precomp_losses[a])
-                prior_objs[a] = self._penalized_objective(r["expected_total_cost"], r["cvar_alpha"], cvar_cap)
+            etc, cv, _, _ = _fast_risk_from_weights(a, belief.weights)
+            prior_objs[a] = self._penalized_objective(etc, cv, cvar_cap)
         best_prior_obj = min(prior_objs.values())
         best_prior_a = min(prior_objs, key=prior_objs.get)
 
@@ -510,7 +650,7 @@ class TwoTimescaleHJEPAMPC:
             q_w = q_w[order_idx]
 
         # Evaluate each node with value-keyed CRN copy + reweight-only exact Bayes update
-        node_results: list[tuple[float, float, float, float, float, float, float, float]] = []
+        node_results: list[tuple] = []
         for o_val, w_node in zip(obs_nodes, q_w):
             o_f = float(o_val)
             w_f = float(w_node)
@@ -527,19 +667,24 @@ class TwoTimescaleHJEPAMPC:
             node_best_obj = float("inf")
             node_best_cvar = 1.0
             node_best_a = best_prior_a
+            node_best_etc = 0.0
+            node_best_cdf = np.ones(n_grid_v, dtype=np.float64)
+            node_best_pcoll = 0.0
             for a in follow_actions:
-                if n_p <= 64:
-                    etc_p, cv_p = _fast_risk_from_weights(a, b_post.weights)
-                else:
-                    r_post = self.evaluate_belief_risk(b_post, a, hazard_cache, precomputed_particle_losses=precomp_losses[a])
-                    etc_p, cv_p = r_post["expected_total_cost"], r_post["cvar_alpha"]
+                etc_p, cv_p, cdf_p, pc_p = _fast_risk_from_weights(a, b_post.weights)
                 obj_post = self._penalized_objective(etc_p, cv_p, cvar_cap)
                 if obj_post < node_best_obj:
                     node_best_obj = obj_post
                     node_best_cvar = cv_p
                     node_best_a = a
+                    node_best_etc = etc_p
+                    node_best_cdf = cdf_p
+                    node_best_pcoll = pc_p
             sw = 1.0 if node_best_a != best_prior_a else 0.0
-            node_results.append((o_f, w_f, node_best_obj, node_best_cvar, sw, post_mean.damage, post_mean.eta, post_mean.alpha_pv))
+            node_results.append((
+                o_f, w_f, node_best_obj, node_best_cvar, sw, post_mean.damage, post_mean.eta, post_mean.alpha_pv,
+                node_best_etc, ACTIONS[node_best_a].direct_cost, node_best_cdf, node_best_pcoll,
+            ))
 
         # Canonical sort by observation value before accumulation => exact bit-identical sums under any node_order!
         node_results.sort(key=lambda row: row[0])
@@ -548,6 +693,19 @@ class TwoTimescaleHJEPAMPC:
         exp_post_obj = sum(row[1] * row[2] for row in node_results) * norm_scale
         exp_post_cvar = sum(row[1] * row[3] for row in node_results) * norm_scale
         switch_prob = sum(row[1] * row[4] for row in node_results) * norm_scale
+        exp_post_etc = sum(row[1] * row[8] for row in node_results) * norm_scale
+        exp_followup_cost = sum(row[1] * row[9] for row in node_results) * norm_scale
+        max_followup_cost = max((row[9] for row in node_results), default=0.0)
+        policy_pcoll = sum(row[1] * row[11] for row in node_results) * norm_scale
+
+        # Audit F5: risk of the inspect-then-act POLICY = CVaR of its unconditional window loss,
+        # F_policy(g) = sum_k q_k F_{W | o_k, a*(o_k)}(g).  E_o[CVaR(W | o)] (kept below as the
+        # diagnostic ``expected_post_cvar``) understates it because CVaR is concave on mixtures.
+        cdf_policy = np.zeros(n_grid_v, dtype=np.float64)
+        for row in node_results:
+            cdf_policy = cdf_policy + row[1] * row[10]
+        cdf_policy = np.clip(cdf_policy * norm_scale, 0.0, 1.0)
+        _, policy_var, policy_cvar = _window_risk_from_cdf(cdf_policy, grid_v, self.cfg.alpha)
 
         # Exact Bayes martingale diagnostics on (D, eta, alpha_pv)
         prior_mean = belief.mean_state()
@@ -556,17 +714,27 @@ class TwoTimescaleHJEPAMPC:
         e_post_alp = sum(row[1] * row[7] for row in node_results) * norm_scale
 
         insp_cost = ACTIONS[inspect_action_id].direct_cost
-        total_with_insp = insp_cost + exp_post_obj
+        # Policy objective: expected cost (inspection + follow-ups + window loss) under the hard cap on
+        # the policy's unconditional CVaR (audit V6 + F5).
+        policy_etc = insp_cost + exp_post_etc
+        total_with_insp = self._penalized_objective(policy_etc, policy_cvar, cvar_cap)
         net_voi = best_prior_obj - total_with_insp
-        # A33: Report SIGNED gross VoI (convex risk-sensitive J is nonlinear in belief, so negative gross VoI is possible!)
-        gross_voi = best_prior_obj - exp_post_obj
+        # A33: Report SIGNED gross VoI (risk-constrained J is nonlinear in belief, so negative gross VoI is possible!)
+        gross_voi = best_prior_obj - self._penalized_objective(exp_post_etc, policy_cvar, cvar_cap)
 
         return {
             "gross_voi": float(gross_voi),
             "negative_gross_voi": bool(gross_voi < -1e-9),
             "net_voi": float(net_voi),
             "expected_objective_with_inspection": float(total_with_insp),
+            "expected_total_cost_with_inspection": float(policy_etc),
+            "expected_followup_cost": float(exp_followup_cost),
+            "max_followup_cost": float(max_followup_cost),
+            "policy_cvar": float(policy_cvar),
+            "policy_var": float(policy_var),
+            "policy_prob_collapse": float(policy_pcoll),
             "expected_post_cvar": float(exp_post_cvar),
+            "expected_post_objective": float(exp_post_obj),
             "decision_switch_prob": float(switch_prob),
             "prior_best_action": ACTIONS[best_prior_a].name,
             "obs_mode": obs_mode,
@@ -598,6 +766,7 @@ class TwoTimescaleHJEPAMPC:
             r = self.evaluate_belief_risk(belief, a, meso_hazard_cache)
             obj = self._penalized_objective(r["expected_total_cost"], r["cvar_alpha"], cap)
             r["objective"] = obj
+            r["feasible"] = bool(r["cvar_alpha"] <= cap)
             table[ACTIONS[a].name] = r
             if obj < best_obj:
                 best_obj = obj
@@ -610,7 +779,14 @@ class TwoTimescaleHJEPAMPC:
             name = ACTIONS[insp_id].name
             table[name] = {
                 "direct_cost": ACTIONS[insp_id].direct_cost,
-                "cvar_alpha": voi_res["expected_post_cvar"],
+                "expected_followup_cost": voi_res["expected_followup_cost"],
+                "max_followup_cost": voi_res["max_followup_cost"],
+                "expected_total_cost": voi_res["expected_total_cost_with_inspection"],
+                # Audit F5: unconditional CVaR of the inspect-then-act policy (not E_o[CVaR]).
+                "cvar_alpha": voi_res["policy_cvar"],
+                "expected_post_cvar": voi_res["expected_post_cvar"],
+                "prob_collapse": voi_res["policy_prob_collapse"],
+                "feasible": bool(voi_res["policy_cvar"] <= cap),
                 "objective": voi_res["expected_objective_with_inspection"],
                 "gross_voi": voi_res["gross_voi"],
                 "net_voi": voi_res["net_voi"],
@@ -667,8 +843,17 @@ class TwoTimescaleHJEPAMPC:
         max_emergency_budget: float = 0.08,
         cvar_cap_per_site: float = 0.12,
         seed: int = 0,
+        budget_mode: str = "expected",
     ) -> dict:
-        """Decentralized portfolio action allocation via Lagrangian dual coordination (DDMAC pattern)."""
+        """Portfolio action allocation by an exact multiple-choice knapsack DP.
+
+        Audit F6: the gain of an inspection option includes its follow-up actions, so its budget
+        cost must too.  ``budget_mode="expected"`` charges inspection + expected follow-up direct
+        cost (budget met in expectation); ``"worst_case"`` charges inspection + the most expensive
+        follow-up the policy can select (budget met on every outcome, a hard budget).
+        """
+        if budget_mode not in ("expected", "worst_case"):
+            raise ValueError(f"budget_mode must be 'expected' or 'worst_case', got {budget_mode!r}")
         site_plans = []
         for idx, (site, bel) in enumerate(zip(sites, site_beliefs)):
             cache = HazardScenarioCache.from_l0_l2(
@@ -685,58 +870,41 @@ class TwoTimescaleHJEPAMPC:
             noop_obj = plan["candidates"]["noop"]["objective"] * site.importance_weight
             gains = []
             for act_id, spec in ACTIONS.items():
-                cand_obj = plan["candidates"][spec.name]["objective"] * site.importance_weight
-                gains.append((act_id, spec.direct_cost, noop_obj - cand_obj, plan["candidates"][spec.name]["cvar_alpha"]))
+                row = plan["candidates"][spec.name]
+                cand_obj = row["objective"] * site.importance_weight
+                gains.append((act_id, budgeted_action_cost(row, act_id, budget_mode), noop_obj - cand_obj, row["cvar_alpha"]))
             site_plans.append({"site": site.name, "gains": gains, "noop_cvar": plan["candidates"]["noop"]["cvar_alpha"]})
 
         # A36: Exact Multiple-Choice Knapsack Dynamic Programming (globally optimal on 0.001 cost grid!)
-        # Replaces oscillating constant-step dual ascent + greedy repair with exact DP + dual shadow price.
         unit = 0.001
-        B_units = max(0, int(math.floor(max_emergency_budget / unit + 1e-9)))
+        chosen, dp_last, B_units = solve_mckp(
+            [[(a, c, g) for a, c, g, _ in sp["gains"]] for sp in site_plans], max_emergency_budget, unit=unit
+        )
         n_s = len(sites)
-        NEG_INF = -1e18
-        dp = np.full((n_s + 1, B_units + 1), NEG_INF, dtype=np.float64)
-        choice_dp = np.zeros((n_s, B_units + 1), dtype=int)
-        dp[0, :] = 0.0
-
-        for s_i, sp in enumerate(site_plans):
-            for act_id, cost, net_gain, _ in sp["gains"]:
-                c_u = int(round(cost / unit))
-                if c_u > B_units:
-                    continue
-                cand = dp[s_i, : B_units + 1 - c_u] + net_gain
-                target_slice = dp[s_i + 1, c_u:]
-                better = cand > target_slice
-                dp[s_i + 1, c_u:] = np.where(better, cand, target_slice)
-                choice_dp[s_i, c_u:] = np.where(better, act_id, choice_dp[s_i, c_u:])
-
-        best_b = int(np.argmax(dp[n_s]))
-        chosen = [0] * n_s
-        rem_b = best_b
-        for s_i in range(n_s - 1, -1, -1):
-            a_opt = int(choice_dp[s_i, rem_b])
-            chosen[s_i] = a_opt
-            rem_b -= int(round(ACTIONS[a_opt].direct_cost / unit))
 
         # Shadow dual multiplier lambda = marginal value of budget at optimum (finite difference on DP table)
         if B_units >= 2:
-            lam_dual = float(max(0.0, (dp[n_s, B_units] - dp[n_s, max(0, B_units - 2)]) / (2.0 * unit)))
+            lam_dual = float(max(0.0, (dp_last[B_units] - dp_last[max(0, B_units - 2)]) / (2.0 * unit)))
         else:
             lam_dual = 0.0
 
         allocations = []
         spend = 0.0
+        direct_spend = 0.0
         total_gain = 0.0
         for s_i, (site, act_id) in enumerate(zip(sites, chosen)):
             c_after = next(cv for a, _, _, cv in site_plans[s_i]["gains"] if a == act_id)
             g_after = next(g for a, _, g, _ in site_plans[s_i]["gains"] if a == act_id)
-            spend += ACTIONS[act_id].direct_cost
+            b_cost = next(c for a, c, _, _ in site_plans[s_i]["gains"] if a == act_id)
+            spend += b_cost
+            direct_spend += ACTIONS[act_id].direct_cost
             total_gain += g_after
             allocations.append(
                 {
                     "site": site.name,
                     "action": ACTIONS[act_id].name,
-                    "cost": ACTIONS[act_id].direct_cost,
+                    "cost": b_cost,
+                    "direct_cost": ACTIONS[act_id].direct_cost,
                     "noop_cvar": site_plans[s_i]["noop_cvar"],
                     "post_action_cvar": c_after,
                 }
@@ -744,8 +912,65 @@ class TwoTimescaleHJEPAMPC:
         return {
             "total_budget": max_emergency_budget,
             "total_spend": spend,
+            "direct_spend": direct_spend,
+            "budget_mode": budget_mode,
             "dual_multiplier": lam_dual,
             "optimal_total_gain": float(total_gain),
             "solver": "exact_mckp_dp",
             "allocations": allocations,
         }
+
+
+def budgeted_action_cost(candidate_row: dict, action_id: int, budget_mode: str = "expected") -> float:
+    """Audit F6: budget cost of a planner option, counting the same actions its gain counts.
+
+    Direct actions cost their ``direct_cost``.  An inspect-then-act option costs the inspection plus
+    its follow-ups: expected follow-up cost (``"expected"``) or the most expensive follow-up
+    (``"worst_case"``, so the budget holds on every observation outcome).
+    """
+    base = float(ACTIONS[action_id].direct_cost)
+    if budget_mode == "worst_case":
+        return base + float(candidate_row.get("max_followup_cost", 0.0))
+    return base + float(candidate_row.get("expected_followup_cost", 0.0))
+
+
+def solve_mckp(
+    site_options: list[list[tuple[int, float, float]]],
+    budget: float,
+    unit: float = 0.001,
+) -> tuple[list[int], np.ndarray, int]:
+    """Exact multiple-choice knapsack: one option ``(action_id, cost, gain)`` per site, total cost <= budget.
+
+    Costs are rounded UP to the ``unit`` grid so that a feasible grid solution is feasible in real
+    costs.  Returns ``(chosen action ids, best value per budget level, budget in units)``.
+    """
+    B_units = max(0, int(math.floor(budget / unit + 1e-9)))
+    n_s = len(site_options)
+    NEG_INF = -1e18
+    dp = np.full((n_s + 1, B_units + 1), NEG_INF, dtype=np.float64)
+    choice_dp = np.zeros((n_s, B_units + 1), dtype=int)
+    cost_units: list[dict[int, int]] = []
+    dp[0, :] = 0.0
+
+    for s_i, opts in enumerate(site_options):
+        cu_site: dict[int, int] = {}
+        for act_id, cost, net_gain in opts:
+            c_u = max(0, int(math.ceil(float(cost) / unit - 1e-9)))
+            cu_site[int(act_id)] = c_u
+            if c_u > B_units:
+                continue
+            cand = dp[s_i, : B_units + 1 - c_u] + net_gain
+            target_slice = dp[s_i + 1, c_u:]
+            better = cand > target_slice
+            dp[s_i + 1, c_u:] = np.where(better, cand, target_slice)
+            choice_dp[s_i, c_u:] = np.where(better, int(act_id), choice_dp[s_i, c_u:])
+        cost_units.append(cu_site)
+
+    best_b = int(np.argmax(dp[n_s]))
+    chosen = [0] * n_s
+    rem_b = best_b
+    for s_i in range(n_s - 1, -1, -1):
+        a_opt = int(choice_dp[s_i, rem_b])
+        chosen[s_i] = a_opt
+        rem_b -= cost_units[s_i][a_opt]
+    return chosen, dp[n_s].copy(), B_units

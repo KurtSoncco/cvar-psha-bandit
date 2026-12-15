@@ -55,10 +55,14 @@ class TestSeisGNOAndAuditedGates(unittest.TestCase):
 
     def test_g16_exact_elastic_slope_and_amplitude(self) -> None:
         torch.manual_seed(0)
-        model = SeisGNO(SeisGNOConfig())
+        # Audit V11: evaluated in float64.  In float32 (eps 1.2e-7) the 200-step response at 1e-6 g
+        # carries relative rounding ~1e-5, so the 10-story slope came out 1 - 2.3e-5 and
+        # |u_raw - u_lin| = 5.1e-10, failing these tolerances for numerical, not model, reasons.
+        # In float64 the slope is 1 to 2e-16 and u_raw == u_lin, so the original tolerances are kept.
+        model = SeisGNO(SeisGNOConfig()).double()
         model.eval()
         ag = generate_synthetic_ground_motions(1, duration_s=4.0, dt=0.02, pga_range_g=(0.5, 0.5), seed=7)
-        ag_t = torch.tensor(ag, dtype=torch.float32)
+        ag_t = torch.tensor(ag, dtype=torch.float64)
 
         for ns in (3, 6, 10):
             g = build_rc_frame_graph(n_stories=ns, n_bays=2, span_m=6.0)

@@ -91,8 +91,11 @@ def run_jepa_cvar(
     baseline = 0.0
     r_max = 1e-8
     lam = 0.0
+    # `true_cvar` is kept only for ablations; benchmark drivers must not pass the
+    # ground truth (audit V3). Without it the target is the running estimate.
     target = true_cvar if true_cvar is not None else 0.0
     has_target = true_cvar is not None
+    lo_b, hi_b = env.spec.prior_bounds
 
     mean_history = []
 
@@ -113,37 +116,54 @@ def run_jepa_cvar(
         mean_total = mu_m + Ww @ z_c + bw
         mean_history.append(mean_total.copy())
 
-        eps = env.rng.standard_normal(theta_dim)
-        theta = env._clip_theta((mean_total + std_frac * prior_scales * eps)[None, :])[0]
+        # theta ~ N(mean_total, diag(std^2)) restricted to the prior support
+        # (exact truncated draw + truncated density + truncated score). The old
+        # code clipped the draw onto the bounds and used the untruncated pdf and
+        # score (audit V2). Once a step moved the mean outside the box, every
+        # clipped draw had (theta - mean) of one sign and growing with the
+        # distance, so any negative advantage pushed the mean further out:
+        # geometric divergence to +-inf and NaN (audit V16, rep 1 of
+        # config_continuous.yaml, from step ~83). The truncated score has
+        # E_q[score] = 0 and stays O(1/std) however far the mean is.
+        q_dist = GaussianProposal(mean_total, np.diag(cov_diag))
+        theta = q_dist.sample_truncated(env.rng, 1, lo_b, hi_b)[0]
 
         y = float(env.sample_y(theta[None, :])[0])
         prior_pdf = float(env.prior.pdf(theta[None, :])[0])
-        # q(theta) = N(theta; mean_total, diag(std^2)) -- closed form, exact
-        # (no marginalization needed: theta is a single Gaussian draw).
-        log_q = -0.5 * np.sum(((theta - mean_total) ** 2) / cov_diag) - 0.5 * np.sum(
-            np.log(2 * np.pi * cov_diag)
-        )
-        q_pdf = max(float(np.exp(log_q)), 1e-300)
+        q_pdf = max(float(q_dist.pdf_truncated(theta[None, :], lo_b, hi_b)[0]), 1e-300)
         iw = importance_weight(prior_pdf, q_pdf)
+        cvar_prev = tracker.current_cvar()
         tracker.update(y, iw)
 
         r = tail_reward(y, iw, v95)
         r_max = max(r_max, abs(r), 1e-8)
         r_scaled = r / r_max
 
+        # Dual CVaR-drift term (audit V3 / L4 F12). The target is the method's
+        # own running estimate (never the ground truth). The penalty applied to
+        # this action is the change in drift |c_hat - target| that this action's
+        # sample causes, measured against the pre-update target. The old
+        # penalty |c_hat_t - target| was dominated by history that the action
+        # cannot affect: zero expected policy gradient, only extra noise. Its
+        # action-dependent part is exactly this increment.
         cvar_hat = tracker.current_cvar()
+        soft_penalty = 0.0
         if np.isfinite(cvar_hat):
+            target_prev = target
             if not has_target:
                 target = cvar_hat if target == 0.0 else (1 - target_ema) * target + target_ema * cvar_hat
             violation = abs(cvar_hat - target) - cvar_tol * max(abs(target), 1e-6)
             lam = max(0.0, lam + dual_lr * violation)
-        soft_penalty = abs(cvar_hat - target) / max(abs(target), 1e-6) if np.isfinite(cvar_hat) and target != 0.0 else 0.0
+            if np.isfinite(cvar_prev) and target_prev != 0.0:
+                soft_penalty = (abs(cvar_hat - target_prev) - abs(cvar_prev - target_prev)) / max(
+                    abs(target_prev), 1e-6
+                )
 
         advantage = (r_scaled - lam * soft_penalty) - baseline
         baseline = (1 - baseline_alpha) * baseline + baseline_alpha * r_scaled
 
-        # Gaussian score function w.r.t. mean_total.
-        score = (theta - mean_total) / cov_diag  # (theta_dim,)
+        # Score of the truncated Gaussian w.r.t. mean_total.
+        score = q_dist.mean_score_truncated(theta[None, :], lo_b, hi_b)[0]  # (theta_dim,)
         mu_m = mu_m + lr_scale * manager_lr * advantage * score
         Ww = Ww + lr_scale * worker_lr * advantage * np.outer(score, z_c)
         bw = bw + lr_scale * worker_lr * advantage * score

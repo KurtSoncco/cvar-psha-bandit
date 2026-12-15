@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 
+from cvar_psha.core.estimators import reestimate_at_level, replication_error
 from cvar_psha.core.metrics import kl_divergence, tv_distance
 from cvar_psha.experiment.io import (
     last_metric_mean,
@@ -93,7 +94,7 @@ def run_spatial(cfg: dict, config_path: Path | None = None) -> dict:
                 cvar_tol=float(cpo_cfg.get("cvar_tol", 0.15)),
                 target_ema=float(cpo_cfg.get("target_ema", 0.05)),
                 eval_every=eval_every,
-                true_cvar=gt.cvar,
+                # No true_cvar: the method must not see the ground truth (audit V3).
             )
         )
 
@@ -121,6 +122,13 @@ def run_spatial(cfg: dict, config_path: Path | None = None) -> dict:
                 q_star=gt.q_star,
             )
         )
+
+    # Audit L4 F4/F5: CVaR at a VaR estimated from each method's weighted
+    # sample (Hong 2014), not the tail mean at the oracle gt.v95.
+    alpha = float(gt.percentile)
+    for runs in method_runs.values():
+        for r in runs:
+            r.metrics = reestimate_at_level(r.metrics, alpha)
 
     out_dir = resolve_out_dir(cfg, config_path)
 
@@ -165,6 +173,10 @@ def run_spatial(cfg: dict, config_path: Path | None = None) -> dict:
         "top_q_star": [float(gt.q_star[i]) for i in gt.top_path_indices],
         "final_policy_top": {},
         "distance_to_qstar": {},
+        "cvar_error_vs_truth": {
+            name: replication_error([r.metrics["cvar"][-1] for r in runs], gt.cvar)
+            for name, runs in method_runs.items()
+        },
     }
     top20 = [int(i) for i in np.argsort(gt.q_star)[::-1][:20]]
     print("\nFinal results (mean over replications):")

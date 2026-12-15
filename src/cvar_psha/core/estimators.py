@@ -33,13 +33,97 @@ def ess(weights: np.ndarray) -> float:
     return float((s * s) / np.square(w).sum())
 
 
+def weighted_var_cvar(
+    y: np.ndarray, w: np.ndarray, alpha: float
+) -> tuple[float, float, float]:
+    """IS estimate of (VaR_alpha, CVaR_alpha) from a weighted sample, plus its MCSE^2.
+
+    Hong 2014 IS estimators (".../2014 - Hong - Monte Carlo Methods for
+    Value-at-Risk and Conditional Value-at-Risk A Review.md#L153-L159"), with
+    self-normalisation (1/n -> 1/sum w, as in core/scoring.py):
+        v = inf{x : sum_{y_i <= x} w_i / sum w >= alpha}
+        c = v + sum w_i (y_i - v)^+ / ((1 - alpha) sum w)
+    MCSE^2: Vehtari et al. PSIS Eq. 5 (".../2015 - Vehtari - Pareto Smoothed
+    Importance Sampling.md#L63") applied to the CVaR influence function
+    h_i = v + (y_i - v)^+ / (1 - alpha) (Hong 2014 Thm 2.2, #L173).
+    """
+    y = np.asarray(y, dtype=float)
+    w = np.asarray(w, dtype=float)
+    w_sum = float(w.sum())
+    if y.size == 0 or not np.isfinite(w_sum) or w_sum <= 0.0:
+        return float("nan"), float("nan"), float("nan")
+    order = np.argsort(y, kind="stable")
+    cum = np.cumsum(w[order]) / w_sum
+    j = int(min(np.searchsorted(cum, alpha * (1.0 - 1e-12), side="left"), y.size - 1))
+    v = float(y[order][j])
+    excess = np.maximum(y - v, 0.0)
+    c = v + float(np.sum(w * excess)) / ((1.0 - alpha) * w_sum)
+    h = v + excess / (1.0 - alpha)
+    w_n = w / w_sum
+    mcse2 = float(np.sum(w_n**2 * (h - c) ** 2))
+    return v, c, mcse2
+
+
+def reestimate_at_level(metrics: dict[str, np.ndarray], alpha: float) -> dict[str, np.ndarray]:
+    """Recompute a tracker's checkpoint metrics with VaR estimated from the
+    weighted sample at level `alpha` (no oracle threshold); see weighted_var_cvar.
+
+    Returns a new dict: "cvar" (RU/Hong CVaR at estimated VaR), "var" (VaR
+    estimate), "variance" (MCSE^2 of the CVaR estimate); the tracker's
+    fixed-threshold tail mean and its MCSE^2 are kept as "tail_mean_at_v" and
+    "variance_tail_mean_at_v".
+    """
+    y = np.asarray(metrics["samples_y"], dtype=float)
+    w = np.asarray(metrics["samples_w"], dtype=float)
+    budgets = np.asarray(metrics["budget"], dtype=int)
+    v_out, c_out, s_out = [], [], []
+    for b in budgets:
+        v, c, s = weighted_var_cvar(y[:b], w[:b], alpha)
+        v_out.append(v)
+        c_out.append(c)
+        s_out.append(s)
+    out = dict(metrics)
+    out["tail_mean_at_v"] = np.asarray(metrics["cvar"], dtype=float)
+    out["variance_tail_mean_at_v"] = np.asarray(metrics["variance"], dtype=float)
+    out["cvar"] = np.asarray(c_out, dtype=float)
+    out["var"] = np.asarray(v_out, dtype=float)
+    out["variance"] = np.asarray(s_out, dtype=float)
+    out["alpha"] = np.asarray(alpha, dtype=float)
+    return out
+
+
+def replication_error(final_estimates: np.ndarray | list[float], truth: float) -> dict[str, float]:
+    """Across-replication error of final estimates against a known truth:
+    mean, bias, relative bias, replication variance, RMSE."""
+    x = np.asarray(final_estimates, dtype=float)
+    x = x[np.isfinite(x)]
+    if x.size == 0:
+        nan = float("nan")
+        return {"mean": nan, "bias": nan, "rel_bias": nan, "rep_var": nan, "rmse": nan, "n": 0}
+    return {
+        "mean": float(x.mean()),
+        "bias": float(x.mean() - truth),
+        "rel_bias": float((x.mean() - truth) / truth),
+        "rep_var": float(x.var(ddof=1)) if x.size > 1 else float("nan"),
+        "rmse": float(np.sqrt(np.mean((x - truth) ** 2))),
+        "n": int(x.size),
+    }
+
+
 @dataclass
 class OnlineCVaRTracker:
-    """Track IS-weighted CVaR (mean of Y | Y > v95 with likelihood ratios).
+    """Track an IS-weighted tail mean at a fixed threshold v (`v95`).
 
-    Uses self-normalized importance sampling on exceedances:
-        CVaR ≈ sum(W_t * Y_t * 1_tail) / sum(W_t * 1_tail)
-    and reports rolling sample variance of the running CVaR trajectory.
+    Running estimate (used online by adaptive methods):
+        sum(W_t * Y_t * 1{Y_t > v}) / sum(W_t * 1{Y_t > v})
+    This equals CVaR only when v is the true VaR. To estimate CVaR without
+    an oracle VaR, use `reestimate_at_level(tracker.finalize(), alpha)`, which
+    estimates VaR from the weighted sample (Hong 2014).
+
+    "variance" is the SNIS Monte Carlo variance (MCSE^2, Vehtari et al. PSIS
+    Eq. 5) of the reported estimate. It used to be the sample variance of the
+    last >= 200 running estimates, which are nested and almost identical, so
+    that number badly understated the estimator variance (audit L4 F4).
     """
 
     v95: float
@@ -52,20 +136,19 @@ class OnlineCVaRTracker:
     _sum_wy: float = 0.0
     _sum_w: float = 0.0
     _all_w: list[float] = field(default_factory=list)
-    _history: list[float] = field(default_factory=list)
+    _all_y: list[float] = field(default_factory=list)
     _n: int = 0
 
     def update(self, y: float, w: float) -> None:
         self._n += 1
         self._all_w.append(w)
+        self._all_y.append(y)
         if y > self.v95:
             self._sum_wy += w * y
             self._sum_w += w
 
-        estimate = self.current_cvar()
-        self._history.append(estimate)
-
         if self._n % self.eval_every == 0:
+            estimate = self.current_cvar()
             self.budgets.append(self._n)
             self.cvar_estimates.append(estimate)
             self.rolling_vars.append(self._rolling_variance())
@@ -77,12 +160,17 @@ class OnlineCVaRTracker:
         return self._sum_wy / self._sum_w
 
     def _rolling_variance(self) -> float:
-        hist = np.asarray(self._history, dtype=float)
-        hist = hist[np.isfinite(hist)]
-        if hist.size < 2:
+        """MCSE^2 of the fixed-threshold SNIS tail mean (Vehtari Eq. 5 with
+        h = y on the exceedance set, normalised tail weights)."""
+        y = np.asarray(self._all_y, dtype=float)
+        w = np.asarray(self._all_w, dtype=float)
+        tail = y > self.v95
+        w_t = w[tail]
+        s = float(w_t.sum())
+        if w_t.size < 2 or s <= 0.0:
             return float("nan")
-        window = hist[-min(len(hist), max(self.eval_every, 50)) :]
-        return float(np.var(window, ddof=1)) if window.size >= 2 else float("nan")
+        c = float(np.sum(w_t * y[tail]) / s)
+        return float(np.sum((w_t / s) ** 2 * (y[tail] - c) ** 2))
 
     def finalize(self) -> dict[str, np.ndarray]:
         if self._n > 0 and (not self.budgets or self.budgets[-1] != self._n):
@@ -95,4 +183,8 @@ class OnlineCVaRTracker:
             "cvar": np.asarray(self.cvar_estimates, dtype=float),
             "variance": np.asarray(self.rolling_vars, dtype=float),
             "ess": np.asarray(self.ess_values, dtype=float),
+            # Raw weighted sample, so VaR/CVaR can be re-estimated at a level
+            # alpha without an oracle threshold (reestimate_at_level).
+            "samples_y": np.asarray(self._all_y, dtype=float),
+            "samples_w": np.asarray(self._all_w, dtype=float),
         }

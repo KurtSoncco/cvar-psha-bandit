@@ -58,20 +58,25 @@ def _gpd_fit_zhang_stephens(exceedances: np.ndarray, min_grid_pts: int = 30) -> 
         return 0.0, max(float(np.mean(x)), 1e-12)
     theta = theta[valid]
 
-    # Profile log-likelihood l(theta) = -n * (log(-k(theta)/theta) + k(theta) + 1)
-    # where k(theta) = -mean(log(1 - theta * x))
+    # GPD in Vehtari's convention (k > 0 = heavy tail), Vehtari et al. PSIS Eq. 4
+    # (".../2015 - Vehtari - Pareto Smoothed Importance Sampling.md#L47"):
+    # with theta = -k/sigma, 1 + k*x/sigma = 1 - theta*x, and the profile MLE is
+    #   k(theta) = +mean(log(1 - theta*x)),  sigma(theta) = -k(theta)/theta > 0,
+    #   l(theta) = -n * (log sigma(theta) + k(theta) + 1)
+    # (same signs as ArviZ/loo `gpdfit`). The previous code negated k, which made
+    # sigma < 0 (clamped to 1e-12) and k_hat <= 0.34 for every input.
     log1m = np.log(1.0 - theta[:, None] * x[None, :])          # (G, n)
-    k_grid = -np.mean(log1m, axis=1)                           # (G,)
+    k_grid = np.mean(log1m, axis=1)                            # (G,)
     # Handle theta -> 0 smoothly: -k/theta -> mean(x)
     sigma_grid = np.where(np.abs(theta) > 1e-12, -k_grid / theta, float(np.mean(x)))
-    sigma_grid = np.maximum(sigma_grid, 1e-12)
+    sigma_grid = np.maximum(sigma_grid, 1e-300)
     prof_ll = -n * (np.log(sigma_grid) + k_grid + 1.0)
     # Posterior weights over grid
     w_post = np.exp(prof_ll - np.max(prof_ll))
     w_post /= np.sum(w_post)
     theta_hat = float(np.sum(w_post * theta))
 
-    k_raw = float(-np.mean(np.log(np.maximum(1.0 - theta_hat * x, 1e-12))))
+    k_raw = float(np.mean(np.log(np.maximum(1.0 - theta_hat * x, 1e-300))))
     sigma_hat = float(-k_raw / theta_hat) if abs(theta_hat) > 1e-12 else float(np.mean(x))
     # Vehtari et al. (2024) small-sample shrinkage toward 0.5 with prior weight 10
     k_hat = (n * k_raw + 10.0 * 0.5) / (n + 10.0)
@@ -129,11 +134,13 @@ def psis_smooth(
     )
     smoothed_tail = np.minimum(u + smoothed_exceedances, w.max())
     w[tail_idx] = smoothed_tail
+    # Vehtari et al. PSIS: warn if k_hat > min(1 - 1/log10(S), 0.7) (Vehtari...md#L61).
+    k_threshold = min(1.0 - 1.0 / math.log10(s), 0.7)
     return PSISResult(
         weights=w,
         k_hat=float(k_zs),
         n_tail=m,
-        reliable=bool(k_zs < 0.7 and bound_ok),
+        reliable=bool(k_zs < k_threshold and bound_ok),
         k_hat_mle=k_mle,
         max_over_mean_w=max_over_mean,
         analytic_bound_ok=bound_ok,

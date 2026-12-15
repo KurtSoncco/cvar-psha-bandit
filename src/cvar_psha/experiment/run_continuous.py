@@ -8,6 +8,7 @@ import numpy as np
 
 from cvar_psha.continuous_env import GaussianProposal
 from cvar_psha.continuous_ground_truth import compute_continuous_ground_truth, policy_grid_mass
+from cvar_psha.core.estimators import reestimate_at_level, replication_error
 from cvar_psha.core.metrics import kl_divergence, ks_statistic, tv_distance
 from cvar_psha.experiment.io import (
     continuous_env_from_config,
@@ -114,7 +115,7 @@ def run_continuous(cfg: dict, config_path: Path | None = None) -> dict:
                 std_start=float(jepa_cfg.get("std_start", 0.9)),
                 std_end=float(jepa_cfg.get("std_end", 0.35)),
                 jepa_train_every=int(jepa_cfg.get("jepa_train_every", 16)),
-                true_cvar=gt.cvar,
+                # No true_cvar: the method must not see the ground truth (audit V3).
                 eval_every=eval_every,
                 seed=rep,
             )
@@ -183,6 +184,14 @@ def run_continuous(cfg: dict, config_path: Path | None = None) -> dict:
             )
         )
 
+    # Audit L4 F4/F5: CVaR at a VaR estimated from each method's weighted sample
+    # (Hong 2014), not the tail mean at the oracle gt.v95. The level is the one
+    # that defines gt.v95: nu * P(Y > v) = target_rate.
+    alpha = 1.0 - gt.target_rate / env_gt.spec.nu
+    for runs in method_runs.values():
+        for r in runs:
+            r.metrics = reestimate_at_level(r.metrics, alpha)
+
     out_dir = resolve_out_dir(cfg, config_path)
     cvar_path, ess_path = plot_analysis_comparisons(method_runs, gt.cvar, out_dir)
     print(f"\nSaved analysis plot: {cvar_path}")
@@ -197,7 +206,21 @@ def run_continuous(cfg: dict, config_path: Path | None = None) -> dict:
         "mean_theta_q_star": mean_star.tolist(),
         "distance_to_targets": {},
         "final_theta_mean": {},
+        "alpha": alpha,
+        "cvar_error_vs_truth": {},
+        "var_error_vs_truth": {},
     }
+    print(f"\nError vs ground truth over {n_reps} replications (alpha={alpha:.4f}):")
+    for name, runs in method_runs.items():
+        ce = replication_error([r.metrics["cvar"][-1] for r in runs], gt.cvar)
+        ve = replication_error([r.metrics["var"][-1] for r in runs], gt.v95)
+        summary["cvar_error_vs_truth"][name] = ce
+        summary["var_error_vs_truth"][name] = ve
+        print(
+            f"  {name:26s}  CVaR={ce['mean']:.4f}  bias={100 * ce['rel_bias']:+.1f}%  "
+            f"RMSE={ce['rmse']:.4f}  rep_sd={np.sqrt(ce['rep_var']):.4f}  |  "
+            f"VaR={ve['mean']:.4f}  bias={100 * ve['rel_bias']:+.1f}%"
+        )
 
     method_means: dict[str, np.ndarray] = {}
     print("\nFinal results (mean over replications):")

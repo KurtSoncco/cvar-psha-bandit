@@ -200,6 +200,152 @@ class GaussianProposal:
     def pdf(self, theta: np.ndarray) -> np.ndarray:
         return np.exp(self.logpdf(theta))
 
+    # --- restriction to a box support -------------------------------------
+    # Importance sampling needs the exact density of the law the draws come
+    # from (Hong 2014 ".../2014 - Hong - Monte Carlo Methods for VaR and CVaR
+    # A Review.md#L147-L149": l = dF/dG). Clipping a Gaussian draw onto the
+    # prior box creates boundary atoms that the Gaussian pdf does not describe,
+    # so proposals are instead *restricted* to the box: q_B(x) = q(x) 1{x in B} / Z,
+    # Z = P_q(B).
+
+    def _bounded_dims(self, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
+        lo = np.asarray(lo, dtype=float)
+        hi = np.asarray(hi, dtype=float)
+        return np.where(np.isfinite(lo) | np.isfinite(hi))[0]
+
+    def _is_diag(self, idx: np.ndarray | None = None) -> bool:
+        c = self.cov if idx is None else self.cov[np.ix_(idx, idx)]
+        off = c - np.diag(np.diag(c))
+        return bool(np.all(np.abs(off) <= 1e-14 * np.sqrt(np.outer(np.diag(c), np.diag(c))) + 1e-300))
+
+    def log_support_mass(self, lo: np.ndarray, hi: np.ndarray) -> float:
+        """log P_q(lo <= theta <= hi) (deterministic; cached per box)."""
+        key = (tuple(np.asarray(lo, dtype=float)), tuple(np.asarray(hi, dtype=float)))
+        cache = self.__dict__.setdefault("_logZ_cache", {})
+        if key in cache:
+            return cache[key]
+        lo = np.asarray(lo, dtype=float)
+        hi = np.asarray(hi, dtype=float)
+        idx = self._bounded_dims(lo, hi)
+        if idx.size == 0:
+            out = 0.0
+        elif idx.size == 1 or self._is_diag(idx):
+            sd = np.sqrt(np.diag(self.cov)[idx])
+            a = (lo[idx] - self.mean[idx]) / sd
+            b = (hi[idx] - self.mean[idx]) / sd
+            out = float(np.sum(_log_normal_interval(a, b)))
+        elif idx.size == 2:
+            out = float(np.log(max(self._box_mass_2d(lo[idx], hi[idx], idx), 1e-300)))
+        else:  # pragma: no cover - not used by the 4-D Houng model (2 bounded dims)
+            sub = stats.multivariate_normal(self.mean[idx], self.cov[np.ix_(idx, idx)])
+            out = float(np.log(max(sub.cdf(hi[idx], lower_limit=lo[idx]), 1e-300)))
+        cache[key] = out
+        return out
+
+    def _box_mass_2d(self, lo: np.ndarray, hi: np.ndarray, idx: np.ndarray) -> float:
+        """P(lo <= (x0,x1) <= hi) for a correlated bivariate normal by 1-D quadrature
+        over x0 of phi(x0) * P(x1 in [lo1,hi1] | x0)."""
+        from scipy import integrate
+
+        m0, m1 = self.mean[idx]
+        c = self.cov[np.ix_(idx, idx)]
+        s0, s1 = np.sqrt(c[0, 0]), np.sqrt(c[1, 1])
+        rho = c[0, 1] / (s0 * s1)
+        s1c = s1 * np.sqrt(max(1.0 - rho**2, 1e-300))
+
+        def integrand(x0: float) -> float:
+            m1c = m1 + rho * s1 / s0 * (x0 - m0)
+            p1 = stats.norm.cdf((hi[1] - m1c) / s1c) - stats.norm.cdf((lo[1] - m1c) / s1c)
+            return stats.norm.pdf(x0, m0, s0) * p1
+
+        a0 = max(lo[0], m0 - 12 * s0)
+        b0 = min(hi[0], m0 + 12 * s0)
+        if b0 <= a0:
+            return 0.0
+        val, _err = integrate.quad(integrand, a0, b0, epsabs=1e-13, epsrel=1e-10, limit=200)
+        return float(val)
+
+    def sample_truncated(
+        self, rng: np.random.Generator, n: int, lo: np.ndarray, hi: np.ndarray
+    ) -> np.ndarray:
+        """Exact draws from q restricted to the box [lo, hi]."""
+        lo = np.asarray(lo, dtype=float)
+        hi = np.asarray(hi, dtype=float)
+        if self._is_diag():
+            sd = np.sqrt(np.diag(self.cov))
+            out = np.empty((n, self.dim))
+            for d in range(self.dim):
+                if np.isfinite(lo[d]) or np.isfinite(hi[d]):
+                    a = (lo[d] - self.mean[d]) / sd[d]
+                    b = (hi[d] - self.mean[d]) / sd[d]
+                    out[:, d] = stats.truncnorm.rvs(
+                        a, b, loc=self.mean[d], scale=sd[d], size=n, random_state=rng
+                    )
+                else:
+                    out[:, d] = rng.normal(self.mean[d], sd[d], size=n)
+            return out
+        # Correlated: rejection from the Gaussian (exact; acceptance rate Z).
+        z = float(np.exp(self.log_support_mass(lo, hi)))
+        if z < 1e-4:
+            raise RuntimeError(
+                f"Gaussian proposal puts only {z:.2e} of its mass on the prior support; "
+                "rejection sampling of the restricted proposal is impractical."
+            )
+        out = np.empty((0, self.dim))
+        while out.shape[0] < n:
+            need = n - out.shape[0]
+            draw = self.sample(rng, n=int(np.ceil(1.2 * need / z)) + 8)
+            ok = np.all((draw >= lo[None, :]) & (draw <= hi[None, :]), axis=1)
+            out = np.vstack([out, draw[ok]])
+        return out[:n]
+
+    def logpdf_truncated(self, theta: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
+        theta = np.atleast_2d(theta)
+        lo = np.asarray(lo, dtype=float)
+        hi = np.asarray(hi, dtype=float)
+        inside = np.all((theta >= lo[None, :]) & (theta <= hi[None, :]), axis=1)
+        lp = self.logpdf(theta) - self.log_support_mass(lo, hi)
+        return np.where(inside, lp, -np.inf)
+
+    def pdf_truncated(self, theta: np.ndarray, lo: np.ndarray, hi: np.ndarray) -> np.ndarray:
+        return np.exp(self.logpdf_truncated(theta, lo, hi))
+
+    def mean_score_truncated(
+        self, theta: np.ndarray, lo: np.ndarray, hi: np.ndarray
+    ) -> np.ndarray:
+        """d/d(mean) log q_B(theta) for a *diagonal* q restricted to the box:
+        (theta - m)/s^2 - (phi(a) - phi(b)) / (s * (Phi(b) - Phi(a))),
+        a = (lo - m)/s, b = (hi - m)/s (the second term is d log Z / d m)."""
+        if not self._is_diag():
+            raise NotImplementedError("mean_score_truncated assumes a diagonal covariance")
+        theta = np.atleast_2d(theta)
+        lo = np.asarray(lo, dtype=float)
+        hi = np.asarray(hi, dtype=float)
+        sd = np.sqrt(np.diag(self.cov))
+        score = (theta - self.mean[None, :]) / sd[None, :] ** 2
+        a = (lo - self.mean) / sd
+        b = (hi - self.mean) / sd
+        log_z = _log_normal_interval(a, b)
+        corr = (np.exp(stats.norm.logpdf(a) - log_z) - np.exp(stats.norm.logpdf(b) - log_z)) / sd
+        corr = np.where(np.isfinite(lo) | np.isfinite(hi), corr, 0.0)
+        return score - corr[None, :]
+
+
+def _log_normal_interval(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """log(Phi(b) - Phi(a)) for a < b, stable in both tails (a or b may be +-inf)."""
+    a = np.asarray(a, dtype=float)
+    b = np.asarray(b, dtype=float)
+    from scipy.special import log_ndtr
+
+    # Use the upper tail when the interval lies right of 0 (mirror symmetry).
+    flip = a > 0
+    lo_ = np.where(flip, -b, a)
+    hi_ = np.where(flip, -a, b)
+    l_hi = log_ndtr(hi_)
+    l_lo = log_ndtr(lo_)
+    with np.errstate(divide="ignore"):
+        return l_hi + np.log1p(-np.exp(np.minimum(l_lo - l_hi, 0.0)))
+
 
 @dataclass
 class ContinuousEpistemicEnv:
@@ -362,9 +508,21 @@ class ContinuousEpistemicEnv:
     def rollout_with_proposal(
         self, proposal: GaussianProposal
     ) -> tuple[np.ndarray, float, float]:
-        """Draw theta ~ proposal, y | theta, return IS weight p(theta)/q(theta)."""
-        theta = self._clip_theta(proposal.sample(self.rng, n=1))
+        """Draw theta ~ proposal, y | theta, return IS weight p(theta)/q(theta).
+
+        A Gaussian proposal is restricted to the prior support (exact truncated
+        draws, truncated density); it is *not* clipped, because clipping puts
+        atoms on the bounds that the Gaussian pdf does not describe (audit V2).
+        Any other proposal object (e.g. the prior itself) is used as given; a
+        draw outside the prior support then correctly gets weight 0.
+        """
+        if isinstance(proposal, GaussianProposal):
+            lo, hi = self.spec.prior_bounds
+            theta = proposal.sample_truncated(self.rng, 1, lo, hi)
+            q = float(proposal.pdf_truncated(theta, lo, hi)[0])
+        else:
+            theta = np.atleast_2d(proposal.sample(self.rng, n=1))
+            q = float(proposal.pdf(theta)[0])
         y = float(self.sample_y(theta)[0])
-        q = max(float(proposal.pdf(theta)[0]), 1e-300)
-        p = max(float(self.prior.pdf(theta)[0]), 1e-300)
-        return theta[0], y, p / q
+        p = float(self.prior.pdf(theta)[0])
+        return theta[0], y, p / max(q, 1e-300)

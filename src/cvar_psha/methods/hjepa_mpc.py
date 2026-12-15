@@ -103,17 +103,48 @@ def compound_poisson_window_cvar(
         cvar_w = float(min(1.0, var_w + tail_integral / (1.0 - alpha)))
 
     p_coll_single = float(np.sum(w * (y >= 0.999)) / w_sum)
+    p_pos_single = float(np.sum(w * (y > 1e-9)) / w_sum)
     if r_disp is not None and r_disp > 0.0:
-        p_coll_w = 1.0 - math.pow(1.0 + (lam * p_coll_single) / float(r_disp), -float(r_disp))
+        r_f = float(r_disp)
+        p_coll_w = 1.0 - math.pow(1.0 + (lam * p_coll_single) / r_f, -r_f)
+        p_zero_w = math.pow(1.0 + (lam * p_pos_single) / r_f, -r_f)
+        p_any_ev = 1.0 - math.pow(1.0 + lam / r_f, -r_f)
     else:
         p_coll_w = 1.0 - math.exp(-lam * p_coll_single)
+        p_zero_w = math.exp(-lam * p_pos_single)
+        p_any_ev = 1.0 - math.exp(-lam)
+
+    # Exact Fissler-Ziegel score integrated against the actual window CDF F_W on grid (instead of single-point [mean_w]!)
+    pmf_w = np.empty(n_grid, dtype=np.float64)
+    pmf_w[0] = max(cdf_w[0], 0.0)
+    pmf_w[1:] = np.maximum(np.diff(cdf_w), 0.0)
+    pmf_w_sum = float(pmf_w.sum())
+    if pmf_w_sum < 1.0 - 1e-12:
+        pmf_w[-1] += 1.0 - pmf_w_sum
+    fz_exact = float(fissler_ziegel_score(var_w, cvar_w, grid, alpha=alpha, weights=pmf_w))
+
+    # A30: Comonotone-marks lower bracket P(W_como > g) = P(N >= 1) * P(Y > g)
+    surv_como = p_any_ev * p_exc_single
+    cdf_como = 1.0 - surv_como
+    idx_c = int(np.searchsorted(cdf_como, alpha, side="left"))
+    if idx_c >= n_grid:
+        cvar_como = 1.0
+    else:
+        v_c = float(grid[idx_c])
+        cvar_como = float(min(1.0, v_c + float(np.trapezoid(surv_como[idx_c:], grid[idx_c:])) / (1.0 - alpha)))
 
     return {
         "mean_loss": mean_w,
         "var_alpha": var_w,
         "cvar_alpha": cvar_w,
         "prob_collapse": p_coll_w,
-        "fz_score": fissler_ziegel_score(var_w, cvar_w, np.array([mean_w]), alpha=alpha),
+        "fz_score": fz_exact,
+        # A29 & A30 window-risk diagnostics
+        "lam_p_pos": float(lam * p_pos_single),
+        "p_zero": float(p_zero_w),
+        "p_exceed_var": float(surv_w[min(idx_var, n_grid - 1)]),
+        "cvar_saturated": float(cvar_w >= 0.999),
+        "cvar_comonotone": cvar_como,
     }
 
 
@@ -231,24 +262,42 @@ class TwoTimescaleHJEPAMPC:
         action_id: int,
         hazard_cache: HazardScenarioCache,
     ) -> dict[str, float]:
-        """Integrate single-event losses across belief quantiles of ``b(theta_a)`` after ``action_id``."""
-        w_p = belief.weights / belief.weights.sum()
-        damages = np.array([p.damage for p in belief.particles])
-        order = np.argsort(damages)
+        """Integrate single-event losses across ``b(theta_a)`` after ``action_id`` (A32).
 
-        # Stratified quantile representatives of the particle belief
-        q_pts = np.linspace(0.1, 0.9, self.cfg.n_belief_quad)
-        cdf = np.cumsum(w_p[order])
-        rep_indices = [int(order[min(np.searchsorted(cdf, q), len(order) - 1)]) for q in q_pts]
+        Uses exact particle-weighted expectation when ``n_particles <= 64`` (avoiding Jensen's
+        gap in ``mu_coll(alpha_pv)`` from damage-only 5-pt stratification) and reports BOTH the
+        predictive-mixture risk ``CVaR_alpha(E_b[P(W|theta)])`` and ``E_b[CVaR_alpha(W|theta)]``.
+        """
+        w_p = belief.weights / belief.weights.sum()
+        n_p = len(belief.particles)
+
+        if n_p <= 64:
+            rep_indices = list(range(n_p))
+            rep_weights = w_p
+        else:
+            # Stratify on collapse-relevant scalar eta_eff * mu_coll (not damage alone!)
+            risk_key = np.array([p.effective_params()[0] * p.collapse_ductility() for p in belief.particles])
+            order = np.argsort(risk_key)
+            q_pts = np.linspace(0.1, 0.9, self.cfg.n_belief_quad)
+            cdf = np.cumsum(w_p[order])
+            rep_indices = [int(order[min(np.searchsorted(cdf, q), n_p - 1)]) for q in q_pts]
+            rep_weights = np.full(len(rep_indices), 1.0 / len(rep_indices), dtype=np.float64)
 
         losses_all = []
         weights_all = []
-        q_weight = 1.0 / len(rep_indices)
-        for r_idx in rep_indices:
+        exp_particle_cvar = 0.0
+        for r_idx, pw in zip(rep_indices, rep_weights):
+            if pw <= 1e-12:
+                continue
             st_post = apply_physical_action(belief.particles[r_idx], action_id)
             res_lf = self.l3_eval.evaluate(hazard_cache.sa_g, st_post, fidelity=0)
             losses_all.append(res_lf["loss"])
-            weights_all.append(hazard_cache.weights * q_weight)
+            weights_all.append(hazard_cache.weights * float(pw))
+            r_part = compound_poisson_window_cvar(
+                res_lf["loss"], hazard_cache.weights, hazard_cache.expected_count,
+                alpha=self.cfg.alpha, n_grid=201, r_disp=hazard_cache.r_disp,
+            )
+            exp_particle_cvar += float(pw) * r_part["cvar_alpha"]
 
         y_comb = np.concatenate(losses_all)
         w_comb = np.concatenate(weights_all)
@@ -258,6 +307,7 @@ class TwoTimescaleHJEPAMPC:
         direct_cost = ACTIONS[action_id].direct_cost
         risk["direct_cost"] = direct_cost
         risk["expected_total_cost"] = direct_cost + risk["mean_loss"]
+        risk["expected_particle_cvar"] = float(exp_particle_cvar)
         return risk
 
     def _penalized_objective(self, expected_total_cost: float, cvar_val: float, cvar_cap: float) -> float:
@@ -327,12 +377,25 @@ class TwoTimescaleHJEPAMPC:
 
         obs_sigma = ACTIONS[inspect_action_id].obs_sigma
         assert obs_sigma is not None
-        mu_d, sd_d = belief.damage_mean_and_std()
-        pred_obs_sd = math.hypot(sd_d, obs_sigma)
-
-        gh_x, gh_w = np.polynomial.hermite.hermgauss(self.cfg.n_voi_quad)
-        gh_w = gh_w / math.sqrt(math.pi)
-        obs_nodes = np.clip(mu_d + math.sqrt(2.0) * pred_obs_sd * gh_x, 0.0, 0.96)
+        # A34: Exact truncated mixture preposterior quadrature p(o) = sum_i w_i N(o; D_i, obs_sigma^2) on [0, 0.98]
+        d_parts = np.array([p.damage for p in belief.particles], dtype=np.float64)
+        w_parts = belief.weights / max(float(belief.weights.sum()), 1e-12)
+        lo_o = max(0.0, float(np.min(d_parts)) - 3.5 * obs_sigma)
+        hi_o = min(0.98, float(np.max(d_parts)) + 3.5 * obs_sigma)
+        n_quad = max(13, int(self.cfg.n_voi_quad) * 2 + 3)
+        obs_nodes = np.linspace(lo_o, max(hi_o, lo_o + 1e-3), n_quad)
+        # Exact mixture PDF at each observation grid node
+        pdf_mat = np.exp(-0.5 * ((obs_nodes[:, None] - d_parts[None, :]) / max(obs_sigma, 1e-4)) ** 2) / (
+            math.sqrt(2.0 * math.pi) * max(obs_sigma, 1e-4)
+        )
+        p_obs = pdf_mat @ w_parts
+        # Trapezoidal quadrature weights normalized to 1 on truncated support
+        trap_w = np.ones(n_quad, dtype=np.float64)
+        trap_w[0] = 0.5
+        trap_w[-1] = 0.5
+        gh_w = p_obs * trap_w
+        gh_sum = float(gh_w.sum())
+        gh_w = (gh_w / gh_sum) if gh_sum > 1e-15 else np.full(n_quad, 1.0 / n_quad)
 
         exp_post_obj = 0.0
         exp_post_cvar = 0.0
@@ -340,6 +403,8 @@ class TwoTimescaleHJEPAMPC:
         best_prior_a = min(prior_objs, key=prior_objs.get)
 
         for o_val, w_node in zip(obs_nodes, gh_w):
+            if w_node <= 1e-12:
+                continue
             b_post = belief.copy()
             b_post.assimilate_inspection(float(o_val), obs_sigma)
             node_best_obj = float("inf")
@@ -359,11 +424,13 @@ class TwoTimescaleHJEPAMPC:
 
         insp_cost = ACTIONS[inspect_action_id].direct_cost
         total_with_insp = insp_cost + exp_post_obj
-        net_voi = best_prior_obj - total_with_insp  # > 0 means inspection strictly improves expected objective!
+        net_voi = best_prior_obj - total_with_insp
+        # A33: Report SIGNED gross VoI (convex risk-sensitive J is nonlinear in belief, so negative gross VoI is possible!)
         gross_voi = best_prior_obj - exp_post_obj
 
         return {
-            "gross_voi": float(max(0.0, gross_voi)),
+            "gross_voi": float(gross_voi),
+            "negative_gross_voi": bool(gross_voi < -1e-9),
             "net_voi": float(net_voi),
             "expected_objective_with_inspection": float(total_with_insp),
             "expected_post_cvar": float(exp_post_cvar),
@@ -485,52 +552,49 @@ class TwoTimescaleHJEPAMPC:
                 gains.append((act_id, spec.direct_cost, noop_obj - cand_obj, plan["candidates"][spec.name]["cvar_alpha"]))
             site_plans.append({"site": site.name, "gains": gains, "noop_cvar": plan["candidates"]["noop"]["cvar_alpha"]})
 
-        # Dual ascent on shared budget constraint sum_s cost(a_s) <= max_emergency_budget
-        lam_dual = 0.0
-        lr_dual = 5.0
-        chosen = [0] * len(sites)
-        for _ in range(80):
-            total_spend = 0.0
-            for s_i, sp in enumerate(site_plans):
-                best_a = 0
-                best_val = -1e18
-                for act_id, cost, net_gain, _ in sp["gains"]:
-                    val = net_gain - lam_dual * cost
-                    if val > best_val:
-                        best_val = val
-                        best_a = act_id
-                chosen[s_i] = best_a
-                total_spend += ACTIONS[best_a].direct_cost
-            if total_spend <= max_emergency_budget + 1e-9 and lam_dual == 0.0:
-                break
-            lam_dual = max(0.0, lam_dual + lr_dual * (total_spend - max_emergency_budget))
+        # A36: Exact Multiple-Choice Knapsack Dynamic Programming (globally optimal on 0.001 cost grid!)
+        # Replaces oscillating constant-step dual ascent + greedy repair with exact DP + dual shadow price.
+        unit = 0.001
+        B_units = max(0, int(math.floor(max_emergency_budget / unit + 1e-9)))
+        n_s = len(sites)
+        NEG_INF = -1e18
+        dp = np.full((n_s + 1, B_units + 1), NEG_INF, dtype=np.float64)
+        choice_dp = np.zeros((n_s, B_units + 1), dtype=int)
+        dp[0, :] = 0.0
 
-        # Hard feasibility projection if discrete action costs still exceed budget
-        total_spend = sum(ACTIONS[a].direct_cost for a in chosen)
-        while total_spend > max_emergency_budget + 1e-9:
-            best_step = None
-            best_ratio = float("inf")
-            for s_i, a_cur in enumerate(chosen):
-                c_cur = ACTIONS[a_cur].direct_cost
-                if c_cur <= 0.0:
+        for s_i, sp in enumerate(site_plans):
+            for act_id, cost, net_gain, _ in sp["gains"]:
+                c_u = int(round(cost / unit))
+                if c_u > B_units:
                     continue
-                g_cur = next(g for a, _, g, _ in site_plans[s_i]["gains"] if a == a_cur)
-                for a_alt, c_alt, g_alt, _ in site_plans[s_i]["gains"]:
-                    if c_alt < c_cur - 1e-9:
-                        ratio = max(0.0, g_cur - g_alt) / (c_cur - c_alt)
-                        if ratio < best_ratio:
-                            best_ratio = ratio
-                            best_step = (s_i, a_alt)
-            if best_step is None:
-                break
-            chosen[best_step[0]] = best_step[1]
-            total_spend = sum(ACTIONS[a].direct_cost for a in chosen)
+                cand = dp[s_i, : B_units + 1 - c_u] + net_gain
+                target_slice = dp[s_i + 1, c_u:]
+                better = cand > target_slice
+                dp[s_i + 1, c_u:] = np.where(better, cand, target_slice)
+                choice_dp[s_i, c_u:] = np.where(better, act_id, choice_dp[s_i, c_u:])
+
+        best_b = int(np.argmax(dp[n_s]))
+        chosen = [0] * n_s
+        rem_b = best_b
+        for s_i in range(n_s - 1, -1, -1):
+            a_opt = int(choice_dp[s_i, rem_b])
+            chosen[s_i] = a_opt
+            rem_b -= int(round(ACTIONS[a_opt].direct_cost / unit))
+
+        # Shadow dual multiplier lambda = marginal value of budget at optimum (finite difference on DP table)
+        if B_units >= 2:
+            lam_dual = float(max(0.0, (dp[n_s, B_units] - dp[n_s, max(0, B_units - 2)]) / (2.0 * unit)))
+        else:
+            lam_dual = 0.0
 
         allocations = []
         spend = 0.0
+        total_gain = 0.0
         for s_i, (site, act_id) in enumerate(zip(sites, chosen)):
             c_after = next(cv for a, _, _, cv in site_plans[s_i]["gains"] if a == act_id)
+            g_after = next(g for a, _, g, _ in site_plans[s_i]["gains"] if a == act_id)
             spend += ACTIONS[act_id].direct_cost
+            total_gain += g_after
             allocations.append(
                 {
                     "site": site.name,
@@ -544,5 +608,7 @@ class TwoTimescaleHJEPAMPC:
             "total_budget": max_emergency_budget,
             "total_spend": spend,
             "dual_multiplier": lam_dual,
+            "optimal_total_gain": float(total_gain),
+            "solver": "exact_mckp_dp",
             "allocations": allocations,
         }

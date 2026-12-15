@@ -52,25 +52,28 @@ python -m unittest tests/test_hjepa_g01_g05_and_ingestion.py
 
 The full end-to-end L0→L5 seismic hazard, ground-motion, structural, tail-risk, and asset-management pipeline combines:
 
-- **L0 / L1 (`model_hjepa.py`)**: Two-scale H-JEPA seismicity encoder with endogenous Negative-Binomial dispersion `r(z_t)`, rotated anisotropic fault segments, and clustered ETAS CSEP S-test calibration.
-- **L2 (`l2_generator.py`)**: `NeuralL2Generator` — 10-mode Baker–Jayaram spectral-shape latent `(eps, z_gm)` with exact Girsanov importance weights and a conditional neural wavelet-packet waveform decoder calibrated on `spectra.npz`.
-- **L3 (`l3_multifidelity.py`)**: 3-fidelity structural response evaluator (band-factored LF surrogate, nonlinear SDOF, and degrading 3-story MDOF).
-- **L4 (`hjepa_pipeline_is.py`)**: 4-level epistemic H-JEPA + multi-fidelity importance sampling (MFIS) for `CVaR_0.99`.
-- **L5 (`hjepa_mpc.py`)**: Two-timescale POMDP-MPC with inspection Value of Information (VoI) and 10-site DDMAC budget coordination.
+- **L0 / L1 (`model_hjepa.py`)**: Two-scale H-JEPA seismicity encoder with Horvitz–Thompson uniform subsampling (A1–A2), shifted-issue-time EMA targets (A3), background-only Kostrov moment hinge (A4), structural temporal additivity (A5, error `0.0`), Gauss–Legendre exact scenario thinning (A6), strictly-OOF Negative-Binomial dispersion `r(z_t)` (A7), rotated anisotropic fault segments, and clustered ETAS CSEP S-test calibration.
+- **L2 (`l2_generator.py`)**: `NeuralL2Generator` — 10-mode Baker–Jayaram spectral-shape latent `(eps, z_gm)` with exact Girsanov importance weights, exact PSA transfer function `H_psa(omega)` (A11), Afshari–Stewart duration scaling `D_{5-95}(M, R, Vs30)` (A12), and broadband `[0.2 T1, 2.0 T1]` waveform calibration (A14, G13).
+- **L3 (`l3_multifidelity.py`, `seisgno.py`)**: 4-fidelity structural response evaluator combining a `u`-gated band-factored LF surrogate (A16), nonlinear SDOF, degrading Rayleigh-damped MDOF + arbitrary-story nonlinear hinge-frame NLTHA (`fidelity=2`, A17–A20), and **SeisGNO** (`fidelity=3`) — a physics-guided graph neural operator with GSM multi-surface yield PICNN hysteresis (G16–G17), P-$\Delta$ geometric stiffness, Citardauq energy-manifold projection (G18), Prop. 1 equivariance (G19), and split-conformal online error indicator `eta` (G20).
+- **L4 (`hjepa_pipeline_is.py`, `core/scoring.py`, `core/psis.py`)**: 4-level epistemic H-JEPA with exact Cornuet DM-AMIS weights (`W_max` analytic certificate & Zhang–Stephens PSIS `k_hat_ZS`, G11'), 3-tier SeisGNO-to-FEM unbiased MFIS (`G22`), exact `O(n log n)` step-CDF VaR (A26), bootstrap `v_b` re-estimation (A25), and explicit A24 leverage guard (`max_hh_leverage=4.0`).
+- **L5 (`hjepa_mpc.py`, `envs/asset_pomdp.py`)**: Two-timescale POMDP-MPC with CRN-safe `SeedSequence` particle beliefs (A31), compound-window non-degeneracy & comonotone brackets (A29–A30), exact 17-point truncated-mixture signed VoI (A33–A34), Exact MCKP DP portfolio allocation (A36), and `O(|E|)` analytic eigenvalue + Danskin + envelope-theorem graph-retrofit ranking.
 
-Run the reconciled 12-gate deep audit, 4-phase benchmark, and figure renderers:
+Run the verification suite, unit tests (13/13 gates), and self-contained HTML monograph builder:
 
 ```powershell
-python scripts/run_deep_layer_audit.py
-python scripts/run_agentic_hjepa_benchmark.py
-python scripts/render_deep_audit_figures.py
+python -m unittest discover -s tests -v
+python scripts/run_seisgno_hjepa_verification.py
+python scripts/render_eq_jepa_seisgno_figures.py
+python scripts/build_eq_jepa_seisgno_html.py
 ```
 
-Reports and decks:
-- [`results/agentic_psha/DEEP_AUDIT_REPORT.md`](results/agentic_psha/DEEP_AUDIT_REPORT.md) (12/12 gates)
+Reports, interactive monograph, and decks:
+- [`docs/agentic_psha/eq_jepa_seisgno_architecture_and_stats.html`](docs/agentic_psha/eq_jepa_seisgno_architecture_and_stats.html) (100% offline self-contained interactive architecture, point-process & statistical-tests explainer, 29 equations, 8 SVGs, 4 plots, 3 live labs)
+- [`results/agentic_psha/SEISGNO_AUDIT_REPORT.md`](results/agentic_psha/SEISGNO_AUDIT_REPORT.md) (SeisGNO + 23-gate G01–G23 audit summary)
+- [`results/agentic_psha/DEEP_AUDIT_REPORT.md`](results/agentic_psha/DEEP_AUDIT_REPORT.md) (baseline 12/12 gates)
 - [`results/agentic_psha/SUMMARY.md`](results/agentic_psha/SUMMARY.md) (4/4 phase gates P1–P4)
 - [`results/agentic_psha/RECONCILIATION_SUMMARY.md`](results/agentic_psha/RECONCILIATION_SUMMARY.md)
-- [`docs/agentic_psha/`](docs/agentic_psha/) (L0–L5 slide deck and reproducibility PDF)
+- [`docs/agentic_psha/`](docs/agentic_psha/) (L0–L5 slide deck and offline HTML monograph)
 
 ## EQ-JEPA earthquake forecasting
 

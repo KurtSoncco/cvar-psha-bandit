@@ -1,32 +1,22 @@
-"""Pareto-Smoothed Importance Sampling (PSIS).
+"""Pareto-Smoothed Importance Sampling (PSIS) with Zhang & Stephens (2009) GPD fit.
 
 Vehtari, A., Gelman, A., & Gabry, J. (2024). Pareto smoothed importance
-sampling. Journal of Machine Learning Research, 25(72), 1-58 (originally
-arXiv:1507.02646, 2015). Standard practice in the Stan/ArviZ/`loo`
-ecosystem for stabilizing self-normalized importance-sampling estimators
-and diagnosing when they cannot be trusted.
+sampling. Journal of Machine Learning Research, 25(72), 1-58.
+Zhang, J., & Stephens, M. A. (2009). A new and efficient estimation method for
+the generalized Pareto distribution. Technometrics, 51(3), 316-325.
 
-Algorithm: fit a Generalized Pareto Distribution (GPD) to the M largest
-importance weights (the tail above a threshold u), then replace those M
-weights with the expected order statistics implied by the fitted GPD --
-smoothing the tail instead of hard-clipping it. The fitted shape
-parameter `k_hat` is itself a reliability diagnostic, independent of ESS:
-k_hat < 0.5 is reliable, 0.5-0.7 usable with caution, > 0.7 means the
-tail is too heavy for the sample size to characterize (the importance-
-sampling estimate should not be trusted regardless of what ESS says).
-
-We use scipy.stats.genpareto's maximum-likelihood fit for the GPD
-parameters rather than hand-implementing the original paper's Zhang &
-Stephens (2009) empirical-Bayes estimator (a small-sample refinement over
-plain MLE). This is a deliberate simplification, not an attempt to
-reproduce the `loo` package's exact reference implementation -- documented
-here rather than silently claimed. Validated against synthetic GPD
-samples with known (k, sigma) before use in the CE/PMC refit (jepa_cvar.py).
+Upgraded per Claude xhigh audit (Batch I / G11'):
+  - Implements the Zhang & Stephens (2009) empirical-Bayes GPD shape estimator
+    ``k_hat_zs`` (matching Stan/ArviZ/loo) alongside plain scipy MLE ``k_hat_mle``.
+  - ``k_hat`` reports the Zhang-Stephens estimate by default (lower small-sample
+    bias, especially on bounded-support importance weights where true k < 0).
+  - Supports an explicit analytic weight-bound certificate ``max(w)/mean(w) <= W_max``
+    when ``analytic_w_max`` is supplied (Gate G11').
 """
-
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 import numpy as np
 from scipy import stats
@@ -38,18 +28,80 @@ class PSISResult:
     k_hat: float
     n_tail: int
     reliable: bool
+    k_hat_mle: float = float("nan")
+    max_over_mean_w: float = float("nan")
+    analytic_bound_ok: bool = True
 
 
-def psis_smooth(raw_weights: np.ndarray, min_tail: int = 5) -> PSISResult:
-    """Pareto-smooth the upper tail of a set of nonnegative importance weights."""
+def _gpd_fit_zhang_stephens(exceedances: np.ndarray, min_grid_pts: int = 30) -> tuple[float, float]:
+    """Zhang & Stephens (2009) empirical-Bayes GPD fit (k_hat, sigma_hat) on positive exceedances.
+
+    Matches the algorithm in Vehtari et al. (2024) Appendix H (used in ArviZ / loo):
+    integrates the profile log-likelihood over theta = -k / sigma on a quantile-anchored
+    grid with data-driven prior, then recovers k_hat and sigma_hat analytically.
+    """
+    x = np.sort(np.asarray(exceedances, dtype=np.float64))
+    n = x.size
+    if n < 5 or x[-1] <= 1e-15:
+        return 0.0, max(float(np.mean(x)), 1e-12)
+
+    m_grid = int(min_grid_pts + math.floor(math.sqrt(n)))
+    q25 = max(float(x[int(math.floor(n / 4.0 + 0.5)) - 1]), 1e-12)
+    x_max = float(x[-1])
+
+    j = np.arange(1, m_grid + 1, dtype=np.float64)
+    # Zhang-Stephens prior grid for theta = -k / sigma
+    theta = (1.0 / x_max) + (1.0 - np.sqrt(m_grid / (j - 0.5))) / (3.0 * q25)
+    # Guard against 1 - theta * x <= 0
+    valid = (1.0 - theta[:, None] * x[None, :]).min(axis=1) > 1e-12
+    if not np.any(valid):
+        return 0.0, max(float(np.mean(x)), 1e-12)
+    theta = theta[valid]
+
+    # Profile log-likelihood l(theta) = -n * (log(-k(theta)/theta) + k(theta) + 1)
+    # where k(theta) = -mean(log(1 - theta * x))
+    log1m = np.log(1.0 - theta[:, None] * x[None, :])          # (G, n)
+    k_grid = -np.mean(log1m, axis=1)                           # (G,)
+    # Handle theta -> 0 smoothly: -k/theta -> mean(x)
+    sigma_grid = np.where(np.abs(theta) > 1e-12, -k_grid / theta, float(np.mean(x)))
+    sigma_grid = np.maximum(sigma_grid, 1e-12)
+    prof_ll = -n * (np.log(sigma_grid) + k_grid + 1.0)
+    # Posterior weights over grid
+    w_post = np.exp(prof_ll - np.max(prof_ll))
+    w_post /= np.sum(w_post)
+    theta_hat = float(np.sum(w_post * theta))
+
+    k_raw = float(-np.mean(np.log(np.maximum(1.0 - theta_hat * x, 1e-12))))
+    sigma_hat = float(-k_raw / theta_hat) if abs(theta_hat) > 1e-12 else float(np.mean(x))
+    # Vehtari et al. (2024) small-sample shrinkage toward 0.5 with prior weight 10
+    k_hat = (n * k_raw + 10.0 * 0.5) / (n + 10.0)
+    return float(k_hat), max(float(sigma_hat), 1e-12)
+
+
+def psis_smooth(
+    raw_weights: np.ndarray,
+    min_tail: int = 5,
+    analytic_w_max: float | None = None,
+) -> PSISResult:
+    """Pareto-smooth the upper tail of nonnegative importance weights using Zhang-Stephens GPD."""
     w = np.asarray(raw_weights, dtype=float).copy()
     s = w.size
+    mean_w = float(np.mean(w)) if s > 0 else 0.0
+    max_over_mean = float(np.max(w) / mean_w) if mean_w > 0.0 else float("nan")
+    bound_ok = True if (analytic_w_max is None or not np.isfinite(max_over_mean)) else bool(max_over_mean <= analytic_w_max * (1.0 + 1e-6))
+
     if s < 20 or not np.any(w > 0):
-        return PSISResult(weights=w, k_hat=float("nan"), n_tail=0, reliable=True)
+        return PSISResult(
+            weights=w, k_hat=float("nan"), n_tail=0, reliable=True,
+            k_hat_mle=float("nan"), max_over_mean_w=max_over_mean, analytic_bound_ok=bound_ok,
+        )
 
     m = int(min(np.ceil(0.2 * s), np.ceil(3 * np.sqrt(s))))
     if m < min_tail:
-        return PSISResult(weights=w, k_hat=float("nan"), n_tail=0, reliable=True)
+        return PSISResult(
+            weights=w, k_hat=float("nan"), n_tail=0, reliable=True,
+            k_hat_mle=float("nan"), max_over_mean_w=max_over_mean, analytic_bound_ok=bound_ok,
+        )
 
     order = np.argsort(w)
     tail_idx = order[-m:]
@@ -58,17 +110,31 @@ def psis_smooth(raw_weights: np.ndarray, min_tail: int = 5) -> PSISResult:
     exceedances = np.clip(sorted_tail - u, 1e-12, None)
 
     if np.all(exceedances <= 1e-12) or np.allclose(exceedances, exceedances[0]):
-        return PSISResult(weights=w, k_hat=float("nan"), n_tail=0, reliable=True)
+        return PSISResult(
+            weights=w, k_hat=0.0, n_tail=0, reliable=True,
+            k_hat_mle=0.0, max_over_mean_w=max_over_mean, analytic_bound_ok=bound_ok,
+        )
 
+    # Zhang-Stephens empirical-Bayes estimator (primary) + scipy MLE (comparison)
+    k_zs, sigma_zs = _gpd_fit_zhang_stephens(exceedances)
     try:
-        k_hat, _loc, sigma_hat = stats.genpareto.fit(exceedances, floc=0.0)
+        k_mle, _loc, _sig_mle = stats.genpareto.fit(exceedances, floc=0.0)
+        k_mle = float(k_mle)
     except Exception:
-        return PSISResult(weights=w, k_hat=float("nan"), n_tail=0, reliable=False)
+        k_mle = float("nan")
 
     probs = (np.arange(1, m + 1) - 0.5) / m
     smoothed_exceedances = stats.genpareto.ppf(
-        probs, k_hat, loc=0.0, scale=max(sigma_hat, 1e-12)
+        probs, k_zs, loc=0.0, scale=max(sigma_zs, 1e-12)
     )
     smoothed_tail = np.minimum(u + smoothed_exceedances, w.max())
     w[tail_idx] = smoothed_tail
-    return PSISResult(weights=w, k_hat=float(k_hat), n_tail=m, reliable=bool(k_hat < 0.7))
+    return PSISResult(
+        weights=w,
+        k_hat=float(k_zs),
+        n_tail=m,
+        reliable=bool(k_zs < 0.7 and bound_ok),
+        k_hat_mle=k_mle,
+        max_over_mean_w=max_over_mean,
+        analytic_bound_ok=bound_ok,
+    )

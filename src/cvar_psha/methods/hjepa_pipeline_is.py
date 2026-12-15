@@ -1,24 +1,32 @@
-"""Phase 3: 4-Level Epistemic H-JEPA Active Tail-Sampling & MFIS Controller (L0->L4).
+"""Phase 3: 4-Level Epistemic H-JEPA Active Tail-Sampling & SeisGNO-Guided MFIS (L0->L4).
 
 Implements the inner-loop scientific agent across all four modelling levels:
-  - **Level 0 (Epistemic Manager ``jepa_coarse``)**: AMIS / Cross-Entropy proposal
-    over epistemic GMM log-median uncertainty ``theta_ep ~ N(0, sigma_ep^2)``.
+  - **Level 0 (Epistemic Manager ``jepa_coarse``)**: Cornuet Deterministic-Mixture AMIS
+    proposal over epistemic GMM log-median uncertainty ``theta_ep ~ N(0, sigma_ep^2)``.
   - **Level 1 (Rupture Scenario Coordinator)**: Tilts magnitude slope ``beta_q`` and
     fault-component spatial weights toward the target site using L0's certified
-    ``AnisotropicPointProcessHead``.
+    ``AnisotropicPointProcessHead`` (with deterministic quadrature A6.1-A6.3 fixes).
   - **Level 2 (Waveform & Residual Worker ``jepa_fine``)**: Maps ``[M, ln R_hyp, theta_ep, z_coarse]``
-    into a JEPA context embedding and applies an anisotropic collapse-contour readout
-    to shift *both* ``eps`` and the 4-D spectral-shape latent ``z_gm ~ N(delta_gm, I_k)``
-    via exact Girsanov likelihood ratios -- directly attacking the 24-33% waveform-borne
-    variance floor (§4.2).
-  - **Level 3 (Active Multi-Fidelity Gatekeeper)**: Queries the fast Band-Factored
-    LF surrogate (``f=0``) on every candidate and actively triggers high-fidelity
-    3-story MDOF NLTHA (``f=2``) along the collapse-onset manifold via the exact
-    unbiased Peherstorfer-Willcox difference control variate (Invariant I5).
+    into a JEPA context embedding and applies an unpenalized-intercept ridge readout (A28)
+    to shift *both* ``eps`` and the leading spectral-shape latent modes ``z_gm`` via exact
+    Girsanov likelihood ratios -- breaking the 24-33% waveform-borne variance floor (§4.2).
+  - **Level 3 (Active Multi-Fidelity Gatekeeper — Standard LF or SeisGNO Tier-A+B+C)**:
+    Queries the fast LF surrogate (``f=0`` or SeisGNO ``f=3``) on every candidate and
+    actively triggers high-fidelity nonlinear frame NLTHA (``f=2``) via:
+      * **Tier A**: deterministic SeisGNO safety fallback ``xi_det = 1{Q_hat(eta) > e_tol}``
+        where ``p_i = 1.0`` (exact FEM, ZERO Hansen-Hurwitz variance).
+      * **Tier B**: strictly positive randomized unbiasing ``pi_i in [p_min_lev, p_max]``
+        on ``~xi_det`` with explicit A24 leverage guard ``max_hh_leverage = 4.0`` and
+        Neyman discrepancy weighting ``w_i * Q_hat(eta_i)``, ensuring exact unbiasedness
+        ``E[xi_i / p_i | F] == 1`` (Invariant I5, Gate G22).
+      * **Tier C**: deterministic calibrated envelope ``[CVaR^-, CVaR^+]`` from ``Q_hat(eta)``.
+  - **Post-hoc Exact Joint 4-Level Cornuet DM-AMIS (A27)**: Recomputes exact pooled
+    weights ``w_i = T / sum_{t=1}^T (q_t(omega_i) / p(omega_i))`` across all 4 levels
+    plus the exact analytic upper bound ``W_max`` certificate (Gate G11').
 """
 from __future__ import annotations
 
-from collections import deque
+import copy
 from dataclasses import dataclass
 import math
 
@@ -46,29 +54,21 @@ class EpistemicHJEPAConfig:
     min_engineering_mag: float = 5.0  # Standard PSHA minimum damaging magnitude
     local_radius_km: float = 120.0    # Near-regional PSHA integration radius around asset
     batch_size: int = 150
-    n_warmup_lf_batches: int = 0      # Keep HF-anchored AMIS online from batch 0 (avoids LF-only mode drift)
+    n_warmup_lf_batches: int = 0      # Keep HF-anchored AMIS online from batch 0
     n_batches: int = 5
     defensive_eps: float = 0.14
     max_eps_tilt: float = 1.45
     max_zgm_tilt: float = 0.55
     hf_prob_floor: float = 0.04
     hf_prob_max: float = 0.65
-    high_fidelity_level: int = 2
+    max_hh_leverage: float = 4.0      # A24 explicit Hansen-Hurwitz leverage bound on positive excess
+    low_fidelity_level: int = 0       # 0 = BandFactored+AdditiveElastic, 3 = SeisGNO
+    high_fidelity_level: int = 2      # 2 = Rayleigh MDOF / Frame NLTHA
+    use_dm_amis: bool = True          # A27 exact joint 4-level Cornuet DM-AMIS weights
     site_lat: float = 34.0522
     site_lon: float = -118.2437
     apply_psis: bool = False
     seed: int = 0
-
-
-def _window_max_compound_poisson_loss(
-    event_losses: np.ndarray,
-    expected_count: float,
-) -> float:
-    """ Helper note: for per-event conditional earthquake shaking distribution
-    OR compound-window loss, we evaluate on simulated window catalogs or
-    conditional destructive-event distributions consistently across methods.
-    """
-    return float(event_losses.max()) if event_losses.size > 0 else 0.0
 
 
 def _weighted_ridge_matrix(
@@ -77,17 +77,107 @@ def _weighted_ridge_matrix(
     w: np.ndarray,
     ridge: float = 1e-2,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Fit ``Y ~ X @ W + b`` with nonnegative weights ``w``; X: (N, D), Y: (N, M)."""
+    """Fit ``Y ~ X @ W + b`` with nonnegative weights ``w`` and UNPENALIZED intercept (A28)."""
     n, d = X.shape
     w_sum = float(w.sum())
     if w_sum <= 1e-12:
         return np.zeros((d, Y.shape[1])), np.zeros(Y.shape[1])
     wn = w / w_sum
     Xa = np.column_stack([X, np.ones(n)])
-    A = Xa.T @ (wn[:, None] * Xa) + ridge * np.eye(d + 1)
+    # A28: Leave the intercept unpenalized (diag([ridge,...,ridge, 0])) so CE tilt is unbiased!
+    reg_mat = np.diag(np.append(np.full(d, ridge, dtype=np.float64), 1e-10))
+    A = Xa.T @ (wn[:, None] * Xa) + reg_mat
     B = Xa.T @ (wn[:, None] * Y)
     B_sol = np.linalg.solve(A, B)
     return B_sol[:-1, :], B_sol[-1, :]
+
+
+def query_probability(
+    y_lf: np.ndarray,
+    p_coll_lf: np.ndarray,
+    v_running: float,
+    hf_prob_floor: float = 0.04,
+    hf_prob_max: float = 0.65,
+    max_hh_leverage: float = 4.0,
+    weights: np.ndarray | None = None,
+    seisgno_fallback: np.ndarray | None = None,
+    seisgno_q_bound: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Factored Tier-A + Tier-B unbiased MFIS acquisition probability ``p_hf`` (A24, §3.1).
+
+    Returns ``(p_hf, tier_a_mask)`` where:
+      - On ``tier_a_mask`` (deterministic SeisGNO fallback ``Q_hat(eta) > e_tol``): ``p_hf == 1.0``
+        (exact FEM evaluation with zero Hansen-Hurwitz variance).
+      - On ``~tier_a_mask``: strictly positive ``pi_i in [p_min_lev, hf_prob_max]`` combining
+        tail proximity, collapse-boundary uncertainty, optional Neyman error-bound scaling
+        ``w_i * Q_hat(eta_i)``, and the A24 leverage guard ``p_i >= ex_lf_i / (L * v_ref)``.
+    """
+    yl = np.asarray(y_lf, dtype=np.float64)
+    pc = np.asarray(p_coll_lf, dtype=np.float64)
+    n = yl.size
+
+    tail_prox = 1.0 / (1.0 + np.exp(-12.0 * (yl - 0.85 * v_running)))
+    unc_band = 3.2 * pc * (1.0 - pc)
+    score = np.maximum(tail_prox, unc_band)
+
+    if seisgno_q_bound is not None:
+        qb = np.clip(np.asarray(seisgno_q_bound, dtype=np.float64), 0.0, 1.0)
+        if weights is not None:
+            w_norm = np.asarray(weights, dtype=np.float64)
+            w_norm = w_norm / max(float(np.mean(w_norm)), 1e-12)
+            neyman = np.tanh(1.5 * w_norm * qb / max(float(np.median(qb)) + 0.04, 0.04))
+        else:
+            neyman = np.tanh(3.0 * qb)
+        score = np.maximum(score, neyman)
+
+    pi = np.clip(
+        hf_prob_floor + (hf_prob_max - hf_prob_floor) * score,
+        hf_prob_floor,
+        hf_prob_max,
+    )
+
+    # A24 explicit leverage floor on draws with positive excess above running VaR
+    ex_lf = np.maximum(yl - v_running, 0.0)
+    if max_hh_leverage > 0.0:
+        v_ref = max(v_running, 0.08)
+        p_lev = np.where(ex_lf > 0.0, np.clip(ex_lf / (max_hh_leverage * v_ref), hf_prob_floor, 1.0), hf_prob_floor)
+        pi = np.maximum(pi, p_lev)
+
+    tier_a = np.zeros(n, dtype=bool) if seisgno_fallback is None else np.asarray(seisgno_fallback, dtype=bool)
+    p_hf = np.where(tier_a, 1.0, pi)
+    return p_hf, tier_a
+
+
+def compute_analytic_w_max(
+    defensive_eps: float,
+    beta_p: float,
+    beta_q_list: list[float],
+    m_lower: float,
+    mmax: float,
+    comp_defensive_frac: float = 0.25,
+) -> float:
+    """Exact analytic upper bound ``W_max`` on Cornuet DM-AMIS weights (Claude Round 2 / G11').
+
+    Each factor of ``q_t(omega) / p(omega)`` is strictly bounded below:
+      - epistemic: ``>= defensive_eps``
+      - component: ``>= comp_defensive_frac`` (0.25)
+      - joint (eps, z_gm): ``>= defensive_eps``
+      - magnitude: ``>= min_t (beta_q_t * norm_p) / (beta_p * norm_q_t)`` (minimized at M = m_lower)
+    """
+    dm = max(mmax - m_lower, 1e-6)
+    norm_p = max(1.0 - math.exp(-beta_p * dm), 1e-12)
+    min_mag_ratio = 1.0
+    for bq in beta_q_list:
+        norm_q = max(1.0 - math.exp(-bq * dm), 1e-12)
+        # Since beta_q <= beta_p, (q/p)(M) = (bq/norm_q)/(bp/norm_p) * exp((bp - bq)*(M - m_lower))
+        # is minimized at M = m_lower!
+        if bq <= beta_p:
+            r_min = (bq * norm_p) / (beta_p * norm_q)
+        else:
+            r_min = ((bq * norm_p) / (beta_p * norm_q)) * math.exp((beta_p - bq) * dm)
+        min_mag_ratio = min(min_mag_ratio, r_min)
+    rho_min = max(defensive_eps * comp_defensive_frac * defensive_eps * min_mag_ratio, 1e-12)
+    return float(1.0 / rho_min)
 
 
 def run_crude_mc_pipeline(
@@ -98,6 +188,7 @@ def run_crude_mc_pipeline(
     theta_a: AssetCapacityState,
     cfg: EpistemicHJEPAConfig,
     n_samples: int | None = None,
+    frame_graph=None,
 ) -> dict:
     """Baseline 1: Crude Monte Carlo (prior proposal ``q = p``, HF solver on all draws)."""
     rng = np.random.default_rng(cfg.seed)
@@ -121,11 +212,12 @@ def run_crude_mc_pipeline(
     eps = rng.standard_normal(N)
     z_gm = rng.standard_normal((N, k_gm))
 
-    # Evaluate L2 spectra incorporating sample-wise epistemic shift
     spec = l2_gen.generate_spectra(scen["mag"], r_hyp, eps, z_gm, epistemic_ln_scale=0.0)
     sa_g = spec["sa_g"] * np.exp(theta_ep)[:, None]
 
-    res_hf = l3_eval.evaluate(sa_g, theta_a, fidelity=cfg.high_fidelity_level, l2_gen=l2_gen, z_gm=z_gm)
+    res_hf = l3_eval.evaluate(
+        sa_g, theta_a, fidelity=cfg.high_fidelity_level, l2_gen=l2_gen, z_gm=z_gm, frame_graph=frame_graph
+    )
     cost = N * l3_eval.FIDELITY_COST_UNITS[cfg.high_fidelity_level]
 
     report = estimate_elicitable_tail_risk(
@@ -136,6 +228,7 @@ def run_crude_mc_pipeline(
         apply_psis=False,
         compute_cost_units=cost,
         seed=cfg.seed + 100,
+        analytic_w_max=1.0,
     )
     return {"name": "Crude MC (HF only)", "report": report, "hf_calls": N, "total_draws": N}
 
@@ -148,13 +241,9 @@ def run_disagg_is_pipeline(
     theta_a: AssetCapacityState,
     cfg: EpistemicHJEPAConfig,
     n_samples: int | None = None,
+    frame_graph=None,
 ) -> dict:
-    """Baseline 2: Scalar-(M, eps) PSHA Disaggregation IS (untilted z_gm, HF on all draws).
-
-    Represents the ceiling of traditional scalar-IM importance sampling (§4.2-4.3):
-    tilts magnitude, source proximity, and scalar ``eps``, but leaves ``z_gm`` at the
-    nominal prior ``N(0, I_k)`` and queries the expensive HF solver on every sample.
-    """
+    """Baseline 2: Scalar-(M, eps) PSHA Disaggregation IS (untilted z_gm, HF on all draws)."""
     rng = np.random.default_rng(cfg.seed + 17)
     N = (cfg.batch_size * cfg.n_batches) if n_samples is None else int(n_samples)
     k_gm = l2_gen.cfg.k_gm
@@ -174,11 +263,9 @@ def run_disagg_is_pipeline(
     )
     _, r_hyp = hypocentral_distance_km(cfg.site_lat, cfg.site_lon, scen["lat"], scen["lon"], scen["depth_km"])
 
-    # Defensive mixture on scalar eps only; z_gm stays untouched!
     is_prior = rng.random(N) < cfg.defensive_eps
     delta_eps = np.where(is_prior, 0.0, 1.15)
     eps = rng.standard_normal(N) + delta_eps
-    # Exact mixture density p(eps) / ((1-e)*N(eps; d, 1) + e*N(eps; 0, 1))
     log_p = -0.5 * eps ** 2
     log_q_shift = -0.5 * (eps - 1.15) ** 2
     q_over_p = (1.0 - cfg.defensive_eps) * np.exp(log_q_shift - log_p) + cfg.defensive_eps
@@ -189,7 +276,9 @@ def run_disagg_is_pipeline(
 
     spec = l2_gen.generate_spectra(scen["mag"], r_hyp, eps, z_gm, epistemic_ln_scale=0.0)
     sa_g = spec["sa_g"] * np.exp(theta_ep)[:, None]
-    res_hf = l3_eval.evaluate(sa_g, theta_a, fidelity=cfg.high_fidelity_level, l2_gen=l2_gen, z_gm=z_gm)
+    res_hf = l3_eval.evaluate(
+        sa_g, theta_a, fidelity=cfg.high_fidelity_level, l2_gen=l2_gen, z_gm=z_gm, frame_graph=frame_graph
+    )
     cost = N * l3_eval.FIDELITY_COST_UNITS[cfg.high_fidelity_level]
 
     report = estimate_elicitable_tail_risk(
@@ -201,7 +290,14 @@ def run_disagg_is_pipeline(
         compute_cost_units=cost,
         seed=cfg.seed + 200,
     )
-    return {"name": "Scalar Disagg IS (HF only)", "report": report, "hf_calls": N, "total_draws": N, "losses": res_hf["loss"], "weights": iw_total}
+    return {
+        "name": "Scalar Disagg IS (HF only)",
+        "report": report,
+        "hf_calls": N,
+        "total_draws": N,
+        "losses": res_hf["loss"],
+        "weights": iw_total,
+    }
 
 
 def run_hjepa_mfis_pipeline(
@@ -211,32 +307,34 @@ def run_hjepa_mfis_pipeline(
     l3_eval: MultiFidelityL3,
     theta_a: AssetCapacityState,
     cfg: EpistemicHJEPAConfig,
+    frame_graph=None,
 ) -> dict:
-    """4-Level Hierarchical Epistemic JEPA + Multi-Fidelity IS Agent (Phase 3).
-
-    Matches or lowers CPU compute budget relative to Crude MC by evaluating
-    hundreds/thousands of fast LF candidates while selectively firing the HF
-    3-story MDOF integrator along the collapse-onset contour.
-    """
+    """4-Level Hierarchical Epistemic JEPA + Cornuet DM-AMIS + SeisGNO-Guided MFIS (Phase 3)."""
     rng = np.random.default_rng(cfg.seed + 33)
     k_gm = l2_gen.cfg.k_gm
     k_tilt = min(4, k_gm)
     m = cfg.batch_size
+    use_seisgno = (cfg.low_fidelity_level == 3) and (l3_eval.seisgno_model is not None)
+    lf_level = 3 if use_seisgno else 0
 
-    # Level 0 Coarse Epistemic JEPA + Level 2 Fine Waveform-Contour JEPA
     jepa_coarse = LightweightJEPA(theta_dim=2, feat_dim=3, embed_dim=3, seed=cfg.seed + 1, lr=0.06)
     jepa_fine = LightweightJEPA(theta_dim=3 + 3, feat_dim=3, embed_dim=6, seed=cfg.seed + 2, lr=0.06)
 
-    # Adaptive proposal parameters across batches
     mu_ep = 0.0
     mag_tilt = 0.75
     spatial_temp = 0.70
     W_tilt = np.zeros((6, 1 + k_tilt), dtype=np.float64)
     b_tilt = np.zeros(1 + k_tilt, dtype=np.float64)
-    b_tilt[0] = 0.95  # Initial gentle positive anchor-epsilon tilt
+    b_tilt[0] = 0.95
     v_running = 0.15
 
-    ep_mean_window: deque[float] = deque(maxlen=6)
+    # Per-batch snapshots for exact joint 4-level Cornuet DM-AMIS weights (A27)
+    batch_snapshots: list[dict] = []
+    pool_theta_ep: list[np.ndarray] = []
+    pool_comp: list[np.ndarray] = []
+    pool_mag: list[np.ndarray] = []
+    pool_rhyp: list[np.ndarray] = []
+    pool_z_joint: list[np.ndarray] = []
 
     all_y_lf: list[np.ndarray] = []
     all_p_coll_lf: list[np.ndarray] = []
@@ -244,33 +342,35 @@ def run_hjepa_mfis_pipeline(
     all_coll_hf: list[np.ndarray] = []
     all_xi: list[np.ndarray] = []
     all_p_hf: list[np.ndarray] = []
-    all_iw: list[np.ndarray] = []
+    all_iw_per_batch: list[np.ndarray] = []
+    all_q_bound: list[np.ndarray] = []
+    all_tier_a: list[np.ndarray] = []
     delta_zgm_norms: list[float] = []
     hf_calls = 0
+
+    w_p_cond_ref: np.ndarray | None = None
+    beta_p_ref: float = 2.0
+    m_lower_ref: float = cfg.min_engineering_mag
+    mmax_ref: float = 7.6
 
     total_steps = cfg.n_warmup_lf_batches + cfg.n_batches
     for step_idx in range(total_steps):
         is_warmup = step_idx < cfg.n_warmup_lf_batches
-        if step_idx == cfg.n_warmup_lf_batches:
-            ep_mean_window.clear()
         z_coarse = jepa_coarse.encode_context(np.array([mu_ep, mag_tilt]))[0]  # (3,)
 
-        # --- Level 0: Epistemic parameter draw (AMIS defensive mixture) ---
-        ep_mean_window.append(mu_ep)
+        # --- Level 0: Epistemic draw (per-batch defensive mixture) ---
         use_prior_ep = rng.random(m) < cfg.defensive_eps
         theta_ep = np.where(
             use_prior_ep,
             rng.normal(0.0, cfg.sigma_epistemic, size=m),
             rng.normal(mu_ep, cfg.sigma_epistemic, size=m),
         )
-        # Deterministic-mixture AMIS weight over ep_mean_window
         s2_ep = cfg.sigma_epistemic ** 2
-        p_ep = np.exp(-0.5 * (theta_ep ** 2) / s2_ep)
-        q_ep_win = np.mean([np.exp(-0.5 * ((theta_ep - mu_c) ** 2) / s2_ep) for mu_c in ep_mean_window], axis=0)
-        q_ep = (1.0 - cfg.defensive_eps) * q_ep_win + cfg.defensive_eps * p_ep
-        iw_ep = p_ep / np.maximum(q_ep, 1e-30)
+        log_q_over_p_ep = -0.5 * ((theta_ep - mu_ep) ** 2 - theta_ep ** 2) / s2_ep
+        q_over_p_ep = (1.0 - cfg.defensive_eps) * np.exp(np.clip(log_q_over_p_ep, -50.0, 50.0)) + cfg.defensive_eps
+        iw_ep = 1.0 / np.maximum(q_over_p_ep, 1e-30)
 
-        # --- Level 1: Rupture Scenario Coordinator ---
+        # --- Level 1: Rupture Scenario Coordinator (deterministic A6 quadrature!) ---
         scen = pp_head.sample_scenarios(
             pp_params,
             batch_idx=0,
@@ -283,6 +383,10 @@ def run_hjepa_mfis_pipeline(
             local_radius_km=cfg.local_radius_km,
             spatial_temp=spatial_temp,
         )
+        w_p_cond_ref = scen["w_p_cond"]
+        beta_p_ref = float(scen["beta_p"])
+        m_lower_ref = float(scen["m_lower"])
+        mmax_ref = float(scen["mmax"])
         _, r_hyp = hypocentral_distance_km(cfg.site_lat, cfg.site_lon, scen["lat"], scen["lon"], scen["depth_km"])
 
         # --- Level 2: JEPA Waveform & Residual Worker ---
@@ -295,13 +399,12 @@ def run_hjepa_mfis_pipeline(
             ]
         )
         z_fine = jepa_fine.encode_context(ctx_raw)  # (m, 6)
-        raw_deltas = z_fine @ W_tilt + b_tilt[None, :]  # (m, 1 + k_tilt)
+        raw_deltas = z_fine @ W_tilt + b_tilt[None, :]
         delta_eps = np.clip(raw_deltas[:, 0], -cfg.max_eps_tilt, cfg.max_eps_tilt)
         delta_zgm = np.zeros((m, k_gm), dtype=np.float64)
         delta_zgm[:, :k_tilt] = np.clip(raw_deltas[:, 1:], -cfg.max_zgm_tilt, cfg.max_zgm_tilt)
         delta_zgm_norms.append(float(np.linalg.norm(delta_zgm, axis=1).mean()))
 
-        # Defensive mixture on (eps, z_gm) so proposal tails are always heavier than p!
         is_def = rng.random(m) < cfg.defensive_eps
         u_joint = rng.standard_normal((m, 1 + k_gm))
         d_joint = np.column_stack([delta_eps, delta_zgm])
@@ -309,19 +412,46 @@ def run_hjepa_mfis_pipeline(
         eps = z_joint[:, 0]
         z_gm = z_joint[:, 1:]
 
-        # Exact mixture likelihood ratio p(z_joint) / ((1-def)*N(d_joint, I) + def*N(0, I))
         log_q_over_p_shift = np.sum(d_joint * (z_joint - 0.5 * d_joint), axis=1)
         q_over_p_joint = (1.0 - cfg.defensive_eps) * np.exp(np.clip(log_q_over_p_shift, -50.0, 50.0)) + cfg.defensive_eps
         iw_joint = 1.0 / np.maximum(q_over_p_joint, 1e-30)
 
         iw_batch = iw_ep * scen["iw_scenario"] * iw_joint
 
+        # Save batch proposal snapshot BEFORE online updates (for exact post-hoc Cornuet DM-AMIS, A27!)
+        if not is_warmup:
+            batch_snapshots.append({
+                "mu_ep": float(mu_ep),
+                "beta_q": float(scen["beta_q"]),
+                "w_q_cond": scen["w_q_cond"].copy(),
+                "z_coarse": z_coarse.copy(),
+                "jepa_fine_ctx_w": jepa_fine.ctx.w.copy(),
+                "jepa_fine_ctx_b": jepa_fine.ctx.b.copy(),
+                "W_tilt": W_tilt.copy(),
+                "b_tilt": b_tilt.copy(),
+            })
+            pool_theta_ep.append(theta_ep)
+            pool_comp.append(scen["comp"])
+            pool_mag.append(scen["mag"])
+            pool_rhyp.append(r_hyp)
+            pool_z_joint.append(z_joint)
+
         # Generate spectra
         spec = l2_gen.generate_spectra(scen["mag"], r_hyp, eps, z_gm, epistemic_ln_scale=0.0)
         sa_g = spec["sa_g"] * np.exp(theta_ep)[:, None]
 
-        # --- Level 3: Active Multi-Fidelity Gatekeeper ---
-        res_lf = l3_eval.evaluate(sa_g, theta_a, fidelity=0)
+        # --- Level 3: Active Multi-Fidelity Gatekeeper (LF Surrogate or SeisGNO Tier-A+B+C) ---
+        if use_seisgno:
+            res_lf = l3_eval.evaluate(
+                sa_g, theta_a, fidelity=3, l2_gen=l2_gen, z_gm=z_gm, frame_graph=frame_graph
+            )
+            sg_fb = res_lf["seisgno_fallback"]
+            sg_qb = res_lf["seisgno_q_bound"]
+        else:
+            res_lf = l3_eval.evaluate(sa_g, theta_a, fidelity=0)
+            sg_fb = None
+            sg_qb = None
+
         y_lf = res_lf["loss"]
         p_coll_lf = res_lf["p_collapse"]
 
@@ -331,53 +461,56 @@ def run_hjepa_mfis_pipeline(
         if is_warmup:
             p_hf = np.zeros(m, dtype=np.float64)
             xi = np.zeros(m, dtype=bool)
+            tier_a = np.zeros(m, dtype=bool)
             y_hf = np.zeros(m, dtype=np.float64)
             coll_hf = np.zeros(m, dtype=bool)
         else:
-            # Sapsis / Peherstorfer output-and-weight-aware acquisition probability p_HF(omega)
-            tail_prox = 1.0 / (1.0 + np.exp(-12.0 * (y_lf - 0.85 * v_running)))
-            unc_band = 3.2 * p_coll_lf * (1.0 - p_coll_lf)  # Peaks at collapse-onset boundary p_coll ~ 0.5!
-            p_hf = np.clip(
-                cfg.hf_prob_floor + (cfg.hf_prob_max - cfg.hf_prob_floor) * np.maximum(tail_prox, unc_band),
-                cfg.hf_prob_floor,
-                cfg.hf_prob_max,
+            p_hf, tier_a = query_probability(
+                y_lf,
+                p_coll_lf,
+                v_running,
+                hf_prob_floor=cfg.hf_prob_floor,
+                hf_prob_max=cfg.hf_prob_max,
+                max_hh_leverage=cfg.max_hh_leverage,
+                weights=iw_batch,
+                seisgno_fallback=sg_fb,
+                seisgno_q_bound=sg_qb,
             )
-            xi = rng.random(m) < p_hf
+            # Tier A (p_hf == 1.0) is ALWAYS queried; Tier B draws Bern(pi_i) on ~tier_a
+            xi = tier_a | (rng.random(m) < p_hf)
 
             y_hf = np.zeros(m, dtype=np.float64)
             coll_hf = np.zeros(m, dtype=bool)
             if np.any(xi):
                 idx_hf = np.flatnonzero(xi)
                 res_sub = l3_eval.evaluate(
-                    sa_g[idx_hf], theta_a, fidelity=cfg.high_fidelity_level, l2_gen=l2_gen, z_gm=z_gm[idx_hf]
+                    sa_g[idx_hf],
+                    theta_a,
+                    fidelity=cfg.high_fidelity_level,
+                    l2_gen=l2_gen,
+                    z_gm=z_gm[idx_hf],
+                    frame_graph=frame_graph,
                 )
                 y_hf[idx_hf] = res_sub["loss"]
                 coll_hf[idx_hf] = res_sub["collapsed"]
                 hf_calls += int(idx_hf.size)
 
-        # Best available loss realization per draw for online JEPA & CE proposal refit
+        # Online CE & JEPA proposal adaptation
         y_best = np.where(xi, y_hf, y_lf)
         v_running = 0.5 * v_running + 0.5 * max(0.02, weighted_quantile(y_best, iw_batch, cfg.alpha))
-
-        # CVaR-optimal variance-minimizing empirical weight ~ w_i * (y_i - v_alpha)^+ (§4.3)
         h_excess = np.maximum(y_best - 0.85 * v_running, 0.0)
         tail_w = iw_batch * h_excess
 
         if float(tail_w.sum()) > 1e-12:
             wn = tail_w / float(tail_w.sum())
-            # Update Level 0 epistemic mean
             mu_ep = float(np.clip(0.5 * mu_ep + 0.5 * float(np.sum(wn * theta_ep)), -2.0 * cfg.sigma_epistemic, 2.0 * cfg.sigma_epistemic))
-            # Update Level 1 magnitude tilt toward empirical tail mean magnitude above m_lower
             mean_tail_dm = float(np.sum(wn * (scen["mag"] - cfg.min_engineering_mag)))
-            beta_p = float(pp_params["beta"][0].detach().cpu())
-            beta_target = np.clip(1.0 / max(mean_tail_dm, 0.45), 0.45, beta_p)
-            mag_tilt = float(0.5 * mag_tilt + 0.5 * max(0.0, beta_p - beta_target))
-            # Update Level 2 anisotropic (eps, z_gm[:k_tilt]) Girsanov readout
+            beta_target = np.clip(1.0 / max(mean_tail_dm, 0.45), 0.45, beta_p_ref)
+            mag_tilt = float(0.5 * mag_tilt + 0.5 * max(0.0, beta_p_ref - beta_target))
             W_new, b_new = _weighted_ridge_matrix(z_fine, z_joint[:, : 1 + k_tilt], tail_w, ridge=0.25)
             W_tilt = 0.45 * W_tilt + 0.55 * W_new
             b_tilt = 0.45 * b_tilt + 0.55 * b_new
 
-        # Online JEPA representation update from empirical tail outcomes
         r_max = max(float(np.max(tail_w)), 1e-8)
         feats = np.array(
             [build_target_features(float(y_best[i]), float(tail_w[i] / r_max), float(iw_batch[i])) for i in range(m)]
@@ -395,35 +528,101 @@ def run_hjepa_mfis_pipeline(
             all_coll_hf.append(coll_hf)
             all_xi.append(xi)
             all_p_hf.append(p_hf)
-            all_iw.append(iw_batch)
+            all_iw_per_batch.append(iw_batch)
+            all_tier_a.append(tier_a)
+            if sg_qb is not None:
+                all_q_bound.append(sg_qb)
+
+    # --- Post-hoc exact joint 4-level Cornuet Deterministic-Mixture AMIS weights (A27) ---
+    assert w_p_cond_ref is not None
+    beta_q_list = [snap["beta_q"] for snap in batch_snapshots]
+    w_max_analytic = compute_analytic_w_max(
+        cfg.defensive_eps, beta_p_ref, beta_q_list, m_lower_ref, mmax_ref
+    )
+
+    if cfg.use_dm_amis and len(batch_snapshots) > 1:
+        th_all = np.concatenate(pool_theta_ep)
+        c_all = np.concatenate(pool_comp)
+        m_all = np.concatenate(pool_mag)
+        rh_all = np.concatenate(pool_rhyp)
+        zj_all = np.concatenate(pool_z_joint, axis=0)
+        N_pool = len(th_all)
+        T_batches = len(batch_snapshots)
+        s2_ep = cfg.sigma_epistemic ** 2
+        dm_span = max(mmax_ref - m_lower_ref, 1e-6)
+        norm_p = max(1.0 - math.exp(-beta_p_ref * dm_span), 1e-12)
+        p_comp = np.maximum(w_p_cond_ref[c_all], 1e-30)
+
+        rho_sum = np.zeros(N_pool, dtype=np.float64)
+        for snap in batch_snapshots:
+            # 1. Level-0 epistemic ratio q_ep_t / p_ep
+            lr_ep = -0.5 * ((th_all - snap["mu_ep"]) ** 2 - th_all ** 2) / s2_ep
+            r_ep = (1.0 - cfg.defensive_eps) * np.exp(np.clip(lr_ep, -50.0, 50.0)) + cfg.defensive_eps
+
+            # 2. Level-1 component ratio w_q_t[c] / w_p[c] (exact cancellation of f_c(x, depth | c) via A6!)
+            r_comp = np.maximum(snap["w_q_cond"][c_all], 1e-30) / p_comp
+
+            # 3. Level-1 magnitude ratio q_mag_t(M) / p_mag(M)
+            bq = snap["beta_q"]
+            norm_q = max(1.0 - math.exp(-bq * dm_span), 1e-12)
+            r_mag = ((bq / norm_q) / (beta_p_ref / norm_p)) * np.exp(np.clip((beta_p_ref - bq) * (m_all - m_lower_ref), -40.0, 40.0))
+
+            # 4. Level-2 joint (eps, z_gm) Girsanov mixture ratio conditioned on batch-t jepa_fine
+            ctx_t = np.column_stack([
+                (m_all - 5.0) / 1.5,
+                (np.log(np.maximum(rh_all, 1.0)) - 3.2) / 1.0,
+                th_all / max(cfg.sigma_epistemic, 1e-4),
+                np.tile(snap["z_coarse"], (N_pool, 1)),
+            ])
+            zf_t = np.tanh(ctx_t @ snap["jepa_fine_ctx_w"] + snap["jepa_fine_ctx_b"])
+            rd_t = zf_t @ snap["W_tilt"] + snap["b_tilt"][None, :]
+            d_ep_t = np.clip(rd_t[:, 0], -cfg.max_eps_tilt, cfg.max_eps_tilt)
+            d_z_t = np.zeros((N_pool, k_gm), dtype=np.float64)
+            d_z_t[:, :k_tilt] = np.clip(rd_t[:, 1:], -cfg.max_zgm_tilt, cfg.max_zgm_tilt)
+            dj_t = np.column_stack([d_ep_t, d_z_t])
+            lr_j = np.sum(dj_t * (zj_all - 0.5 * dj_t), axis=1)
+            r_joint = (1.0 - cfg.defensive_eps) * np.exp(np.clip(lr_j, -50.0, 50.0)) + cfg.defensive_eps
+
+            rho_sum += r_ep * r_comp * r_mag * r_joint
+
+        iw_final = T_batches / np.maximum(rho_sum, 1e-30)
+    else:
+        iw_final = np.concatenate(all_iw_per_batch)
 
     total_draws = cfg.batch_size * cfg.n_batches
     warmup_lf_draws = cfg.batch_size * cfg.n_warmup_lf_batches
     total_cost = (
-        (total_draws + warmup_lf_draws) * l3_eval.FIDELITY_COST_UNITS[0]
+        (total_draws + warmup_lf_draws) * l3_eval.FIDELITY_COST_UNITS[lf_level]
         + hf_calls * l3_eval.FIDELITY_COST_UNITS[cfg.high_fidelity_level]
     )
 
+    q_bound_all = np.concatenate(all_q_bound) if all_q_bound else None
     report = estimate_mfis_tail_risk(
         y_lf=np.concatenate(all_y_lf),
         y_hf=np.concatenate(all_y_hf),
         hf_queried=np.concatenate(all_xi),
         p_hf=np.concatenate(all_p_hf),
-        weights=np.concatenate(all_iw),
+        weights=iw_final,
         collapsed_hf=np.concatenate(all_coll_hf),
         p_collapse_lf=np.concatenate(all_p_coll_lf),
         alpha=cfg.alpha,
         apply_psis=cfg.apply_psis,
         compute_cost_units=total_cost,
         seed=cfg.seed + 300,
+        analytic_w_max=w_max_analytic,
+        q_err_bound=q_bound_all,
     )
+    tier_a_all = np.concatenate(all_tier_a)
     return {
-        "name": "4-Level H-JEPA + MFIS",
+        "name": "4-Level H-JEPA + SeisGNO MFIS" if use_seisgno else "4-Level H-JEPA + MFIS",
         "report": report,
         "hf_calls": hf_calls,
         "total_draws": total_draws,
         "hf_query_fraction": hf_calls / max(total_draws, 1),
+        "tier_a_fraction": float(np.mean(tier_a_all)),
         "final_mu_ep": mu_ep,
         "final_mag_tilt": mag_tilt,
         "mean_zgm_tilt_norm": float(np.mean(delta_zgm_norms)),
+        "analytic_w_max": w_max_analytic,
+        "weights": iw_final,
     }

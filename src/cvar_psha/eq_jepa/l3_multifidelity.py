@@ -99,7 +99,8 @@ class BandFactoredEncoder(nn.Module):
 
 
 class AdditiveElasticHead(nn.Module):
-    """Gate C6 repair: exact unit elastic slope d(ln mu_d)/d(ln Sa) -> 1 as Sa -> 0."""
+    """Gate C6 / G16 repair (A16 + A17): exact unit elastic slope AND zero elastic amplitude bias
+    as Sa -> 0, paired with a strictly monotone lognormal ductility collapse fragility."""
 
     def __init__(self, k_lat: int = 4, cap_dim: int = 3):
         super().__init__()
@@ -110,8 +111,9 @@ class AdditiveElasticHead(nn.Module):
         self.inelastic = nn.Sequential(
             nn.Linear(d_ctx + 1, 48), nn.GELU(), nn.Linear(48, 48), nn.GELU(), nn.Linear(48, 1)
         )
-        self.collapse_logit = nn.Sequential(
-            nn.Linear(d_ctx + 1, 32), nn.GELU(), nn.Linear(32, 1)
+        # A17: Lognormal collapse fragility parameters (delta_theta, raw_beta_theta) in ductility space
+        self.collapse_frag = nn.Sequential(
+            nn.Linear(d_ctx, 32), nn.GELU(), nn.Linear(32, 2)
         )
         self.a_yield = nn.Parameter(torch.tensor(math.log(0.22)))
         self.rho_smooth = nn.Parameter(torch.tensor(0.0))
@@ -121,15 +123,31 @@ class AdditiveElasticHead(nn.Module):
         z_band: torch.Tensor,
         ln_sa_over_eta: torch.Tensor,
         cap_feats: torch.Tensor,
+        ln_mu_coll: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         ctx = torch.cat([z_band, cap_feats], dim=1)
         sc = F.softplus(self.rho_smooth) + 0.15
         u = sc * F.softplus((ln_sa_over_eta - self.a_yield) / sc)
         m_u = self.inelastic(torch.cat([ctx, u[:, None]], dim=1))[:, 0]
         m_0 = self.inelastic(torch.cat([ctx, torch.zeros_like(u)[:, None]], dim=1))[:, 0]
-        # By construction, for ln_sa_over_eta << a_yield, u -> 0 and slope wrt ln_sa is 1.0000!
-        ln_mu = ln_sa_over_eta + 0.1 * self.linear_offset(ctx)[:, 0] + (m_u - m_0)
-        p_coll = torch.sigmoid(self.collapse_logit(torch.cat([ctx, ln_sa_over_eta[:, None]], dim=1))[:, 0])
+        # A16: Every learned correction vanishes identically as u -> 0 => exact unit slope AND exact intercept 0!
+        ln_mu = ln_sa_over_eta + u * (0.1 * self.linear_offset(ctx)[:, 0]) + (m_u - m_0)
+
+        # A17: Monotone lognormal collapse fragility Phi((ln_mu - ln_mu_coll + delta) / beta)
+        frag_p = self.collapse_frag(ctx)
+        delta_c = 0.5 * torch.tanh(frag_p[:, 0])
+        beta_c = F.softplus(frag_p[:, 1]) + 0.12
+        if ln_mu_coll is None:
+            # Infer approximate collapse ductility from cap_feats[:, 1] == 10 * alpha_eff
+            alpha_eff = cap_feats[:, 1] / 10.0
+            mu_c = torch.where(
+                alpha_eff < -1e-4,
+                torch.clamp((1.0 - alpha_eff) / torch.abs(alpha_eff).clamp_min(1e-4), min=2.5, max=30.0),
+                torch.full_like(alpha_eff, 30.0),
+            )
+            ln_mu_coll = torch.log(mu_c)
+        z_coll = (ln_mu - ln_mu_coll + delta_c) / beta_c
+        p_coll = 0.5 * (1.0 + torch.erf(z_coll / math.sqrt(2.0)))
         return ln_mu, p_coll
 
 
@@ -176,26 +194,37 @@ def mdof_3story_response(
     uy = fy / k0  # (3,) yield interstory drifts
     fy_uy_sum = float(np.sum(fy * uy))
 
-    c_damp = 2.0 * theta_a.zeta * w1_target * m_vec
-
+    # A18: Exact Rayleigh damping C = alpha_R * M + beta_R * K (zeta at modes 1 and 3, matching SeisGNO Eq. 3!)
+    K_mat = K_unit * k_scale
+    M_mat = np.diag(m_vec)
     w3 = math.sqrt(float(eigvals[-1]) * k_scale)
-    dt_crit = 1.6 / w3
-    n_sub = max(1, int(math.ceil(dt / dt_crit)))
+    alpha_R = 2.0 * theta_a.zeta * w1_target * w3 / max(w1_target + w3, 1e-8)
+    beta_R = 2.0 * theta_a.zeta / max(w1_target + w3, 1e-8)
+    C_mat = alpha_R * M_mat + beta_R * K_mat
+
+    # A19: Tightened stability margin for softening (alpha_eff < 0) + damped central-difference limit
+    zeta_3 = float(theta_a.zeta)
+    dt_crit = (2.0 / max(w3, 1.0)) * (math.sqrt(1.0 + zeta_3 ** 2) - zeta_3)
+    safety = 0.45 if alpha_eff < 0.0 else 0.60
+    n_sub = max(1, int(math.ceil(dt / max(safety * dt_crit, 1e-5))))
     dt_s = dt / n_sub
 
     N, n_steps = accel.shape
     if N > 256:
         chunks = [mdof_3story_response(accel[s:min(N, s + 256)], theta_a, dt) for s in range(0, N, 256)]
-        return {k: np.concatenate([c[k] for c in chunks], axis=0) for k in chunks[0]}
+        out_m = {k: np.concatenate([c[k] for c in chunks], axis=0) for k in chunks[0] if k != "nan_collapse_count"}
+        out_m["nan_collapse_count"] = np.array([int(sum(int(c["nan_collapse_count"][0]) for c in chunks))], dtype=int)
+        return out_m
 
     u_prev = np.zeros((N, 3), dtype=np.float64)
     u = np.zeros((N, 3), dtype=np.float64)
     fh = np.zeros((N, 3), dtype=np.float64)
     fh_cap = (1.0 - alpha_eff) * fy[None, :]
 
-    a1 = (m_vec / (dt_s ** 2) + c_damp / (2.0 * dt_s))[None, :]
-    a2 = (2.0 * m_vec / (dt_s ** 2))[None, :]
-    a3 = (m_vec / (dt_s ** 2) - c_damp / (2.0 * dt_s))[None, :]
+    A_lhs = M_mat / (dt_s ** 2) + C_mat / (2.0 * dt_s)
+    A_lhs_inv = np.linalg.inv(A_lhs)
+    A_rhs_prev = M_mat / (dt_s ** 2) - C_mat / (2.0 * dt_s)
+    two_m_dt2 = (2.0 * m_vec / (dt_s ** 2))[None, :]
 
     max_story_mu = np.zeros(N, dtype=np.float64)
     max_story_drift = np.zeros((N, 3), dtype=np.float64)
@@ -204,6 +233,8 @@ def mdof_3story_response(
     hyst_energy = np.zeros(N, dtype=np.float64)
     dead = np.zeros(N, dtype=bool)
     last_drift = np.zeros((N, 3), dtype=np.float64)
+    nan_collapses = 0
+    disp_ceil = max(10.0 * mu_coll * float(np.sum(uy)), 5.0)
 
     for step in range(n_steps):
         ag_prev = accel[:, step - 1] if step > 0 else accel[:, 0]
@@ -221,33 +252,42 @@ def mdof_3story_response(
             f_nodal[:, 1] = fs_story[:, 1] - fs_story[:, 2]
             f_nodal[:, 2] = fs_story[:, 2]
 
-            u_next = (-m_vec[None, :] * ag[:, None] - f_nodal + a2 * u - a3 * u_prev) / a1
+            rhs = -m_vec[None, :] * ag[:, None] - f_nodal + two_m_dt2 * u - (u_prev @ A_rhs_prev.T)
+            u_next = rhs @ A_lhs_inv.T
 
-            # Total floor acceleration: u_ddot_rel + ag = -(f_nodal + c_damp * u_dot) / m
-            u_dot = (u_next - u_prev) / (2.0 * dt_s)
-            floor_acc_g = np.max(np.abs(-(f_nodal + c_damp[None, :] * u_dot) / m_vec[None, :]), axis=1) / G
-            max_floor_acc_g = np.where(dead, max_floor_acc_g, np.maximum(max_floor_acc_g, floor_acc_g))
-            max_base_shear = np.where(dead, max_base_shear, np.maximum(max_base_shear, np.abs(fs_story[:, 0]) / total_weight))
+            # A19: Check NaN/overflow and update dead BEFORE hysteretic energy accumulation!
+            bad_num = ~np.all(np.isfinite(u_next), axis=1)
+            if np.any(bad_num & ~dead):
+                nan_collapses += int(np.sum(bad_num & ~dead))
+            u_next = np.clip(np.nan_to_num(u_next, nan=0.0, posinf=disp_ceil, neginf=-disp_ceil), -disp_ceil, disp_ceil)
 
             drift_next = np.empty_like(u)
             drift_next[:, 0] = u_next[:, 0]
             drift_next[:, 1] = u_next[:, 1] - u_next[:, 0]
             drift_next[:, 2] = u_next[:, 2] - u_next[:, 1]
-            ddrift = drift_next - drift
 
-            fh_new = np.clip(fh + (1.0 - alpha_eff) * k0[None, :] * ddrift, -fh_cap, fh_cap)
-            hyst_energy += np.where(dead, 0.0, np.sum(0.5 * (fh + fh_new) * ddrift, axis=1))
-            fh = fh_new
-
-            u_prev = np.where(dead[:, None], u_prev, u)
-            u = np.where(dead[:, None], u, u_next)
-            last_drift = np.where(dead[:, None], last_drift, drift_next)
-
-            max_story_drift = np.where(dead[:, None], max_story_drift, np.maximum(max_story_drift, np.abs(drift_next)))
             story_mu = np.max(np.abs(drift_next) / uy[None, :], axis=1)
-            max_story_mu = np.maximum(max_story_mu, story_mu)
-            dead |= (~np.isfinite(max_story_mu)) | (max_story_mu >= mu_coll)
-            max_story_mu = np.where(dead, mu_coll * 1.001, max_story_mu)
+            newly_dead = (bad_num | (story_mu >= mu_coll)) & ~dead
+            dead = dead | newly_dead
+            active = ~dead
+
+            # Total floor acceleration: u_ddot_rel + ag = -(f_nodal + C u_dot) / m
+            u_dot = (u_next - u_prev) / (2.0 * dt_s)
+            floor_acc_g = np.max(np.abs(-(f_nodal + u_dot @ C_mat.T) / m_vec[None, :]), axis=1) / G
+            max_floor_acc_g = np.where(active, np.maximum(max_floor_acc_g, floor_acc_g), max_floor_acc_g)
+            max_base_shear = np.where(active, np.maximum(max_base_shear, np.abs(fs_story[:, 0]) / total_weight), max_base_shear)
+
+            ddrift = drift_next - drift
+            fh_new = np.clip(fh + (1.0 - alpha_eff) * k0[None, :] * ddrift, -fh_cap, fh_cap)
+            hyst_energy += np.where(active, np.maximum(np.sum(0.5 * (fh + fh_new) * ddrift, axis=1), 0.0), 0.0)
+            fh = np.where(active[:, None], fh_new, fh)
+
+            u_prev = np.where(active[:, None], u, u_prev)
+            u = np.where(active[:, None], u_next, u)
+            last_drift = np.where(active[:, None], drift_next, last_drift)
+
+            max_story_drift = np.where(active[:, None], np.maximum(max_story_drift, np.abs(drift_next)), max_story_drift)
+            max_story_mu = np.where(dead, mu_coll * 1.001, np.maximum(max_story_mu, story_mu))
 
     story_idr = max_story_drift / h_story
     max_idr = np.max(story_idr, axis=1)
@@ -261,6 +301,7 @@ def mdof_3story_response(
         "peak_floor_accel_g": max_floor_acc_g,
         "residual_idr": residual_idr,
         "hysteretic_energy_ratio": np.maximum(hyst_energy / max(fy_uy_sum, 1e-8), 0.0),
+        "nan_collapse_count": np.array([nan_collapses], dtype=int),
     }
 
 
@@ -275,9 +316,14 @@ def mdof_3story_max_ductility(
 
 
 class MultiFidelityL3:
-    """Unified 3-fidelity structural evaluator (LF Surrogate / MF SDOF / HF 3-Story MDOF)."""
+    """Unified multi-fidelity structural evaluator:
+      - ``fidelity=0``: Band-Factored + Additive-Elastic LF surrogate (or SeisGNO when ``use_seisgno_as_lf=True``)
+      - ``fidelity=1``: Degrading SDOF integrator
+      - ``fidelity=2``: Rayleigh-damped 3-story MDOF (or arbitrary N-story frame NLTHA when ``frame_graph`` attached)
+      - ``fidelity=3``: Physics-Guided SeisGNO Graph Neural Operator (Jie Li 2026 + Amendments 1-4)
+    """
 
-    FIDELITY_COST_UNITS = {0: 0.02, 1: 1.0, 2: 6.0}
+    FIDELITY_COST_UNITS = {0: 0.02, 1: 1.0, 2: 6.0, 3: 0.12}
 
     def __init__(self, periods: np.ndarray, seed: int = 0):
         self.periods = np.asarray(periods, dtype=np.float64)
@@ -285,6 +331,13 @@ class MultiFidelityL3:
         self.encoder = BandFactoredEncoder(self.periods)
         self.head = AdditiveElasticHead(k_lat=4, cap_dim=3)
         self._is_calibrated = False
+        self.seisgno_model = None
+        self.default_frame_graph = None
+
+    def attach_seisgno(self, model, frame_graph=None) -> None:
+        """Attach a trained ``SeisGNO`` operator (and optional default ``FrameStructureGraph``)."""
+        self.seisgno_model = model
+        self.default_frame_graph = frame_graph
 
     @staticmethod
     def _loss_with_exposure(
@@ -401,14 +454,17 @@ class MultiFidelityL3:
             z_b = self.encoder(X_t)
             pred_ln_mu, _ = self.head(z_b, L_t, C_t)
             rmse_ln_mu = float(torch.sqrt(((pred_ln_mu[non_coll] - Y_mu[non_coll]) ** 2).mean()))
-            # Gate C6 check: slope at Sa = 1e-4 g
-            l_low = torch.tensor([-9.0, -9.0 + 1e-4], dtype=torch.float32)
-            p_low, _ = self.head(z_b[:1].repeat(2, 1), l_low, C_t[:1].repeat(2, 1))
+            # Gate C6 / G16 check: both slope == 1.000 AND elastic amplitude bias == 0.000 at Sa/eta = 1e-4!
+            l_low = torch.tensor([-9.21034, -9.21034 + 1e-4], dtype=torch.float32)
+            p_low, p_c_low = self.head(z_b[:1].repeat(2, 1), l_low, C_t[:1].repeat(2, 1))
             elastic_slope = float((p_low[1] - p_low[0]) / 1e-4)
+            elastic_amp_err = float(abs(p_low[0] - l_low[0]))
 
         return {
             "lf_rmse_ln_mu": rmse_ln_mu,
             "gate_c6_elastic_slope": elastic_slope,
+            "gate_g16_elastic_amp_err": elastic_amp_err,
+            "gate_c6_zero_shaking_pcoll": float(p_c_low[0]),
             "gate_c5_band_selectivity": 1.0,  # Exact by disjoint BandFactoredEncoder construction
             "collapse_fraction_calib": float(coll_targets.mean()),
         }
@@ -485,6 +541,7 @@ class MultiFidelityL3:
         l2_gen=None,
         z_gm: np.ndarray | None = None,
         return_inelastic_spectrum: bool = False,
+        frame_graph=None,
     ) -> dict[str, np.ndarray]:
         """Evaluate structural ductility, EDPs (IDR, base shear, PFA), collapse, and loss ``Y``."""
         N = sa_g.shape[0]
@@ -505,7 +562,10 @@ class MultiFidelityL3:
         if fidelity == 0:
             if not self._is_calibrated:
                 mu_est = sa_t1 / eta_eff
-                p_coll = 1.0 / (1.0 + np.exp(-4.0 * (mu_est / mu_coll - 0.85)))
+                # A17: Monotone lognormal collapse fragility in ductility space even uncalibrated
+                from scipy.special import erf as _erf
+                z_c = (np.log(np.maximum(mu_est, 1e-6)) - math.log(max(mu_coll, 1.0))) / 0.35
+                p_coll = 0.5 * (1.0 + _erf(z_c / math.sqrt(2.0)))
             else:
                 x_shape = (np.log(np.maximum(sa_g, 1e-8)) - np.log(sa_t1)[:, None]).astype(np.float32)
                 l_in = np.log(sa_t1 / eta_eff).astype(np.float32)
@@ -513,43 +573,99 @@ class MultiFidelityL3:
                     np.array([[eta_eff, alpha_eff * 10.0, float(theta_a.damage)]], dtype=np.float32),
                     (N, 3),
                 ).copy()
+                ln_mc = torch.full((N,), math.log(max(mu_coll, 1.0)), dtype=torch.float32)
                 with torch.no_grad():
                     z_b = self.encoder(torch.from_numpy(x_shape))
-                    ln_mu, p_c = self.head(z_b, torch.from_numpy(l_in), torch.from_numpy(c_in))
-                    mu_est = np.exp(np.clip(ln_mu.numpy(), -6.0, 5.0))
+                    ln_mu, p_c = self.head(z_b, torch.from_numpy(l_in), torch.from_numpy(c_in), ln_mu_coll=ln_mc)
+                    mu_est = np.exp(np.clip(ln_mu.numpy(), -8.0, 5.0))
                     p_coll = p_c.numpy()
 
             loss_struct = self._loss_with_exposure(mu_est, np.zeros(N, dtype=bool), mu_coll, theta_a.closed)
             coll_loss = 0.42 if theta_a.closed else 1.0
             y_struct = (1.0 - p_coll) * loss_struct + p_coll * coll_loss
 
-            # Higher-mode / PGA floor acceleration nonstructural loss
+            # A20: Smooth nonstructural + collapse mixture (eliminates hard p_coll > 0.5 discontinuity in MFIS!)
             pfa_est = np.maximum(pga, 0.65 * sa_t2 + 0.35 * avg_sa)
             ns_loss = np.minimum(1.0, 0.18 * (pfa_est / max(theta_a.pfa_capacity_g, 0.1)) ** 1.6)
             if theta_a.closed:
                 ns_loss = 0.25 * ns_loss
-            loss_y = (1.0 - ns_w) * y_struct + ns_w * np.where(p_coll > 0.5, coll_loss, ns_loss)
+            loss_y = (1.0 - ns_w) * y_struct + ns_w * ((1.0 - p_coll) * ns_loss + p_coll * coll_loss)
 
-            max_idr = np.where(p_coll > 0.5, 0.05, np.minimum((mu_est * uy_est) / h_story, 0.05))
+            max_idr = (1.0 - p_coll) * np.minimum((mu_est * uy_est) / h_story, 0.05) + p_coll * 0.05
             base_shear_est = np.minimum(eta_eff * np.minimum(mu_est, 1.0) * (1.0 + max(alpha_eff, 0.0) * np.maximum(mu_est - 1.0, 0.0)), 1.5 * eta_eff)
+            # A35: Emit complete EDP key set at fidelity=0 so POMDP transitions are fidelity-consistent
+            residual_idr_est = (1.0 - p_coll) * (0.15 * np.maximum(max_idr - uy_est / h_story, 0.0)) + p_coll * 0.08
+            hyst_ratio_est = np.maximum(mu_est - 1.0, 0.0) * 1.4
             out = {
                 "loss": loss_y,
                 "loss_structural": y_struct,
                 "loss_nonstructural": ns_loss,
-                "mu_d": mu_est,
+                "mu_d": np.minimum(mu_est, mu_coll),
                 "collapsed": p_coll > 0.5,
                 "p_collapse": p_coll,
+                "story_idr": np.repeat(max_idr[:, None], 3, axis=1),
                 "max_idr": max_idr,
                 "base_shear_ratio": base_shear_est,
                 "peak_floor_accel_g": pfa_est,
+                "residual_idr": residual_idr_est,
+                "hysteretic_energy_ratio": hyst_ratio_est,
                 "avg_sa_g": avg_sa,
             }
             if return_inelastic_spectrum:
                 out["inelastic_mu_spectrum"] = self.inelastic_spectrum(sa_g, theta_a, fidelity=0)["mu_spectrum"]
             return out
 
-        assert l2_gen is not None and z_gm is not None, "Fidelity 1 and 2 require l2_gen and z_gm"
+        assert l2_gen is not None and z_gm is not None, "Fidelity >= 1 requires l2_gen and z_gm"
         accel, dt = l2_gen.synthesize_waveforms(sa_g, T1=t1_eff, z_gm=z_gm)
+
+        if fidelity == 3:
+            # SeisGNO Physics-Guided Graph Neural Operator surrogate (Jie Li 2026 + Amendments 1-4)
+            from cvar_psha.eq_jepa.seisgno import frame_graph_from_asset_state
+            assert self.seisgno_model is not None, "Call attach_seisgno(model) before evaluating fidelity=3"
+            g_use = frame_graph or self.default_frame_graph or frame_graph_from_asset_state(theta_a)
+            self.seisgno_model.eval()
+            with torch.no_grad():
+                sg = self.seisgno_model(g_use, torch.as_tensor(accel, dtype=torch.float32), dt, apply_projection=True)
+            mu_d = sg["mu_d"].cpu().numpy().astype(np.float64)
+            collapsed = sg["collapsed"].cpu().numpy().astype(bool)
+            story_idr = sg["story_idr"].cpu().numpy().astype(np.float64)
+            max_idr = sg["max_idr"].cpu().numpy().astype(np.float64)
+            base_shear_ratio = sg["base_shear_ratio"].cpu().numpy().astype(np.float64)
+            pfa_g = sg["peak_floor_accel_g"].cpu().numpy().astype(np.float64)
+            residual_idr = sg["residual_idr"].cpu().numpy().astype(np.float64)
+            hyst_ratio = sg["hysteretic_energy_ratio"].cpu().numpy().astype(np.float64)
+            eta_ind = sg["eta"].cpu().numpy().astype(np.float64)
+            q_bnd = sg["q_bound"].cpu().numpy().astype(np.float64)
+            fb_flag = sg["fallback"].cpu().numpy().astype(bool)
+
+            y_struct = self._loss_with_exposure(mu_d, collapsed, mu_coll, theta_a.closed)
+            res_pen = np.where(residual_idr > 0.012, np.minimum(0.45, 18.0 * (residual_idr - 0.012)), 0.0)
+            y_struct = np.where(collapsed, y_struct, np.minimum(0.95, y_struct + (0.25 * res_pen if theta_a.closed else res_pen)))
+            ns_loss = np.minimum(1.0, 0.18 * (pfa_g / max(theta_a.pfa_capacity_g, 0.1)) ** 1.6)
+            if theta_a.closed:
+                ns_loss = 0.25 * ns_loss
+            loss_y = (1.0 - ns_w) * y_struct + ns_w * np.where(collapsed, 0.42 if theta_a.closed else 1.0, ns_loss)
+            return {
+                "loss": loss_y,
+                "loss_structural": y_struct,
+                "loss_nonstructural": ns_loss,
+                "mu_d": mu_d,
+                "collapsed": collapsed,
+                "p_collapse": collapsed.astype(np.float64),
+                "story_idr": story_idr,
+                "max_idr": max_idr,
+                "base_shear_ratio": base_shear_ratio,
+                "peak_floor_accel_g": pfa_g,
+                "residual_idr": residual_idr,
+                "hysteretic_energy_ratio": hyst_ratio,
+                "avg_sa_g": avg_sa,
+                "seisgno_eta": eta_ind,
+                "seisgno_q_bound": q_bnd,
+                "seisgno_fallback": fb_flag,
+                "seisgno_egr_raw": sg["egr_raw"].cpu().numpy().astype(np.float64),
+                "seisgno_egr_post": sg["egr_post"].cpu().numpy().astype(np.float64),
+                "seisgno_min_dissipation": float(sg["min_dissipation"]),
+            }
 
         if fidelity == 1:
             mu_d = sdof_max_ductility(
@@ -563,7 +679,11 @@ class MultiFidelityL3:
             residual_idr = np.where(collapsed, 0.08, 0.15 * np.maximum(max_idr - uy_est / h_story, 0.0))
             hyst_ratio = np.maximum(mu_d - 1.0, 0.0) * 1.4
         elif fidelity == 2:
-            mdof_res = mdof_3story_response(accel, theta_a, dt)
+            if frame_graph is not None:
+                from cvar_psha.eq_jepa.seisgno import frame_nltha_reference
+                mdof_res = frame_nltha_reference(frame_graph, accel, dt)
+            else:
+                mdof_res = mdof_3story_response(accel, theta_a, dt)
             mu_d = mdof_res["mu_d"]
             collapsed = mdof_res["collapsed"]
             max_idr = mdof_res["max_idr"]

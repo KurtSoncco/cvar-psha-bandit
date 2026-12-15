@@ -127,6 +127,8 @@ class ParticleBeliefState:
         seed: int = 0,
     ):
         self.n_particles = int(n_particles)
+        self._seed = int(seed)
+        self._copy_counter = 0
         self.rng = np.random.default_rng(seed)
         damages = np.clip(self.rng.normal(damage_mean, damage_std, size=self.n_particles), 0.0, 0.88)
         etas = np.clip(self.rng.normal(eta_init, 0.02, size=self.n_particles), 0.12, 0.50)
@@ -144,9 +146,14 @@ class ParticleBeliefState:
         self.weights = np.full(self.n_particles, 1.0 / self.n_particles, dtype=np.float64)
 
     def copy(self) -> "ParticleBeliefState":
+        """CRN-safe copy (A31): never advances ``self.rng`` so planning calls cannot perturb env noise."""
+        self._copy_counter += 1
         clone = ParticleBeliefState.__new__(ParticleBeliefState)
         clone.n_particles = self.n_particles
-        clone.rng = np.random.default_rng(int(self.rng.integers(0, 2**31 - 1)))
+        clone._seed = self._seed
+        clone._copy_counter = 0
+        # Deterministic independent child stream derived from (self._seed, counter) without consuming self.rng!
+        clone.rng = np.random.default_rng(np.random.SeedSequence([self._seed, 9973, self._copy_counter]))
         clone.particles = list(self.particles)
         clone.weights = self.weights.copy()
         return clone
@@ -231,6 +238,10 @@ class PortfolioSiteSpec:
     true_state: AssetCapacityState = AssetCapacityState()
     vs30_mps: float = 760.0
     fragility_curve: LognormalFragilitySpec | None = None
+    n_stories: int = 3
+    n_bays: int = 2
+    span_m: float = 6.0
+    frame_graph: object | None = None
 
 
 CALIFORNIA_10SITE_PORTFOLIO: tuple[PortfolioSiteSpec, ...] = (
@@ -306,16 +317,26 @@ class SeismicAssetPOMDP:
             else:
                 im_eff = max(im_eff, float(np.exp(np.mean(np.log(s_arr)))))
 
-        # Aging + post-shaking hidden damage transition on true asset
+        # Aging + post-shaking hidden damage transition on true asset (A35: single Park-Ang path, no double counting!)
         dt_yr = dt_days / 365.25
         d_age = 0.015 * dt_yr
         eta_eff, _, _ = self.true_state.effective_params()
-        mu_real = im_eff / max(eta_eff, 0.05) if im_eff > 0.02 else 0.0
-        d_eq = 0.045 * max(mu_real - 0.9, 0.0) ** 1.25
         if realized_edps is not None:
+            # Single Park-Ang damage increment driven purely by structural EDPs (IDR + hysteretic energy)
             hyst_r = float(realized_edps.get("hysteretic_energy_ratio", 0.0))
             max_idr = float(realized_edps.get("max_idr", 0.0))
-            d_eq += 0.015 * min(hyst_r, 8.0) + 1.5 * max(max_idr - 0.015, 0.0)
+            if not math.isfinite(hyst_r):
+                hyst_r = 0.0
+            if not math.isfinite(max_idr):
+                max_idr = 0.0
+            # Park-Ang (1985): D_inc = max_idr / idr_u + beta_pa * E_H / (F_y u_y mu_u), calibrated to [0, 0.95]
+            idr_u = 0.06
+            beta_pa = 0.15
+            d_eq = 0.35 * max(max_idr / idr_u - 0.08, 0.0) + beta_pa * 0.12 * min(max(hyst_r, 0.0), 10.0)
+        else:
+            # Calibrated IM-proxy fallback when structural EDPs are not supplied
+            mu_real = im_eff / max(eta_eff, 0.05) if im_eff > 0.02 else 0.0
+            d_eq = 0.045 * max(mu_real - 0.9, 0.0) ** 1.25
         if realized_loss >= 0.99:
             new_d = 0.95
         else:

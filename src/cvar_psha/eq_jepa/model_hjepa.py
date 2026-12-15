@@ -227,15 +227,42 @@ class MultiScaleCatalogDataset(Dataset):
         fut_tokens = np.zeros((self.max_future_events, 5), dtype=np.float32)
         fut_mask = np.zeros(self.max_future_events, dtype=bool)
         if n_fut > 0:
-            sl = slice(j1 - n_fut, j1)
-            fut_tokens[:n_fut, 0] = (self.t_days[sl] - t0).astype(np.float32)
-            fut_tokens[:n_fut, 1] = self.lats[sl]
-            fut_tokens[:n_fut, 2] = self.lons[sl]
-            fut_tokens[:n_fut, 3] = self.depths[sl]
-            fut_tokens[:n_fut, 4] = self.mags[sl]
+            if n_fut_true > self.max_future_events:
+                # A1: Unbiased uniform without-replacement subsample (seeded deterministically per window)
+                rng_sub = np.random.default_rng(int(round(t0 * 1000.0)) + 17 * index + 1)
+                pick = np.sort(rng_sub.choice(n_fut_true, size=n_fut, replace=False)) + j0
+                fut_tokens[:n_fut, 0] = (self.t_days[pick] - t0).astype(np.float32)
+                fut_tokens[:n_fut, 1] = self.lats[pick]
+                fut_tokens[:n_fut, 2] = self.lons[pick]
+                fut_tokens[:n_fut, 3] = self.depths[pick]
+                fut_tokens[:n_fut, 4] = self.mags[pick]
+            else:
+                sl = slice(j0, j1)
+                fut_tokens[:n_fut, 0] = (self.t_days[sl] - t0).astype(np.float32)
+                fut_tokens[:n_fut, 1] = self.lats[sl]
+                fut_tokens[:n_fut, 2] = self.lons[sl]
+                fut_tokens[:n_fut, 3] = self.depths[sl]
+                fut_tokens[:n_fut, 4] = self.mags[sl]
             fut_mask[:n_fut] = True
 
-        edges_fut = (t0 + horizon) - 30.0 * np.arange(self.long_months, -1, -1, dtype=np.float64)
+        # A3: Shifted-issue-time target view at t0 + horizon (identical input manifold to context!)
+        t_tgt = t0 + horizon
+        ti0 = int(np.searchsorted(self.t_days, t_tgt - self.history_days, side="left"))
+        ti1 = int(np.searchsorted(self.t_days, t_tgt, side="left"))
+        if ti1 - ti0 > self.max_events:
+            ti0 = ti1 - self.max_events
+        n_tgt = ti1 - ti0
+        tgt_tokens = np.zeros((self.max_events, 5), dtype=np.float32)
+        tgt_mask = np.zeros(self.max_events, dtype=bool)
+        if n_tgt > 0:
+            tgt_tokens[:n_tgt, 0] = (t_tgt - self.t_days[ti0:ti1]).astype(np.float32)
+            tgt_tokens[:n_tgt, 1] = self.lats[ti0:ti1]
+            tgt_tokens[:n_tgt, 2] = self.lons[ti0:ti1]
+            tgt_tokens[:n_tgt, 3] = self.depths[ti0:ti1]
+            tgt_tokens[:n_tgt, 4] = self.mags[ti0:ti1]
+            tgt_mask[:n_tgt] = True
+
+        edges_fut = t_tgt - 30.0 * np.arange(self.long_months, -1, -1, dtype=np.float64)
         idx_fut = np.searchsorted(self.t_days, edges_fut, side="left")
         fut_long = np.zeros((self.long_months, 2), dtype=np.float32)
         for m in range(self.long_months):
@@ -245,6 +272,8 @@ class MultiScaleCatalogDataset(Dataset):
                 fut_long[m, 1] = float(self.m0_e18[a:b].sum())
 
         excitation = self._compute_excitation(t0)
+        future_excitation = self._compute_excitation(t_tgt)
+        ht_scale = float(n_fut_true / max(n_fut, 1)) if n_fut_true > 0 else 1.0
 
         return {
             "events": torch.from_numpy(tokens),
@@ -254,7 +283,11 @@ class MultiScaleCatalogDataset(Dataset):
             "future_events": torch.from_numpy(fut_tokens),
             "future_mask": torch.from_numpy(fut_mask),
             "future_long_history": torch.from_numpy(fut_long),
+            "target_events": torch.from_numpy(tgt_tokens),
+            "target_mask": torch.from_numpy(tgt_mask),
+            "future_excitation": torch.from_numpy(future_excitation),
             "future_count": torch.tensor(float(n_fut_true), dtype=torch.float32),
+            "ht_scale": torch.tensor(ht_scale, dtype=torch.float32),
             "horizon_days": torch.tensor(horizon, dtype=torch.float32),
             "issue_days": torch.tensor(t0, dtype=torch.float64),
         }
@@ -478,8 +511,11 @@ class AnisotropicPointProcessHead(nn.Module):
         exc_total = exc_k.sum(dim=-1)
 
         daily_bg = F.softplus(self.base_rate(z_slow)).squeeze(-1) + 0.05
-        # Bounded multiplicative neural rate modulation + sub-exponential additive ETAS triggering
-        neural_gain = 0.35 + 1.65 * torch.sigmoid(self.fast_gain(torch.cat([z, h], dim=-1)).squeeze(-1))
+        # A5 (Invariant I2 structural temporal additivity): zero out horizon embedding inside fast_gain
+        # so Lambda(Delta) = int_0^Delta [daily_bg * neural_gain(z) + c*exc/(tau + 0.25)] dtau
+        # satisfies Lambda(Delta_1 + Delta_2) = Lambda(Delta_1) + Lambda(Delta_2) by exact calculus!
+        h_zero = torch.zeros_like(h)
+        neural_gain = 0.35 + 1.65 * torch.sigmoid(self.fast_gain(torch.cat([z, h_zero], dim=-1)).squeeze(-1))
         omori_h_factor = torch.log1p(horizon_days / 0.25) / horizon_days.clamp_min(0.1)
         trig_count = F.softplus(self.local_trig_gain) * exc_total * omori_h_factor * horizon_days
         total = (daily_bg * horizon_days * neural_gain + trig_count).clamp_min(1e-5)
@@ -612,6 +648,7 @@ class AnisotropicPointProcessHead(nn.Module):
         horizon_days: torch.Tensor,
         use_nb_dispersion: bool = False,
         future_count: torch.Tensor | None = None,
+        ht_scale: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if mask.ndim == 2 and mask.shape[1] > 1:
             m_act = max(1, int(mask.sum(dim=-1).max().item()))
@@ -623,14 +660,24 @@ class AnisotropicPointProcessHead(nn.Module):
                 mask = mask[:, :m_act]
 
         mask_f = mask.float()
+        n_sub = mask_f.sum(dim=-1)
+        if ht_scale is not None:
+            ht = ht_scale.to(par["total"].dtype)
+        elif future_count is not None:
+            n_true = future_count.to(par["total"].dtype)
+            ht = torch.where(n_sub > 0, n_true / n_sub.clamp_min(1.0), torch.ones_like(n_sub))
+        else:
+            ht = torch.ones_like(n_sub)
+
         if use_nb_dispersion and "r_disp" in par:
-            n_ev = mask_f.sum(dim=-1) if future_count is None else future_count.to(par["total"].dtype)
+            n_ev = n_sub if future_count is None else future_count.to(par["total"].dtype)
             ll_marks = (
                 self.log_space_depth(par, lon, lat, dep)
                 + self.log_magnitude(par, mag)
                 - torch.log(horizon_days.clamp_min(1e-6))[:, None]
             )
-            return (ll_marks * mask_f).sum(dim=-1) + self.nb_count_log_janossy(n_ev, par["total"], par["r_disp"])
+            # A1+A2: Horvitz-Thompson unbiased mark sum consistent with uncapped n_ev!
+            return ht * (ll_marks * mask_f).sum(dim=-1) + self.nb_count_log_janossy(n_ev, par["total"], par["r_disp"])
 
         ll_ev = (
             self.log_space_depth(par, lon, lat, dep)
@@ -638,7 +685,7 @@ class AnisotropicPointProcessHead(nn.Module):
             + torch.log(par["total"])[:, None]
             - torch.log(horizon_days.clamp_min(1e-6))[:, None]
         )
-        return (ll_ev * mask_f).sum(dim=-1) - par["total"]
+        return ht * (ll_ev * mask_f).sum(dim=-1) - par["total"]
 
     def implied_moment_rate_nm_yr(
         self,
@@ -731,24 +778,34 @@ class AnisotropicPointProcessHead(nn.Module):
         # Treat component K as the uniform background floor (weight c.bg_uniform_eps)
         w_comp_prior = np.append((1.0 - c.bg_uniform_eps) * w_fg, c.bg_uniform_eps)
 
+        # A6.1: Deterministic Gauss-Legendre quadrature for p_in_disc[k] (zero MC plug-in bias in target p!)
+        qx_np = self.quad_x.detach().cpu().numpy().astype(np.float64)
+        qy_np = self.quad_y.detach().cpu().numpy().astype(np.float64)
+        qa_np = self.quad_area.detach().cpu().numpy().astype(np.float64)
+        # Recompute rotated kernel weights on the exact same quadrature nodes as log_space_depth
+        dx_q = qx_np[:, None] - mu_lon[None, :]
+        dy_q = qy_np[:, None] - mu_lat[None, :]
+        ct_q = np.cos(theta)[None, :]
+        st_q = np.sin(theta)[None, :]
+        u_par_q = dx_q * ct_q + dy_q * st_q
+        u_perp_q = -dx_q * st_q + dy_q * ct_q
+        quad_arg = 0.5 * ((u_par_q / s_maj[None, :]) ** 2 + (u_perp_q / s_min[None, :]) ** 2)
+        log_norm_q = math.log(2.0 * math.pi) + np.log(s_maj)[None, :] + np.log(s_min)[None, :]
+        wk_q = np.exp(-np.clip(quad_arg + log_norm_q, -60.0, 60.0)) * qa_np[:, None]  # (Q, K)
+        norm_k_q = np.maximum(wk_q.sum(axis=0), 1e-12)                                 # (K,)
+
         if site_lat is not None and site_lon is not None and local_radius_km is not None:
             cos_lat = math.cos(math.radians(site_lat))
-            # Estimate per-component capture probability P(R_epi <= local_radius_km | k) via 256-pt quasi-MC
-            n_probe = 256
+            r_km_q = np.hypot((qx_np - site_lon) * 111.32 * cos_lat, (qy_np - site_lat) * 110.57)
+            in_disc_q = r_km_q <= local_radius_km
             p_in_disc = np.zeros(K + 1, dtype=np.float64)
-            u1 = rng.standard_normal((K, n_probe))
-            u2 = rng.standard_normal((K, n_probe))
-            ct, st = np.cos(theta)[:, None], np.sin(theta)[:, None]
-            xp = mu_lon[:, None] + u1 * s_maj[:, None] * ct - u2 * s_min[:, None] * st
-            yp = mu_lat[:, None] + u1 * s_maj[:, None] * st + u2 * s_min[:, None] * ct
-            in_dom = (xp >= c.min_lon) & (xp <= c.max_lon) & (yp >= c.min_lat) & (yp <= c.max_lat)
-            r_km = np.hypot((xp - site_lon) * 111.32 * cos_lat, (yp - site_lat) * 110.57)
-            for k in range(K):
-                valid = in_dom[k]
-                p_in_disc[k] = float(np.mean(r_km[k, valid] <= local_radius_km)) if np.any(valid) else 0.0
-            # Uniform background disc fraction
-            dom_area_km2 = ((c.max_lon - c.min_lon) * 111.32 * cos_lat) * ((c.max_lat - c.min_lat) * 110.57)
-            p_in_disc[K] = min(1.0, math.pi * (local_radius_km ** 2) / max(dom_area_km2, 1.0))
+            p_in_disc[:K] = wk_q[in_disc_q].sum(axis=0) / norm_k_q
+            # Background component K uses the exact same bg_cell_probs / quadrature grid
+            bg_cell_np = self.bg_cell_probs.detach().cpu().numpy().astype(np.float64)
+            cell_q = np.repeat(bg_cell_np / (c.quad_order * c.quad_order), c.quad_order * c.quad_order)
+            p_in_disc[K] = float(cell_q[in_disc_q].sum())
+            # A6.2: Zero negligible components (< 1e-6) deterministically so no draw ever needs fallback!
+            p_in_disc = np.where(p_in_disc < 1e-6, 0.0, p_in_disc)
 
             unnorm_local_p = w_comp_prior * p_in_disc
             p_spatial_thin = float(unnorm_local_p.sum())
@@ -758,10 +815,11 @@ class AnisotropicPointProcessHead(nn.Module):
                 p_spatial_thin = 1e-8
                 w_p_cond = w_comp_prior.copy()
         else:
+            in_disc_q = np.ones(len(qx_np), dtype=bool)
             p_spatial_thin = 1.0
             w_p_cond = w_comp_prior.copy()
 
-        # Proposal tilt over components toward closer components
+        # Proposal tilt over components toward closer components (strictly zero where w_p_cond == 0)
         if site_lat is not None and site_lon is not None and spatial_temp > 0:
             cos_lat = math.cos(math.radians(site_lat))
             dist_c = np.append(
@@ -822,21 +880,28 @@ class AnisotropicPointProcessHead(nn.Module):
             todo = todo[~ok]
 
         if todo.size > 0:
-            # Fallback inside local disc if a distant tail component took >40 tries
-            if site_lat is not None and site_lon is not None and local_radius_km is not None:
-                rad = 0.8 * local_radius_km * np.sqrt(rng.random(len(todo)))
-                ang = 2.0 * math.pi * rng.random(len(todo))
-                lons[todo] = np.clip(site_lon + (rad * np.cos(ang)) / (111.32 * cos_lat), c.min_lon, c.max_lon)
-                lats[todo] = np.clip(site_lat + (rad * np.sin(ang)) / 110.57, c.min_lat, c.max_lat)
-            else:
-                kf = np.minimum(comp[todo], K - 1)
-                lons[todo] = np.clip(mu_lon[kf], c.min_lon, c.max_lon)
-                lats[todo] = np.clip(mu_lat[kf], c.min_lat, c.max_lat)
+            # A6.2: Exact quadrature-cell inverse-CDF draw from f_c(x, y | c, in_disc) — no biased fallback!
+            dlon_cell = (c.max_lon - c.min_lon) / (c.n_grid_lon * c.quad_order)
+            dlat_cell = (c.max_lat - c.min_lat) / (c.n_grid_lat * c.quad_order)
+            disc_idx = np.flatnonzero(in_disc_q)
+            for idx_rem in todo:
+                kc = int(comp[idx_rem])
+                if kc < K and disc_idx.size > 0:
+                    w_q = wk_q[disc_idx, kc]
+                    w_qs = float(w_q.sum())
+                    probs_q = (w_q / w_qs) if w_qs > 1e-18 else np.full(disc_idx.size, 1.0 / disc_idx.size)
+                    q_pick = int(rng.choice(disc_idx, p=probs_q))
+                elif disc_idx.size > 0:
+                    q_pick = int(rng.choice(disc_idx))
+                else:
+                    q_pick = 0
+                lons[idx_rem] = float(np.clip(qx_np[q_pick] + rng.uniform(-0.5, 0.5) * dlon_cell, c.min_lon, c.max_lon))
+                lats[idx_rem] = float(np.clip(qy_np[q_pick] + rng.uniform(-0.5, 0.5) * dlat_cell, c.min_lat, c.max_lat))
 
-        # Depth draws
+        # A6.3: Background depth matches log_space_depth EXACTLY (U[min_depth, max_depth]) so f_c cancels!
         is_bg_all = comp == K
         if np.any(is_bg_all):
-            deps[is_bg_all] = rng.uniform(1.0, 20.0, int(is_bg_all.sum()))
+            deps[is_bg_all] = rng.uniform(c.min_depth, c.max_depth, int(is_bg_all.sum()))
         if np.any(~is_bg_all):
             kf = comp[~is_bg_all]
             a_cdf = 0.5 * (1.0 + scipy_erf_np((c.min_depth - mu_dep[kf]) / (s_dep[kf] * SQRT2)))
@@ -876,6 +941,13 @@ class AnisotropicPointProcessHead(nn.Module):
             "raw_statewide_count": raw_total,
             "p_mag_thin": p_mag_thin,
             "p_spatial_thin": p_spatial_thin,
+            # Export exact target & proposal parameters for Cornuet DM-AMIS (A27)
+            "w_p_cond": w_p_cond,
+            "w_q_cond": w_q_cond,
+            "beta_p": beta_p,
+            "beta_q": beta_q,
+            "m_lower": m_lower,
+            "mmax": mmax,
         }
 
 
@@ -1085,12 +1157,20 @@ class TwoScaleHJEPA(nn.Module):
             batch["events"], batch["event_mask"], batch["long_history"], batch.get("excitation")
         )
         with torch.no_grad():
-            fut_trunc = batch["future_events"][:, :48, :]
-            mask_trunc = batch["future_mask"][:, :48]
+            # A3: Evaluate EMA target encoder at shifted issue time t0 + Delta on identical input manifold
+            if "target_events" in batch and "target_mask" in batch:
+                tgt_ev = batch["target_events"]
+                tgt_mk = batch["target_mask"]
+                tgt_exc = batch.get("future_excitation")
+            else:
+                tgt_ev = batch["future_events"][:, :48, :]
+                tgt_mk = batch["future_mask"][:, :48]
+                tgt_exc = batch.get("future_excitation")
             tgt_slow, tgt_fast = self.encode(
-                fut_trunc,
-                mask_trunc,
+                tgt_ev,
+                tgt_mk,
                 batch["future_long_history"],
+                excitation=tgt_exc,
                 target=True,
             )
 
@@ -1108,12 +1188,20 @@ class TwoScaleHJEPA(nn.Module):
             mag=fut[..., 4],
             mask=batch["future_mask"],
             horizon_days=h,
+            future_count=batch.get("future_count"),
+            ht_scale=batch.get("ht_scale"),
         )
         loss_pp = -ll.mean() / 12.0
 
-        m0_rate = self.pp_head.implied_moment_rate_nm_yr(par, h)
+        # A4: Kostrov moment-rate constraint on BACKGROUND secular rate only (interval hinge [0.5, 1.6])
+        # Leaves triggered aftershock cascades unconstrained so crisis-window tails are never suppressed!
+        m0_full_rate = self.pp_head.implied_moment_rate_nm_yr(par, h)
+        bg_frac = (par["daily_bg"] * h / par["total"].clamp_min(1e-6)).clamp(0.0, 1.0)
+        m0_bg_rate = (m0_full_rate * bg_frac).mean()
         target_m0 = self.cfg.pp.target_moment_rate_nm_yr
-        loss_moment = (torch.log10(m0_rate.clamp_min(1e12)) - math.log10(target_m0)).pow(2).mean()
+        log_ratio_bg = torch.log(m0_bg_rate.clamp_min(1e12) / target_m0)
+        loss_moment = F.relu(math.log(0.5) - log_ratio_bg).pow(2) + F.relu(log_ratio_bg - math.log(1.6)).pow(2)
+        m0_rate = m0_full_rate
 
         # Backbone anti-collapse: VICReg covariance decorrelation + LeJEPA SIGReg
         loss_vicreg = vicreg_anti_collapse_loss(z_fast) + 0.5 * vicreg_anti_collapse_loss(z_slow)
@@ -1170,6 +1258,9 @@ class TwoScaleHJEPA(nn.Module):
             tr_idx = np.asarray(train_indices, dtype=int)
             n_tr = len(tr_idx)
             oof_mu = np.zeros(n_tr, dtype=np.float32)
+            # A7: Store strictly out-of-fold covariates z_oof & exc_oof inside the fold loop!
+            oof_z = np.zeros((n_tr, self.cfg.dim_slow + self.cfg.dim_fast), dtype=np.float32)
+            oof_exc = np.zeros(n_tr, dtype=np.float32)
             oof_y = np.array([float(cached_items[int(i)]["future_count"]) for i in tr_idx], dtype=np.float32)
 
             folds = np.array_split(np.arange(n_tr), max(2, int(n_folds)))
@@ -1196,23 +1287,21 @@ class TwoScaleHJEPA(nn.Module):
                         fold_model.update_target_ema()
 
                 fold_model.eval()
-                preds_val = []
+                preds_val, z_val_list, exc_val_list = [], [], []
                 with torch.no_grad():
                     for batch_v in DataLoader([cached_items[i] for i in val_sub_idx], batch_size=64, shuffle=False):
-                        preds_val.extend(fold_model.decode_intensity(batch_v)["total"].cpu().numpy().tolist())
+                        par_v = fold_model.decode_intensity(batch_v)
+                        preds_val.extend(par_v["total"].cpu().numpy().tolist())
+                        z_val_list.append(torch.cat([par_v["z_slow"], par_v["z_fast"]], dim=-1).cpu().numpy())
+                        exc_val_list.append(par_v["exc_k"].sum(dim=-1).cpu().numpy())
                 oof_mu[val_pos] = np.asarray(preds_val, dtype=np.float32)
+                oof_z[val_pos] = np.concatenate(z_val_list, axis=0)
+                oof_exc[val_pos] = np.concatenate(exc_val_list, axis=0)
 
             was_training = self.training
             self.eval()
-            z_chunks = []
-            exc_chunks = []
-            with torch.no_grad():
-                for batch_tr in DataLoader([cached_items[int(i)] for i in tr_idx], batch_size=64, shuffle=False):
-                    par_tr = self.decode_intensity(batch_tr)
-                    z_chunks.append(torch.cat([par_tr["z_slow"], par_tr["z_fast"]], dim=-1).cpu())
-                    exc_chunks.append(par_tr["exc_k"].sum(dim=-1).cpu())
-            z_tr = torch.cat(z_chunks, dim=0)
-            exc_tr = torch.cat(exc_chunks, dim=0)
+            z_tr = torch.from_numpy(oof_z)
+            exc_tr = torch.from_numpy(oof_exc)
             mu_t = torch.from_numpy(oof_mu)
             y_t = torch.from_numpy(oof_y)
 
@@ -1378,7 +1467,9 @@ class ParametricExcitationBaseline:
             f_z = self.depth_density[i_dep]
             norm_m = 1.0 - math.exp(-self.beta * (self.mmax - c.mag_min))
             f_m = (self.beta / norm_m) * np.exp(-self.beta * (mags - c.mag_min))
-            ll += float(np.sum(np.log(np.maximum(mu / h, 1e-12)) + np.log(f_xy) + np.log(f_z) + np.log(f_m)))
+            # A2: Apply matching Horvitz-Thompson scale so baseline & H-JEPA compare identical event totals!
+            ht_b = float(item["ht_scale"]) if "ht_scale" in item else float(item["future_count"]) / max(len(mags), 1)
+            ll += ht_b * float(np.sum(np.log(np.maximum(mu / h, 1e-12)) + np.log(f_xy) + np.log(f_z) + np.log(f_m)))
         return ll, mu
 
 

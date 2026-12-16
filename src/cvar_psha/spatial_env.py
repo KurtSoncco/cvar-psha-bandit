@@ -11,6 +11,7 @@ Leaf metric: L = sum_k PGA_k under a simple distance-attenuated GMPE.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from itertools import product
 from typing import Any
@@ -19,6 +20,29 @@ import numpy as np
 
 
 NODE_NAMES = ("geometry", "gmm", "magnitude", "rupture")
+# BSSA14 PGA tau2 / phi2 (same values as cvar_psha.eq_jepa.bssa14.TAU2[1], PHI2[1]; kept
+# local so this module does not import the torch-dependent eq_jepa package).
+_BSSA14_PGA_TAU2 = 0.348
+_BSSA14_PGA_PHI2 = 0.495
+
+
+def jayaram_baker_2009_range_km(period_s: float = 0.0, vs30_clustered: bool = False) -> float:
+    """Range b (km) of the Jayaram & Baker (2009) within-event correlation model.
+
+    J&B 2009 Eqs. 17-19 (Literature_MD/GMM/Variability and Spatial Correlation/2009 -
+    Jayaram - Correlation model for spatially distributed ground-motion
+    intensities.md#L232-L248): T < 1 s, case 1: b = 8.5 + 17.2 T; case 2 (clustered
+    Vs30): b = 40.7 - 15.0 T; T >= 1 s: b = 22.0 + 3.7 T. ``period_s = 0`` for PGA.
+    """
+    t = float(period_s)
+    if t < 1.0:
+        return 40.7 - 15.0 * t if vs30_clustered else 8.5 + 17.2 * t
+    return 22.0 + 3.7 * t
+
+
+def jayaram_baker_2009_rho(h_km: np.ndarray, range_km: float) -> np.ndarray:
+    """Within-event correlation rho(h) = exp(-3 h / b), J&B 2009 Eq. 20 (#L252-L254)."""
+    return np.exp(-3.0 * np.asarray(h_km, dtype=float) / float(range_km))
 MANAGER_DEPTHS = (0, 1)
 WORKER_DEPTHS = (2, 3)
 
@@ -37,6 +61,19 @@ class GMMBranch:
     mu_a: float  # intercept in mu(M) = mu_a + mu_b * (M - Mref)
     mu_b: float
     sigma: float
+    # Between-event (tau) / within-event (phi) split of ``sigma``. If omitted, sigma is
+    # split in the BSSA14 PGA proportion for M >= 5.5 (tau2 = 0.348, phi2 = 0.495;
+    # Boore et al. 2014 Eqs. 13, 14, 17), so tau^2 + phi^2 = sigma^2 is preserved.
+    tau: float | None = None
+    phi: float | None = None
+
+    def tau_phi(self) -> tuple[float, float]:
+        if self.tau is not None and self.phi is not None:
+            return float(self.tau), float(self.phi)
+        if self.tau is not None or self.phi is not None:
+            raise ValueError("give both tau and phi, or neither")
+        s = math.hypot(_BSSA14_PGA_TAU2, _BSSA14_PGA_PHI2)
+        return self.sigma * _BSSA14_PGA_TAU2 / s, self.sigma * _BSSA14_PGA_PHI2 / s
 
 
 @dataclass(frozen=True)
@@ -96,7 +133,15 @@ class SpatialPortfolioEnv:
         r0: float = 5.0,
         m_ref: float = 6.0,
         rng: np.random.Generator | None = None,
+        correlated_residuals: bool = True,
+        corr_range_km: float | None = None,
     ):
+        """``correlated_residuals``: if True (default), ln PGA residuals are a between-event
+        term shared by all sites plus within-event terms with the Jayaram & Baker (2009)
+        exponential correlation, range ``corr_range_km`` (default: J&B case 1 at PGA,
+        b = 8.5 km). Site coordinates are taken to be in km. If False, the earlier iid
+        model (independent N(0, sigma^2) per site) is used, for comparison only.
+        """
         self.sites = sites or default_sites(10)
         self.geometries = geometries or default_geometries()
         self.gmms = gmms or default_gmms()
@@ -136,6 +181,21 @@ class SpatialPortfolioEnv:
         )
 
         self.site_xy = np.asarray([[s.x, s.y] for s in self.sites], dtype=float)
+
+        # Residual model (Baker 2021, Seismic Hazard and Risk Analysis, §11.4.2 steps 3-4,
+        # Books/Seismology/2022 - Baker - ...md#L5255-L5256): between-event dB ~ N(0, tau^2)
+        # shared by all sites; within-event dW ~ N(0, phi^2 R) with R_jk = rho(h_jk).
+        self.correlated_residuals = bool(correlated_residuals)
+        self.corr_range_km = float(
+            jayaram_baker_2009_range_km(0.0) if corr_range_km is None else corr_range_km
+        )
+        tp = np.asarray([g.tau_phi() for g in self.gmms], dtype=float)
+        self.gmm_tau = tp[:, 0]
+        self.gmm_phi = tp[:, 1]
+        h = np.linalg.norm(self.site_xy[:, None, :] - self.site_xy[None, :, :], axis=2)
+        self.site_dist_km = h
+        self.within_corr = jayaram_baker_2009_rho(h, self.corr_range_km)
+        self._within_chol = np.linalg.cholesky(self.within_corr + 1e-10 * np.eye(len(self.sites)))
 
     def reset(self) -> tuple[tuple[int, ...], dict[str, Any]]:
         return (), {"depth": 0}
@@ -210,8 +270,14 @@ class SpatialPortfolioEnv:
             + mu_b[:, None] * (m[:, None] - self.m_ref)
             - self.gamma_atten * np.log(dist + self.r0)
         )
-        eps = self.rng.normal(0.0, 1.0, size=mu.shape) * sigma[:, None]
-        return np.exp(mu + eps)
+        if not self.correlated_residuals:
+            eps = self.rng.normal(0.0, 1.0, size=mu.shape) * sigma[:, None]
+            return np.exp(mu + eps)
+        tau = self.gmm_tau[gmm_i]
+        phi = self.gmm_phi[gmm_i]
+        d_b = self.rng.normal(0.0, 1.0, size=n) * tau                       # one per event
+        d_w = (self.rng.normal(0.0, 1.0, size=mu.shape) @ self._within_chol.T) * phi[:, None]
+        return np.exp(mu + d_b[:, None] + d_w)
 
     def step(
         self,

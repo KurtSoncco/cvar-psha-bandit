@@ -35,7 +35,8 @@ from torch.utils.data import Dataset
 
 from cvar_psha.eq_jepa.catalog import EarthquakeEvent, RegionBounds
 from cvar_psha.eq_jepa.model import EQJEPAConfig
-from cvar_psha.eq_jepa.model_pp import _trunc_norm_logpdf, SQRT2
+from cvar_psha.eq_jepa.data import select_triggering_history
+from cvar_psha.eq_jepa.model_pp import MmaxFloorMixin, _trunc_norm_logpdf, truncated_gr_logpdf, SQRT2
 from cvar_psha.eq_jepa.model_v2 import (
     EventFeatureEmbedding,
     LongHistoryEncoderV2,
@@ -420,18 +421,19 @@ class MultiScaleCatalogDataset(Dataset):
 
         i0 = int(np.searchsorted(self.t_days, t0 - self.history_days, side="left"))
         i1 = int(np.searchsorted(self.t_days, t0, side="left"))
-        if i1 - i0 > self.max_events:
-            i0 = i1 - self.max_events
-        n_past = i1 - i0
+        # Audit F04: over-budget histories keep the events with the largest expected
+        # triggering contribution (mainshocks + most recent), not just the most recent.
+        past_idx = i0 + select_triggering_history(t0 - self.t_days[i0:i1], self.mags[i0:i1], horizon, self.max_events)
+        n_past = past_idx.size
 
         tokens = np.zeros((self.max_events, 5), dtype=np.float32)
         mask = np.zeros(self.max_events, dtype=bool)
         if n_past > 0:
-            tokens[:n_past, 0] = (t0 - self.t_days[i0:i1]).astype(np.float32)
-            tokens[:n_past, 1] = self.lats[i0:i1]
-            tokens[:n_past, 2] = self.lons[i0:i1]
-            tokens[:n_past, 3] = self.depths[i0:i1]
-            tokens[:n_past, 4] = self.mags[i0:i1]
+            tokens[:n_past, 0] = (t0 - self.t_days[past_idx]).astype(np.float32)
+            tokens[:n_past, 1] = self.lats[past_idx]
+            tokens[:n_past, 2] = self.lons[past_idx]
+            tokens[:n_past, 3] = self.depths[past_idx]
+            tokens[:n_past, 4] = self.mags[past_idx]
             mask[:n_past] = True
 
         edges = t0 - 30.0 * np.arange(self.long_months, -1, -1, dtype=np.float64)
@@ -473,17 +475,16 @@ class MultiScaleCatalogDataset(Dataset):
         t_tgt = t0 + horizon
         ti0 = int(np.searchsorted(self.t_days, t_tgt - self.history_days, side="left"))
         ti1 = int(np.searchsorted(self.t_days, t_tgt, side="left"))
-        if ti1 - ti0 > self.max_events:
-            ti0 = ti1 - self.max_events
-        n_tgt = ti1 - ti0
+        tgt_idx = ti0 + select_triggering_history(t_tgt - self.t_days[ti0:ti1], self.mags[ti0:ti1], horizon, self.max_events)
+        n_tgt = tgt_idx.size
         tgt_tokens = np.zeros((self.max_events, 5), dtype=np.float32)
         tgt_mask = np.zeros(self.max_events, dtype=bool)
         if n_tgt > 0:
-            tgt_tokens[:n_tgt, 0] = (t_tgt - self.t_days[ti0:ti1]).astype(np.float32)
-            tgt_tokens[:n_tgt, 1] = self.lats[ti0:ti1]
-            tgt_tokens[:n_tgt, 2] = self.lons[ti0:ti1]
-            tgt_tokens[:n_tgt, 3] = self.depths[ti0:ti1]
-            tgt_tokens[:n_tgt, 4] = self.mags[ti0:ti1]
+            tgt_tokens[:n_tgt, 0] = (t_tgt - self.t_days[tgt_idx]).astype(np.float32)
+            tgt_tokens[:n_tgt, 1] = self.lats[tgt_idx]
+            tgt_tokens[:n_tgt, 2] = self.lons[tgt_idx]
+            tgt_tokens[:n_tgt, 3] = self.depths[tgt_idx]
+            tgt_tokens[:n_tgt, 4] = self.mags[tgt_idx]
             tgt_mask[:n_tgt] = True
 
         edges_fut = t_tgt - 30.0 * np.arange(self.long_months, -1, -1, dtype=np.float64)
@@ -517,6 +518,15 @@ class MultiScaleCatalogDataset(Dataset):
         }
 
 
+def observed_moment_rate_nm_yr(magnitudes, duration_years: float) -> float:
+    """Observed seismic moment release rate sum 10^(1.5 M + 9.1) / duration (N m / yr)
+    (Havskov 2010 Eq. 6.20, "Books/Seismology/2010 - Havskov - Routine Data Processing in
+    Earthquake Seismology - With Sample Data, Exercises and Software.md#L1678-L1680").
+    Pass the training-period magnitudes only (audit F25)."""
+    m = np.asarray(magnitudes, dtype=np.float64)
+    return float(np.sum(10.0 ** (1.5 * m + 9.1)) / float(duration_years))
+
+
 @dataclass
 class AnisotropicPPConfig:
     dim_slow: int = 64
@@ -534,7 +544,12 @@ class AnisotropicPPConfig:
     n_grid_lon: int = 22
     quad_order: int = 3
     horizon_dim: int = 16
-    target_moment_rate_nm_yr: float = 1.26e19
+    # Audit F25: observed moment release of the *training* period only (2006-2018 of the
+    # benchmark split, experiments/agentic_psha/config.yaml): sum 10^(1.5 M + 9.1) N m / 13 yr
+    # over results/l0_l3/data/california_catalog_declustered_vetted.csv (M >= 2.8, this box,
+    # undeclustered) = 7.70e18. The old 1.26e19 was a full-catalogue (2000-2024) figure that
+    # includes the 2019-2024 test windows. Recompute with observed_moment_rate_nm_yr.
+    target_moment_rate_nm_yr: float = 7.70e18
 
     @classmethod
     def from_region(cls, region: RegionBounds, **kwargs) -> "AnisotropicPPConfig":
@@ -551,14 +566,15 @@ class AnisotropicPPConfig:
         )
 
 
-class AnisotropicPointProcessHead(nn.Module):
+class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
     """Rotated full-covariance 2D Gaussian fault catalog + H-JEPA neural activation + truncated GR.
 
     Finetuned structural separation:
       - Fault geometry ``(mu_lon, mu_lat, log_sigma_maj, log_sigma_min, strike_theta, mu_dep, ls_dep)``
         represents stationary physical California fault segments (learned end-to-end by MLE
-        without drifting out-of-distribution on extreme sequences, and integrated over the
-        2D Gauss-Legendre grid once per step for 32x faster exact normalization).
+        without drifting out-of-distribution on extreme sequences; cell masses and the
+        domain normaliser are integrated once per step, exactly in lon and with sub-sigma
+        Gauss-Legendre panels in lat, see ``_rotated_cell_masses``).
       - H-JEPA latents ``(z_slow, z_fast)`` + causal local ETAS excitation dynamically control
         total rate ``total(z_slow, z_fast, Delta)``, segment activation probabilities ``logw``,
         and sequence Gutenberg-Richter ``b(z_fast)``.
@@ -605,6 +621,7 @@ class AnisotropicPointProcessHead(nn.Module):
         self.disp_r = nn.Linear(d_in, 1)  # Endogenous NB dispersion r(z_t) = softplus(W_r z_t)
         torch.set_rng_state(_rng_st)
         self.mmax_raw = nn.Parameter(torch.tensor(0.25))
+        self.register_buffer("mmax_obs", torch.tensor(self.MMAX_PRIOR_LO))
 
         gl_nodes, gl_weights = np.polynomial.legendre.leggauss(cfg.quad_order)
         lon_edges = np.linspace(cfg.min_lon, cfg.max_lon, cfg.n_grid_lon + 1)
@@ -634,6 +651,21 @@ class AnisotropicPointProcessHead(nn.Module):
         n_cells = cfg.n_grid_lat * cfg.n_grid_lon
         self.register_buffer("bg_cell_probs", torch.full((n_cells,), 1.0 / n_cells, dtype=torch.float32))
 
+        # Cell masses of the rotated Gaussians (audit V10/F02). The longitude integral is
+        # done in closed form (conditional normal CDF); the latitude integral uses
+        # composite Gauss-Legendre with panels no wider than twice the smallest allowed
+        # kernel width, so every feature of the integrand is resolved (see _rotated_cell_masses).
+        n_pan = max(1, int(math.ceil(dlat / self.CELL_PANEL_DEG - 1e-9)))
+        gl4_x, gl4_w = np.polynomial.legendre.leggauss(self.CELL_GL_ORDER)
+        pan_edges = lat_edges[:-1, None] + dlat * np.arange(n_pan + 1)[None, :] / n_pan   # (n_lat, n_pan+1)
+        pan_c = 0.5 * (pan_edges[:, :-1] + pan_edges[:, 1:])
+        pan_h = 0.5 * dlat / n_pan
+        y_nodes = (pan_c[:, :, None] + pan_h * gl4_x[None, None, :]).reshape(cfg.n_grid_lat, -1)
+        y_w = np.broadcast_to(pan_h * gl4_w[None, None, :], (cfg.n_grid_lat, n_pan, len(gl4_w))).reshape(cfg.n_grid_lat, -1)
+        self.register_buffer("cell_y_nodes", torch.tensor(y_nodes, dtype=torch.float64), persistent=False)
+        self.register_buffer("cell_y_weights", torch.tensor(np.ascontiguousarray(y_w), dtype=torch.float64), persistent=False)
+        self.register_buffer("cell_lon_edges", torch.tensor(lon_edges, dtype=torch.float64), persistent=False)
+
         with torch.no_grad():
             self.mu_lon_param.uniform_(cfg.min_lon + 1.0, cfg.max_lon - 1.0)
             self.mu_lat_param.uniform_(cfg.min_lat + 0.8, cfg.max_lat - 0.8)
@@ -648,8 +680,62 @@ class AnisotropicPointProcessHead(nn.Module):
             self.disp_r.weight.mul_(0.01)
             self.mix.weight.mul_(0.05)
 
-    def mmax(self) -> torch.Tensor:
-        return 6.8 + 1.5 * torch.sigmoid(self.mmax_raw)
+    # mmax = max(6.8, observed max) + 1.5 * sigmoid(mmax_raw); see MmaxFloorMixin (audit V15/F05)
+    MMAX_PRIOR_LO = 6.8
+    MMAX_SPAN = 1.5
+    SIGMA_MIN_DEG = 0.025  # smallest kernel width allowed by the ls_min clamp in forward()
+    # Latitude panels of width <= 2 * SIGMA_MIN_DEG with 4-point GL: normaliser error
+    # <= 2e-5 vs scipy's bivariate-normal CDF for sigma_min = 0.025 deg (tests/test_audit_fixes.py).
+    CELL_PANEL_DEG = 2.0 * SIGMA_MIN_DEG
+    CELL_GL_ORDER = 4
+
+    def _rotated_cell_masses(
+        self,
+        mu_x: torch.Tensor,
+        mu_y: torch.Tensor,
+        ls_maj: torch.Tensor,
+        ls_min: torch.Tensor,
+        theta: torch.Tensor,
+    ) -> torch.Tensor:
+        """Probability mass of each rotated Gaussian (K,) in each grid cell -> (n_cells, K).
+
+        With Sigma = R diag(s_maj^2, s_min^2) R^T, the mass of cell [x0,x1]x[y0,y1] is
+            int_{y0}^{y1} N(y; mu_y, S_yy) [Phi((x1 - m(y))/s) - Phi((x0 - m(y))/s)] dy,
+        m(y) = mu_x + S_xy/S_yy (y - mu_y), s^2 = s_maj^2 s_min^2 / S_yy (conditional
+        normal). The inner integral is exact; every y-feature has width >= s_min, which
+        the composite GL panels (width <= CELL_PANEL_DEG) resolve. Summed over the cells
+        this is the exact domain normaliser required by Ogata 2006 Eq. 8 (int_A lambda).
+        Computed in float64 with tail-safe CDF differences.
+        """
+        dt = torch.float64
+        mx, my = mu_x.to(dt), mu_y.to(dt)
+        v_maj, v_min = torch.exp(2.0 * ls_maj.to(dt)), torch.exp(2.0 * ls_min.to(dt))
+        c, s = torch.cos(theta.to(dt)), torch.sin(theta.to(dt))
+        s_yy = s * s * v_maj + c * c * v_min
+        s_xy = c * s * (v_maj - v_min)
+        slope = s_xy / s_yy
+        s_cond = torch.sqrt(v_maj * v_min / s_yy)
+        sd_y = torch.sqrt(s_yy)
+
+        n_lat, n_lon = self.cfg.n_grid_lat, self.cfg.n_grid_lon
+        y = self.cell_y_nodes.reshape(-1)                                   # (Y,)
+        dy = y[:, None] - my[None, :]                                       # (Y, K)
+        pdf_y = torch.exp(-0.5 * (dy / sd_y) ** 2) / (math.sqrt(2.0 * math.pi) * sd_y)
+        m_cond = mx[None, :] + slope[None, :] * dy                          # (Y, K)
+        t = (self.cell_lon_edges[None, :, None] - m_cond[:, None, :]) / s_cond  # (Y, E, K)
+        e_pos = torch.special.erfc(t / SQRT2)    # 2 * (1 - Phi(t))
+        e_neg = torch.special.erfc(-t / SQRT2)   # 2 * Phi(t)
+        a_pos, b_pos = e_pos[:, :-1], e_pos[:, 1:]
+        a_neg, b_neg = e_neg[:, :-1], e_neg[:, 1:]
+        a_t, b_t = t[:, :-1], t[:, 1:]
+        p_int = torch.where(
+            a_t >= 0.0, 0.5 * (a_pos - b_pos),
+            torch.where(b_t <= 0.0, 0.5 * (b_neg - a_neg), 1.0 - 0.5 * (b_pos + a_neg)),
+        ).clamp_min(0.0)                                                    # (Y, n_lon, K)
+        wy = (self.cell_y_weights.reshape(-1)[:, None] * pdf_y)             # (Y, K)
+        contrib = p_int * wy[:, None, :]
+        cells = contrib.view(n_lat, -1, n_lon, contrib.shape[-1]).sum(dim=1)  # (n_lat, n_lon, K)
+        return cells.reshape(n_lat * n_lon, -1)
 
     def hawkes_params(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Return unified subcritical Hawkes/ETAS kernel parameters ``(n_branch, alpha_etas, c_days, p_omori)``."""
@@ -811,25 +897,28 @@ class AnisotropicPointProcessHead(nn.Module):
     ) -> dict[str, torch.Tensor]:
         c, K = self.cfg, self.cfg.n_components
         B = z_slow.shape[0]
+        if self.training and events is not None and event_mask is not None:
+            self.observe_magnitudes(events[..., 4], event_mask)  # conditioning data bound mmax
         z = torch.cat([z_slow, z_fast], dim=-1)
         h = self.horizon_emb(torch.log(horizon_days.clamp_min(1e-6))[:, None])
 
         mu_lon_1 = self.mu_lon_param.clamp(c.min_lon + 0.08, c.max_lon - 0.08)[None, :]
         mu_lat_1 = self.mu_lat_param.clamp(c.min_lat + 0.08, c.max_lat - 0.08)[None, :]
         ls_maj_1 = self.ls_maj_param.clamp(math.log(0.05), math.log(2.5))[None, :]
-        ls_min_1 = self.ls_min_param.clamp(math.log(0.025), math.log(1.8))[None, :]
+        ls_min_1 = self.ls_min_param.clamp(math.log(self.SIGMA_MIN_DEG), math.log(1.8))[None, :]
         theta_1 = (0.5 * math.pi * torch.tanh(self.raw_theta_param))[None, :]
         mu_dep_1 = self.mu_dep_param.clamp(c.min_depth, c.max_depth)[None, :]
         ls_dep_1 = self.ls_dep_param.clamp(math.log(0.8), math.log(25.0))[None, :]
 
-        # Compute 2D Gauss-Legendre domain quadrature ONCE across the batch (32x speedup!)
-        log_k_1 = self._rotated_log_kernel(
-            self.quad_x[None, :], self.quad_y[None, :], mu_lon_1, mu_lat_1, ls_maj_1, ls_min_1, theta_1
-        )
-        weighted_k_1 = log_k_1.exp() * self.quad_area[None, :, None]
-        cell_k_1 = weighted_k_1.view(1, c.n_grid_lat * c.n_grid_lon, c.quad_order * c.quad_order, K).sum(dim=2)
-        norm_k_1 = cell_k_1.sum(dim=1).clamp_min(1e-12)  # (1, K)
-        cell_k_norm_1 = cell_k_1 / norm_k_1[:, None, :]
+        # Cell masses and domain normaliser computed ONCE across the batch (geometry is global).
+        # Was 3x3 Gauss-Legendre per 0.5 deg cell, off by 0.008-2.2x for sigma_min = 0.025 deg
+        # (audit V10/F02); now exact in lon, resolved in lat (see _rotated_cell_masses).
+        cell_k_64 = self._rotated_cell_masses(
+            mu_lon_1[0], mu_lat_1[0], ls_maj_1[0], ls_min_1[0], theta_1[0]
+        )[None]                                            # (1, n_cells, K), float64
+        norm_k_64 = cell_k_64.sum(dim=1).clamp_min(1e-12)  # (1, K)
+        cell_k_norm_1 = (cell_k_64 / norm_k_64[:, None, :]).to(mu_lon_1.dtype)
+        norm_k_1 = norm_k_64.to(mu_lon_1.dtype)
 
         mu_lon = mu_lon_1.expand(B, -1)
         mu_lat = mu_lat_1.expand(B, -1)
@@ -1130,11 +1219,9 @@ class AnisotropicPointProcessHead(nn.Module):
         return torch.logaddexp(log_fg, log_bg)
 
     def log_magnitude(self, par: dict[str, torch.Tensor], mag: torch.Tensor) -> torch.Tensor:
-        beta = par["beta"][:, None]
-        mmax = par["mmax"]
-        m0 = self.cfg.mag_min
-        norm = (1.0 - torch.exp(-beta * (mmax - m0))).clamp_min(1e-8)
-        return torch.log(beta) - beta * (mag - m0) - torch.log(norm)
+        # Baker 2022 Eq. 3.19 incl. the support indicator m <= mmax (-inf above mmax).
+        mmax = torch.maximum(par["mmax"], self.mmax_obs)
+        return truncated_gr_logpdf(mag, par["beta"][:, None], self.cfg.mag_min, mmax)
 
     @staticmethod
     def nb_count_log_pmf(
@@ -1202,6 +1289,12 @@ class AnisotropicPointProcessHead(nn.Module):
                 mask = mask[:, :m_act]
                 if fut_dt is not None:
                     fut_dt = fut_dt[:, :m_act]
+
+        if self.training:
+            # truncated GR: mmax may not fall below any training/conditioning magnitude
+            self.observe_magnitudes(mag, mask)
+            if past_events is not None and past_mask is not None:
+                self.observe_magnitudes(past_events[..., 4], past_mask)
 
         mask_f = mask.float()
         n_sub = mask_f.sum(dim=-1)
@@ -1448,25 +1541,47 @@ class AnisotropicPointProcessHead(nn.Module):
         deps = np.empty(n_draws, dtype=np.float64)
 
         cos_lat = math.cos(math.radians(site_lat)) if site_lat is not None else 0.82
-        todo = np.arange(n_draws)
-        for _ in range(40):
-            if todo.size == 0:
-                break
-            kk = comp[todo]
+        use_disc = site_lat is not None and site_lon is not None and local_radius_km is not None
+
+        # Audit F22: the background component's target density is the one in
+        # log_space_depth, eps * bg_cell_probs[cell(x)] / cell_area (non-uniform once
+        # set_historical_spatial_prior is called), restricted to the disc; its weight
+        # w_p_cond[K] / w_q_cond[K] assumes the proposal draws from that same
+        # conditional density. The old code drew uniformly in the disc (or region), so
+        # w = p/q was wrong for every background draw. Draw a cell with probability
+        # proportional to bg_cell_probs among the cells that meet the disc, a point
+        # uniformly inside it, and reject points outside the disc: accepted points have
+        # density proportional to bg_cell_probs[cell(x)] 1{x in disc}, exactly the target.
+        lon_edges_np = np.linspace(c.min_lon, c.max_lon, c.n_grid_lon + 1)
+        lat_edges_np = np.linspace(c.min_lat, c.max_lat, c.n_grid_lat + 1)
+        dlon_bg = (c.max_lon - c.min_lon) / c.n_grid_lon
+        dlat_bg = (c.max_lat - c.min_lat) / c.n_grid_lat
+        bg_p_np = self.bg_cell_probs.detach().cpu().numpy().astype(np.float64)
+        bg_cells = np.arange(bg_p_np.size)
+        if use_disc:
+            ii_lat, ii_lon = np.divmod(bg_cells, c.n_grid_lon)
+            near_x = np.clip(site_lon, lon_edges_np[ii_lon], lon_edges_np[ii_lon + 1])
+            near_y = np.clip(site_lat, lat_edges_np[ii_lat], lat_edges_np[ii_lat + 1])
+            meets = np.hypot((near_x - site_lon) * 111.32 * cos_lat, (near_y - site_lat) * 110.57) <= local_radius_km
+            bg_cells = bg_cells[meets]
+        bg_cand_p = bg_p_np[bg_cells]
+        if bg_cells.size > 0 and bg_cand_p.sum() > 0:
+            bg_cand_p = bg_cand_p / bg_cand_p.sum()
+        else:  # background has no mass here; w_p_cond[K] = 0 so it is never drawn
+            bg_cells, bg_cand_p = np.arange(bg_p_np.size), np.full(bg_p_np.size, 1.0 / bg_p_np.size)
+
+        def _propose(kk: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+            """One candidate per entry of kk from component kk's unrestricted density, and
+            whether it lies in the sampling domain (region, and disc if any)."""
+            x_try = np.empty(len(kk), dtype=np.float64)
+            y_try = np.empty(len(kk), dtype=np.float64)
             is_bg = kk == K
-            x_try = np.empty(len(todo), dtype=np.float64)
-            y_try = np.empty(len(todo), dtype=np.float64)
-
             if np.any(is_bg):
-                if site_lat is not None and site_lon is not None and local_radius_km is not None:
-                    rad = local_radius_km * np.sqrt(rng.random(int(is_bg.sum())))
-                    ang = 2.0 * math.pi * rng.random(int(is_bg.sum()))
-                    x_try[is_bg] = site_lon + (rad * np.cos(ang)) / (111.32 * cos_lat)
-                    y_try[is_bg] = site_lat + (rad * np.sin(ang)) / 110.57
-                else:
-                    x_try[is_bg] = rng.uniform(c.min_lon, c.max_lon, int(is_bg.sum()))
-                    y_try[is_bg] = rng.uniform(c.min_lat, c.max_lat, int(is_bg.sum()))
-
+                n_bg = int(is_bg.sum())
+                cell = bg_cells[rng.choice(bg_cells.size, size=n_bg, p=bg_cand_p)]
+                i_la, i_lo = np.divmod(cell, c.n_grid_lon)
+                x_try[is_bg] = lon_edges_np[i_lo] + dlon_bg * rng.random(n_bg)
+                y_try[is_bg] = lat_edges_np[i_la] + dlat_bg * rng.random(n_bg)
             fg_m = ~is_bg
             if np.any(fg_m):
                 kf = kk[fg_m]
@@ -1475,18 +1590,41 @@ class AnisotropicPointProcessHead(nn.Module):
                 ct, st = np.cos(theta[kf]), np.sin(theta[kf])
                 x_try[fg_m] = mu_lon[kf] + u_par * ct - u_perp * st
                 y_try[fg_m] = mu_lat[kf] + u_par * st + u_perp * ct
-
             ok = (x_try >= c.min_lon) & (x_try <= c.max_lon) & (y_try >= c.min_lat) & (y_try <= c.max_lat)
-            if site_lat is not None and site_lon is not None and local_radius_km is not None:
+            if use_disc:
                 r_try = np.hypot((x_try - site_lon) * 111.32 * cos_lat, (y_try - site_lat) * 110.57)
                 ok &= r_try <= local_radius_km
+            return x_try, y_try, ok
 
+        todo = np.arange(n_draws)
+        for _ in range(40):
+            if todo.size == 0:
+                break
+            x_try, y_try, ok = _propose(comp[todo])
             lons[todo[ok]] = x_try[ok]
             lats[todo[ok]] = y_try[ok]
             todo = todo[~ok]
 
+        # Audit F22: keep rejecting (vectorised) for components with a small in-domain
+        # mass before falling back; the quadrature-node fallback below is not a draw
+        # from f_k restricted to the disc, so its weights are only approximate.
+        still = []
+        for idx_rem in todo:
+            kk_rep = np.full(20000, comp[idx_rem])
+            for _ in range(50):
+                x_try, y_try, ok = _propose(kk_rep)
+                if ok.any():
+                    j = int(np.flatnonzero(ok)[0])
+                    lons[idx_rem], lats[idx_rem] = x_try[j], y_try[j]
+                    break
+            else:
+                still.append(idx_rem)
+        todo = np.asarray(still, dtype=int)
+        n_approx_fallback = int(todo.size)
+
         if todo.size > 0:
-            # A6.2: Exact quadrature-cell inverse-CDF draw from f_c(x, y | c, in_disc) — no biased fallback!
+            # Approximate last resort (quadrature node + jitter, not f_c restricted to the
+            # disc); only reached after 1e6 rejected candidates, counted in n_approx_fallback.
             dlon_cell = (c.max_lon - c.min_lon) / (c.n_grid_lon * c.quad_order)
             dlat_cell = (c.max_lat - c.min_lat) / (c.n_grid_lat * c.quad_order)
             disc_idx = np.flatnonzero(in_disc_q)
@@ -1547,6 +1685,7 @@ class AnisotropicPointProcessHead(nn.Module):
             "raw_statewide_count": raw_total,
             "p_mag_thin": p_mag_thin,
             "p_spatial_thin": p_spatial_thin,
+            "n_approx_fallback": n_approx_fallback,
             # Export exact target & proposal parameters for Cornuet DM-AMIS (A27)
             "w_p_cond": w_p_cond,
             "w_q_cond": w_q_cond,
@@ -1680,6 +1819,18 @@ class TwoScaleHJEPA(nn.Module):
         self.pred_slow = StochasticHorizonPredictor(cfg.dim_slow)
         self.pred_fast = StochasticHorizonPredictor(cfg.dim_fast)
         self.pp_head = AnisotropicPointProcessHead(cfg.pp)
+        # Audit F12: the target branch's excitation features (fault anchors, Hawkes kernel)
+        # come from an EMA copy of the head, so the target is a pure EMA function of the
+        # online weights (BYOL #L52-L54). Checkpoints without it load via the pre-hook.
+        self.tgt_pp_head = copy.deepcopy(self.pp_head)
+        self.tgt_pp_head.requires_grad_(False)
+        self._register_load_state_dict_pre_hook(self._fill_missing_target_head)
+
+    @staticmethod
+    def _fill_missing_target_head(state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
+        if not any(k.startswith(prefix + "tgt_pp_head.") for k in state_dict):
+            for k in [k for k in state_dict if k.startswith(prefix + "pp_head.")]:
+                state_dict[prefix + "tgt_pp_head." + k[len(prefix + "pp_head."):]] = state_dict[k].clone()
 
     def _safe_transformer(
         self,
@@ -1712,11 +1863,16 @@ class TwoScaleHJEPA(nn.Module):
 
         # Spatial fault-anchor activity feature (gives multi-dimensional spatial diversity across windows!)
         K = self.cfg.pp.n_components
-        mu_lon_anc = self.pp_head.mu_lon_param.detach()[None, :].expand(B, -1)
-        mu_lat_anc = self.pp_head.mu_lat_param.detach()[None, :].expand(B, -1)
-        comp_act = torch.log1p(self.pp_head.compute_component_excitation(events, event_mask, mu_lon_anc, mu_lat_anc))
+        head = self.tgt_pp_head if target else self.pp_head  # audit F12
+        mu_lon_anc = head.mu_lon_param.detach()[None, :].expand(B, -1)
+        mu_lat_anc = head.mu_lat_param.detach()[None, :].expand(B, -1)
+        comp_act = torch.log1p(head.compute_component_excitation(events, event_mask, mu_lon_anc, mu_lat_anc))
 
         if target:
+            # audit F12: deterministic EMA target (no dropout), as in BYOL / I-JEPA
+            for mod in (self.tgt_slow_enc, self.tgt_slow_norm, self.tgt_ev_emb, self.tgt_ev_transformer,
+                        self.tgt_fast_fuse, self.tgt_pp_head):
+                mod.train(False)
             z_slow = self.tgt_slow_norm(self.tgt_slow_enc(long_history))
             seq_vec = self._safe_transformer(self.tgt_ev_transformer, self.tgt_ev_emb, events, event_mask)
             z_fast = self.tgt_fast_fuse(torch.cat([seq_vec, z_slow, excitation, comp_act], dim=-1))
@@ -1727,17 +1883,23 @@ class TwoScaleHJEPA(nn.Module):
         return z_slow, z_fast
 
     @torch.no_grad()
-    def update_target_ema(self) -> None:
-        tau = self.cfg.ema_tau
+    def update_target_ema(self, step: int | None = None, total_steps: int | None = None) -> None:
+        """EMA update; with ``step``/``total_steps`` tau follows the BYOL cosine ramp to 1 (audit F12)."""
+        from cvar_psha.eq_jepa.model import ema_momentum
+
+        tau = ema_momentum(self.cfg.ema_tau, step, total_steps)
         pairs = (
             (self.slow_enc, self.tgt_slow_enc),
             (self.ev_emb, self.tgt_ev_emb),
             (self.ev_transformer, self.tgt_ev_transformer),
             (self.fast_fuse, self.tgt_fast_fuse),
+            (self.pp_head, self.tgt_pp_head),
         )
         for online, tgt in pairs:
             for p, q in zip(online.parameters(), tgt.parameters()):
                 q.mul_(tau).add_(p, alpha=1.0 - tau)
+        for b_on, b_tg in zip(self.pp_head.buffers(), self.tgt_pp_head.buffers()):
+            b_tg.copy_(b_on)  # observed-M_max floor, grids: not learned, copied
 
     def decode_intensity(
         self,
@@ -1961,10 +2123,17 @@ class TwoScaleHJEPA(nn.Module):
 
 
 def latent_collapse_diagnostics(z: np.ndarray) -> dict[str, float]:
-    """Compute backbone participation ratio, PC1 share, and centered pairwise cosine (§10.2)."""
+    """Backbone participation ratio, PC1 share and two pairwise-cosine statistics.
+
+    ``mean_cosine`` is the mean pairwise cosine of the raw (uncentred) latents, the statistic
+    quoted in design note §10.2; ``mean_abs_centered_cosine`` is the mean |cosine| after
+    removing the batch mean (about sqrt(2 / (pi d)) for isotropic data). Audit F24: the two
+    branches used to return different keys and only the centred |cos| was computed.
+    """
     z = np.asarray(z, dtype=np.float64)
     if z.shape[0] < 3:
-        return {"participation_ratio": float("nan"), "pc1_share": float("nan"), "mean_cosine": float("nan")}
+        nan = float("nan")
+        return {"participation_ratio": nan, "pc1_share": nan, "mean_abs_centered_cosine": nan, "mean_cosine": nan}
     zc = z - z.mean(axis=0, keepdims=True)
     cov = (zc.T @ zc) / max(z.shape[0] - 1, 1)
     eigvals = np.clip(np.linalg.eigvalsh(cov), 0.0, None)
@@ -1977,10 +2146,13 @@ def latent_collapse_diagnostics(z: np.ndarray) -> dict[str, float]:
     sim = np.abs(zn @ zn.T)
     iu = np.triu_indices(z.shape[0], k=1)
     mean_abs_cos = float(sim[iu].mean()) if iu[0].size > 0 else 1.0
+    zr = z / np.linalg.norm(z, axis=1, keepdims=True).clip(1e-12, None)
+    mean_cos = float((zr @ zr.T)[iu].mean()) if iu[0].size > 0 else 1.0
     return {
         "participation_ratio": pr,
         "pc1_share": pc1,
         "mean_abs_centered_cosine": mean_abs_cos,
+        "mean_cosine": mean_cos,
     }
 
 

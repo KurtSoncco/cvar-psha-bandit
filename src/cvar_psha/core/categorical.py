@@ -208,13 +208,24 @@ def run_cem(
         m = min(batch_size, budget - n_done)
         ids = np.empty(m, dtype=int)
         ys = np.empty(m, dtype=float)
+        ws = np.empty(m, dtype=float)
         for t in range(m):
-            ids[t], ys[t], iw = problem.sample_from_q(q)
-            tracker.update(ys[t], iw)
+            ids[t], ys[t], ws[t] = problem.sample_from_q(q)
+            tracker.update(ys[t], ws[t])
         n_done += m
+        # Multilevel cross-entropy IS update (Kurtz & Song 2013 Eq. 7 and 17,
+        # ".../2013 - Kurtz - Cross-entropy-based adaptive importance sampling
+        # using Gaussian mixture.md#L57-L61, #L107-L119"; level rule #L128):
+        #   gamma_t = min((1 - elite_frac) sample quantile of y, v)
+        #   q_{t+1}(i) ∝ sum_k 1{y_k >= gamma_t} W_k 1{i_k = i},  W_k = p(i_k)/q_t(i_k).
+        # The old update counted elites without W (converges to the argmax arm,
+        # not to q* ∝ p P(Y>v | i)) and never stopped raising the level above v.
         k_elite = max(1, int(np.ceil(elite_frac * m)))
-        elite = ids[np.argpartition(ys, -k_elite)[-k_elite:]]
-        counts = np.bincount(elite, minlength=problem.n_actions).astype(float)
+        gamma = min(float(np.partition(ys, m - k_elite)[m - k_elite]), float(v95))
+        elite = ys >= gamma
+        counts = np.bincount(
+            ids[elite], weights=ws[elite], minlength=problem.n_actions
+        ).astype(float)
         if counts.sum() > 0:
             q_hat = counts / counts.sum()
             q = smoothing * q_hat + (1.0 - smoothing) * q
@@ -244,7 +255,10 @@ def run_cvar_cpo(
     true_cvar: float | None = None,
     name: str = "CVaR-CPO",
 ) -> MethodResult:
-    """Flat softmax CPO: maximize tail IS reward with a dual CVaR-drift penalty."""
+    """Flat softmax CPO: maximize tail IS reward with a dual CVaR-drift penalty.
+
+    `true_cvar` is only for ablations: benchmarks must not pass the ground truth
+    (audit V3). Without it the target is an EMA of the method's own estimate."""
     k = problem.n_actions
     tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
     prior = np.asarray(problem.prior_mass, dtype=float)
@@ -260,10 +274,19 @@ def run_cvar_cpo(
         q_old = softmax(logits)
         q_hist.append(q_old.copy())
         idx, y, iw = problem.sample_from_q(q_old)
+        cvar_prev = tracker.current_cvar()
         tracker.update(y, iw)
 
+        # Dual CVaR-drift term (audit V3 / L4 F12). The target must be the
+        # method's own running estimate; drivers no longer pass the ground truth.
+        # The per-action cost is the change in drift |c_hat - target| caused by
+        # this action's sample (pre-update target). The old cost |c_hat_t - target|
+        # was mostly history the action cannot change, so
+        # E[cost * score] = E[increment * score]: same expected gradient, more noise.
         cvar_hat = tracker.current_cvar()
+        soft_penalty = 0.0
         if np.isfinite(cvar_hat):
+            target_prev = target
             if not has_target:
                 if target == 0.0:
                     target = cvar_hat
@@ -271,11 +294,12 @@ def run_cvar_cpo(
                     target = (1.0 - target_ema) * target + target_ema * cvar_hat
             violation = abs(cvar_hat - target) - cvar_tol * max(abs(target), 1e-6)
             lam = max(0.0, lam + dual_lr * violation)
+            if np.isfinite(cvar_prev) and target_prev != 0.0:
+                soft_penalty = (abs(cvar_hat - target_prev) - abs(cvar_prev - target_prev)) / max(
+                    abs(target_prev), 1e-6
+                )
 
         r_scaled = scaler.scale(tail_reward(y, iw, v95))
-        soft_penalty = 0.0
-        if np.isfinite(cvar_hat) and target != 0.0:
-            soft_penalty = abs(cvar_hat - target) / max(abs(target), 1e-6)
         advantage = r_scaled - lam * soft_penalty
         logits = logits + learning_rate * advantage * categorical_score(q_old, idx)
 

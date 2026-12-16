@@ -182,7 +182,8 @@ def run_phase1_l0_verification(
     assert stat_base.weights is not None
     train_counts = [float(cached_items[i]["future_count"]) for i in train_idx]
     stat_base.weights = np.zeros_like(stat_base.weights)
-    stat_base.weights[0] = math.log(max(np.mean(train_counts) / float(p1["horizon_days"]), 1e-4))
+    # Softplus link: weight = softplus^-1(rate) = log(expm1(rate)), as ParametricExcitationBaseline.fit does (audit L0 F07).
+    stat_base.weights[0] = math.log(math.expm1(max(np.mean(train_counts) / float(p1["horizon_days"]), 1e-4)))
 
     pp_cfg = AnisotropicPPConfig(
         dim_slow=p1["dim_slow"],
@@ -270,8 +271,10 @@ def run_phase1_l0_verification(
             last_par = par
             fut = batch["future_events"]
             h = batch["horizon_days"]
+            # Score the full (Horvitz-Thompson scaled) event set, as the baselines do (audit L0 F03).
             ll_b = model.pp_head.log_likelihood(
-                par, fut[..., 2], fut[..., 1], fut[..., 3], fut[..., 4], batch["future_mask"], h
+                par, fut[..., 2], fut[..., 1], fut[..., 3], fut[..., 4], batch["future_mask"], h,
+                future_count=batch["future_count"], ht_scale=batch.get("ht_scale"),
             )
             ll_hjepa += float(ll_b.sum())
             pred_counts_hj.extend(par["total"].cpu().numpy().tolist())
@@ -282,7 +285,8 @@ def run_phase1_l0_verification(
 
             par_iso = iso_model.decode_intensity(batch)
             ll_ib = iso_model.pp_head.log_likelihood(
-                par_iso, fut[..., 2], fut[..., 1], fut[..., 3], fut[..., 4], batch["future_mask"], h
+                par_iso, fut[..., 2], fut[..., 1], fut[..., 3], fut[..., 4], batch["future_mask"], h,
+                future_count=batch["future_count"], ht_scale=batch.get("ht_scale"),
             )
             ll_iso += float(ll_ib.sum())
             cell_probs_iso.append(iso_model.pp_head.spatial_cell_probs(par_iso).cpu().numpy())
@@ -294,7 +298,7 @@ def run_phase1_l0_verification(
         l_s, _ = stat_base.log_likelihood_item(item)
         ll_exc += l_e
         ll_stat += l_s
-        total_test_events += float(item["future_mask"].sum())
+        total_test_events += float(item["future_count"])  # all events, not the capped subsample (audit L0 F03)
         m = item["future_mask"].numpy()
         if m.any():
             ev_np = item["future_events"].numpy()[m]

@@ -62,6 +62,10 @@ class HJEPAMPCConfig:
     n_scenario_samples: int = 320
     n_belief_quad: int = 5             # Quantile particles from b(theta_a) for belief expectation
     n_voi_quad: int = 5                # Gauss-Hermite observation nodes for two-stage VoI
+    rollout_horizon: int = 4           # Default receding-horizon MPC steps
+    retrofit_lead_steps: int = 0       # Optional lead steps before full retrofit capacity takes effect
+    discount_factor: float = 0.98
+    aging_damage_per_day: float = 0.000333
 
 
 # Audit V6: lexicographic hard-constraint objective. Every feasible action scores its expected
@@ -1254,6 +1258,318 @@ class TwoTimescaleHJEPAMPC:
             "optimal_action_sequence": [ACTIONS[x].name for x in best_overall_seq],
             "horizon_objective": float(best_overall_val),
             "candidates": first_step_table,
+        }
+
+    def plan_meso_rollout(
+        self,
+        belief: ParticleBeliefState,
+        hazard_caches: HazardScenarioCache | list[HazardScenarioCache],
+        horizon: int | None = None,
+        dt_days: float = 30.0,
+        cvar_cap: float | None = None,
+        include_inspections: bool = True,
+    ) -> dict:
+        """Fast memoized receding-horizon POMDP-MPC rollout with optional step-0 VoI inspections."""
+        if isinstance(hazard_caches, list):
+            H = len(hazard_caches) if horizon is None else max(1, int(horizon))
+            caches = (
+                hazard_caches[:H]
+                if len(hazard_caches) >= H
+                else hazard_caches + [hazard_caches[-1]] * (H - len(hazard_caches))
+            )
+        else:
+            H = max(1, int(self.cfg.rollout_horizon if horizon is None else horizon))
+            caches = [hazard_caches] * H
+
+        cap = self.cfg.meso_cvar_cap if cvar_cap is None else float(cvar_cap)
+        discount = float(self.cfg.discount_factor)
+        aging_step = float(self.cfg.aging_damage_per_day) * max(float(dt_days), 0.0)
+        direct_actions = [
+            ACTION_NAME_TO_ID["noop"],
+            ACTION_NAME_TO_ID["temporary_closure"],
+            ACTION_NAME_TO_ID["minor_repair"],
+            ACTION_NAME_TO_ID["seismic_retrofit"],
+        ]
+        # Operational continuation actions for steps t >= 1 (capital seismic_retrofit is a step-0 commitment)
+        cont_actions = [
+            ACTION_NAME_TO_ID["noop"],
+            ACTION_NAME_TO_ID["temporary_closure"],
+            ACTION_NAME_TO_ID["minor_repair"],
+        ]
+
+        n_grid_fast = 201
+        grid_fast = np.linspace(0.0, 1.0, n_grid_fast)
+        l3_cache: dict[tuple[int, float, float, float, bool], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        step_risk_cache: dict[tuple[int, tuple, int], tuple[float, float, float]] = {}
+        dp_memo: dict[tuple[int, tuple], tuple[float, list[int]]] = {}
+
+        def _rep_particles(bel: ParticleBeliefState) -> tuple[list[int], np.ndarray]:
+            w_p = bel.weights / max(float(bel.weights.sum()), 1e-30)
+            n_p = len(bel.particles)
+            if n_p <= int(self.cfg.n_belief_quad):
+                return list(range(n_p)), w_p
+            risk_key = np.array([p.effective_params()[0] * p.collapse_ductility() for p in bel.particles])
+            order = np.argsort(risk_key)
+            q_pts = np.linspace(0.1, 0.9, int(self.cfg.n_belief_quad))
+            cdf = np.cumsum(w_p[order])
+            r_idx = [int(order[min(np.searchsorted(cdf, q), n_p - 1)]) for q in q_pts]
+            r_w = np.full(len(r_idx), 1.0 / len(r_idx), dtype=np.float64)
+            return r_idx, r_w
+
+        def _bel_key(bel: ParticleBeliefState) -> tuple:
+            rep_idx, rep_w = _rep_particles(bel)
+            return tuple(
+                (
+                    round(float(bel.particles[idx].eta), 5),
+                    round(float(bel.particles[idx].alpha_pv), 5),
+                    round(float(bel.particles[idx].damage), 5),
+                    round(float(pw), 5),
+                )
+                for idx, pw in zip(rep_idx, rep_w)
+                if pw > 1e-12
+            )
+
+        def _fast_eval(step_t: int, bel: ParticleBeliefState, act_id: int) -> tuple[float, float, float]:
+            b_key = _bel_key(bel)
+            ck = (step_t, b_key, act_id)
+            if ck in step_risk_cache:
+                return step_risk_cache[ck]
+            hc = caches[step_t]
+            lam = max(float(hc.expected_count), 0.0)
+            direct_c = ACTIONS[act_id].direct_cost
+            w_haz = np.maximum(np.asarray(hc.weights, dtype=np.float64), 0.0)
+            w_haz_sum = float(w_haz.sum())
+            if lam <= 1e-12 or w_haz_sum <= 0.0 or not b_key:
+                res = (direct_c, 0.0, self._penalized_objective(direct_c, 0.0, cap))
+                step_risk_cache[ck] = res
+                return res
+
+            rep_idx, rep_w = _rep_particles(bel)
+            cdf_mix = np.zeros(n_grid_fast, dtype=np.float64)
+            pw_tot = 0.0
+            for r_idx, pw in zip(rep_idx, rep_w):
+                if pw <= 1e-12:
+                    continue
+                st_post = apply_physical_action(bel.particles[r_idx], act_id)
+                pk = (
+                    id(hc),
+                    round(float(st_post.eta), 5),
+                    round(float(st_post.alpha_pv), 5),
+                    round(float(st_post.damage), 5),
+                    bool(st_post.closed),
+                )
+                if pk not in l3_cache:
+                    l3_cache[pk] = event_loss_mixture(self.l3_eval.evaluate(hc.sa_g, st_post, fidelity=0))
+                y_i, m_i, _ = l3_cache[pk]
+                w_i = np.tile(w_haz, len(y_i) // len(w_haz)) * m_i
+                idx_bin = np.searchsorted(grid_fast, y_i, side="left")
+                hist = np.bincount(idx_bin, weights=w_i, minlength=n_grid_fast + 1)
+                p_exc = np.maximum(0.0, float(w_i.sum()) - np.cumsum(hist[:-1])) / w_haz_sum
+                cdf_i = _window_cdf_from_exceedance(p_exc, lam, hc.r_disp)
+                cdf_mix += float(pw) * cdf_i
+                pw_tot += float(pw)
+            cdf_mix = np.clip(cdf_mix / max(pw_tot, 1e-15), 0.0, 1.0)
+            mean_w, _, cvar_w = _window_risk_from_cdf(cdf_mix, grid_fast, self.cfg.alpha)
+            etc = direct_c + mean_w
+            obj = self._penalized_objective(etc, cvar_w, cap)
+            res = (etc, cvar_w, obj)
+            step_risk_cache[ck] = res
+            return res
+
+        def _advance_belief(bel: ParticleBeliefState, act_id: int) -> ParticleBeliefState:
+            b_next = bel.copy()
+            new_parts = []
+            for p in b_next.particles:
+                st = apply_physical_action(p, act_id)
+                d_aged = float(np.clip(st.damage + aging_step, 0.0, 0.95))
+                new_parts.append(
+                    AssetCapacityState(
+                        eta=st.eta,
+                        alpha_pv=st.alpha_pv,
+                        damage=d_aged,
+                        T1=st.T1,
+                        zeta=st.zeta,
+                        closed=False,
+                        story_height_m=st.story_height_m,
+                        nonstructural_ratio=st.nonstructural_ratio,
+                        pfa_capacity_g=st.pfa_capacity_g,
+                    )
+                )
+            b_next.particles = new_parts
+            return b_next
+
+        def _solve_cont(step_t: int, bel: ParticleBeliefState) -> tuple[float, list[int]]:
+            mk = (step_t, _bel_key(bel))
+            if mk in dp_memo:
+                return dp_memo[mk]
+            best_v = float("inf")
+            best_s = [cont_actions[0]]
+            for a in cont_actions:
+                _, _, obj_t = _fast_eval(step_t, bel, a)
+                if step_t + 1 < H:
+                    fv, fs = _solve_cont(step_t + 1, _advance_belief(bel, a))
+                    tv = obj_t + discount * fv
+                    sq = [a] + fs
+                else:
+                    tv = obj_t
+                    sq = [a]
+                if tv < best_v:
+                    best_v = tv
+                    best_s = sq
+            dp_memo[mk] = (best_v, best_s)
+            return best_v, best_s
+
+        table: dict[str, dict] = {}
+        best_action_id = direct_actions[0]
+        best_name = ACTIONS[best_action_id].name
+        best_obj = float("inf")
+        best_seq = [best_action_id]
+
+        for a0 in direct_actions:
+            etc0, cvar0, obj0 = _fast_eval(0, belief, a0)
+            if H > 1:
+                cont_val, fut_seq = _solve_cont(1, _advance_belief(belief, a0))
+                tot_obj = obj0 + discount * cont_val
+                seq = [a0] + fut_seq
+            else:
+                cont_val = 0.0
+                tot_obj = obj0
+                seq = [a0]
+            name = ACTIONS[a0].name
+            table[name] = {
+                "direct_cost": ACTIONS[a0].direct_cost,
+                "expected_total_cost": float(etc0),
+                "cvar_alpha": float(cvar0),
+                "feasible": bool(cvar0 <= cap),
+                "step0_objective": float(obj0),
+                "continuation_value": float(discount * cont_val),
+                "objective": float(tot_obj),
+                "optimal_action_sequence": [ACTIONS[x].name for x in seq],
+            }
+            if tot_obj < best_obj:
+                best_obj = tot_obj
+                best_action_id = a0
+                best_name = name
+                best_seq = seq
+
+        best_direct_obj = best_obj
+
+        if include_inspections:
+            # Step-0 VoI inspection reusing cached step-0 L3 mixtures on grid_fast (zero duplicate L3 calls!)
+            rep_idx0, rep_w0 = _rep_particles(belief)
+            rep_bel = belief.copy()
+            rep_bel.particles = [belief.particles[idx] for idx in rep_idx0]
+            rep_bel.weights = np.asarray(rep_w0, dtype=np.float64).copy()
+            n_rp = len(rep_bel.particles)
+            hc0 = caches[0]
+            lam0 = max(float(hc0.expected_count), 0.0)
+            w_haz0 = np.maximum(np.asarray(hc0.weights, dtype=np.float64), 0.0)
+            w_haz_sum0 = max(float(w_haz0.sum()), 1e-30)
+
+            pre_cdf0: dict[int, np.ndarray] = {}
+            for a0 in direct_actions:
+                c_mat = np.ones((n_rp, n_grid_fast), dtype=np.float64)
+                if lam0 > 1e-12 and w_haz_sum0 > 0.0:
+                    for i_p, p_st in enumerate(rep_bel.particles):
+                        st_post = apply_physical_action(p_st, a0)
+                        pk = (
+                            id(hc0),
+                            round(float(st_post.eta), 5),
+                            round(float(st_post.alpha_pv), 5),
+                            round(float(st_post.damage), 5),
+                            bool(st_post.closed),
+                        )
+                        if pk not in l3_cache:
+                            l3_cache[pk] = event_loss_mixture(self.l3_eval.evaluate(hc0.sa_g, st_post, fidelity=0))
+                        y_i, m_i, _ = l3_cache[pk]
+                        w_i = np.tile(w_haz0, len(y_i) // len(w_haz0)) * m_i
+                        idx_bin = np.searchsorted(grid_fast, y_i, side="left")
+                        hist = np.bincount(idx_bin, weights=w_i, minlength=n_grid_fast + 1)
+                        p_exc = np.maximum(0.0, float(w_i.sum()) - np.cumsum(hist[:-1])) / w_haz_sum0
+                        c_mat[i_p] = _window_cdf_from_exceedance(p_exc, lam0, hc0.r_disp)
+                pre_cdf0[a0] = c_mat
+
+            prior_step0_objs = {a0: table[ACTIONS[a0].name]["step0_objective"] for a0 in direct_actions}
+            best_prior_a0 = min(prior_step0_objs, key=prior_step0_objs.get)
+            best_prior_obj0 = prior_step0_objs[best_prior_a0]
+            cont_by_follow = {a0: table[ACTIONS[a0].name]["continuation_value"] for a0 in direct_actions}
+
+            for insp_id in (ACTION_NAME_TO_ID["inspect_visual"], ACTION_NAME_TO_ID["inspect_shm_ndt"]):
+                obs_nodes, q_w, obs_mode, obs_sigma = self.build_preposterior_quadrature(rep_bel, insp_id)
+                node_rows = []
+                for o_val, w_node in zip(obs_nodes, q_w):
+                    w_f = float(w_node)
+                    if w_f <= 1e-15:
+                        continue
+                    o_f = float(o_val)
+                    b_post = rep_bel.copy()
+                    if obs_mode == "modal_frequency":
+                        b_post.assimilate_modal_frequency(o_f, obs_sigma, resample=False)
+                    else:
+                        b_post.assimilate_inspection(o_f, obs_sigma, resample=False)
+                    w_n = b_post.weights / max(float(b_post.weights.sum()), 1e-30)
+                    nb_obj = float("inf")
+                    nb_a = best_prior_a0
+                    nb_etc = 0.0
+                    nb_cdf = np.ones(n_grid_fast, dtype=np.float64)
+                    for a0 in direct_actions:
+                        cdf_p = np.clip(w_n @ pre_cdf0[a0], 0.0, 1.0)
+                        mean_p, _, cv_p = _window_risk_from_cdf(cdf_p, grid_fast, self.cfg.alpha)
+                        etc_p = ACTIONS[a0].direct_cost + mean_p
+                        obj_p = self._penalized_objective(etc_p, cv_p, cap)
+                        if obj_p < nb_obj:
+                            nb_obj = obj_p
+                            nb_a = a0
+                            nb_etc = etc_p
+                            nb_cdf = cdf_p
+                    node_rows.append((w_f, nb_a, nb_etc, ACTIONS[nb_a].direct_cost, nb_cdf))
+
+                w_tot = max(sum(r[0] for r in node_rows), 1e-15)
+                exp_post_etc = sum(r[0] * r[2] for r in node_rows) / w_tot
+                exp_follow_c = sum(r[0] * r[3] for r in node_rows) / w_tot
+                max_follow_c = max((r[3] for r in node_rows), default=0.0)
+                sw_p = sum(r[0] * (1.0 if r[1] != best_prior_a0 else 0.0) for r in node_rows) / w_tot
+                cdf_pol = np.zeros(n_grid_fast, dtype=np.float64)
+                for r in node_rows:
+                    cdf_pol += r[0] * r[4]
+                cdf_pol = np.clip(cdf_pol / w_tot, 0.0, 1.0)
+                _, _, pol_cvar = _window_risk_from_cdf(cdf_pol, grid_fast, self.cfg.alpha)
+                insp_cost = ACTIONS[insp_id].direct_cost
+                pol_etc = insp_cost + exp_post_etc
+                step0_insp_obj = self._penalized_objective(pol_etc, pol_cvar, cap)
+                gross_v = float(best_prior_obj0 - self._penalized_objective(exp_post_etc, pol_cvar, cap))
+                cont_insp = sum(r[0] * cont_by_follow[r[1]] for r in node_rows) / w_tot
+                tot_insp_obj = float(step0_insp_obj + cont_insp)
+                name = ACTIONS[insp_id].name
+                net_v = float(best_direct_obj - tot_insp_obj)
+                table[name] = {
+                    "direct_cost": insp_cost,
+                    "expected_followup_cost": float(exp_follow_c),
+                    "max_followup_cost": float(max_follow_c),
+                    "expected_total_cost": float(pol_etc),
+                    "cvar_alpha": float(pol_cvar),
+                    "feasible": bool(pol_cvar <= cap),
+                    "continuation_value": float(cont_insp),
+                    "objective": float(tot_insp_obj),
+                    "gross_voi": gross_v,
+                    "signed_gross_voi": gross_v,
+                    "net_voi": net_v,
+                    "decision_switch_prob": float(sw_p),
+                }
+                if tot_insp_obj < best_obj:
+                    best_obj = tot_insp_obj
+                    best_action_id = insp_id
+                    best_name = name
+                    best_seq = [insp_id] + [ACTION_NAME_TO_ID[x] for x in table[ACTIONS[best_prior_a0].name]["optimal_action_sequence"][1:]]
+
+        return {
+            "rollout_horizon": H,
+            "selected_action_id": best_action_id,
+            "selected_action": best_name,
+            "selected_objective": float(best_obj),
+            "optimal_action_sequence": [ACTIONS[x].name for x in best_seq],
+            "cvar_cap": cap,
+            "candidates": table,
         }
 
 

@@ -3185,25 +3185,45 @@ def train_and_calibrate_seisgno(
     epochs: int = 18,
     lr: float = 2.5e-3,
     seed: int = 0,
+    device: torch.device | str | None = None,
+    records_per_graph: int = 4,
+    use_amp: bool = False,
 ) -> dict[str, Any]:
     """Train SeisGNO on ``train_graphs`` and conformal-calibrate ``Q_hat_{1-alpha}(eta)`` on disjoint ``cal_graphs``."""
     torch.manual_seed(seed)
     rng = np.random.default_rng(seed)
+    dev = torch.device(device) if device is not None else next(model.parameters()).device
+    model.to(dev)
+    amp_on = bool(use_amp and dev.type == "cuda")
+    amp_dtype = torch.bfloat16 if (amp_on and torch.cuda.is_bf16_supported()) else torch.float16
+    scaler = torch.amp.GradScaler("cuda", enabled=(amp_on and amp_dtype == torch.float16))
 
     # Precompute NLTHA reference responses for train & cal sets
     train_targets: list[tuple[FrameStructureGraph, torch.Tensor, torch.Tensor]] = []
     for g_idx, g in enumerate(train_graphs):
-        rec_idx = rng.choice(len(train_records), size=min(4, len(train_records)), replace=False)
+        rec_idx = rng.choice(len(train_records), size=min(int(records_per_graph), len(train_records)), replace=False)
         ag_sub = train_records[rec_idx]
         ref = frame_nltha_reference(g, ag_sub, dt, include_pdelta=model.cfg.include_pdelta)
-        train_targets.append((g, torch.tensor(ag_sub, dtype=torch.float32), torch.tensor(ref["u"], dtype=torch.float32)))
+        train_targets.append(
+            (
+                g,
+                torch.tensor(ag_sub, dtype=torch.float32, device=dev),
+                torch.tensor(ref["u"], dtype=torch.float32, device=dev),
+            )
+        )
 
     cal_targets: list[tuple[FrameStructureGraph, torch.Tensor, torch.Tensor]] = []
     for g in cal_graphs:
-        rec_idx = rng.choice(len(cal_records), size=min(4, len(cal_records)), replace=False)
+        rec_idx = rng.choice(len(cal_records), size=min(int(records_per_graph), len(cal_records)), replace=False)
         ag_sub = cal_records[rec_idx]
         ref = frame_nltha_reference(g, ag_sub, dt, include_pdelta=model.cfg.include_pdelta)
-        cal_targets.append((g, torch.tensor(ag_sub, dtype=torch.float32), torch.tensor(ref["u"], dtype=torch.float32)))
+        cal_targets.append(
+            (
+                g,
+                torch.tensor(ag_sub, dtype=torch.float32, device=dev),
+                torch.tensor(ref["u"], dtype=torch.float32, device=dev),
+            )
+        )
 
     # Fit training modal descriptor distribution for Mahalanobis d_M
     model.error_monitor.fit_modal_distribution(train_graphs)
@@ -3219,12 +3239,20 @@ def train_and_calibrate_seisgno(
         for idx in order:
             g, ag_t, u_tgt = train_targets[int(idx)]
             # Train backbone with soft EOM + spectral + data loss (Fig. 5); hard energy projection applied at eval/cal
-            out = model(g, ag_t, dt, apply_projection=False)
-            loss, stats = model.compute_loss(out, u_tgt, g, dt)
             opt.zero_grad()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            opt.step()
+            with torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=amp_on):
+                out = model(g, ag_t, dt, apply_projection=False)
+                loss, stats = model.compute_loss(out, u_tgt, g, dt)
+            if scaler.is_enabled():
+                scaler.scale(loss).backward()
+                scaler.unscale_(opt)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                scaler.step(opt)
+                scaler.update()
+            else:
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                opt.step()
             ep_losses.append(stats["loss"])
             ep_rrmses.append(stats["rrmse"])
             ep_mind.append(stats["min_dissipation"])
@@ -3242,13 +3270,13 @@ def train_and_calibrate_seisgno(
     with torch.no_grad():
         for g_idx, (g, ag_t, u_tgt) in enumerate(cal_targets):
             out = model(g, ag_t, dt, apply_projection=True)
-            u_p = out["u_star"].numpy()
-            u_t = u_tgt.numpy()
+            u_p = out["u_star"].detach().cpu().numpy()
+            u_t = u_tgt.detach().cpu().numpy()
             for b in range(u_p.shape[0]):
                 err_b = float(np.linalg.norm(u_p[b] - u_t[b]) / max(np.linalg.norm(u_t[b]), 1e-8))
-                r_cal.append(float(out["r_norm_raw"][b]))
-                g_cal.append(float(out["g_norm_raw"][b]))
-                dm_cal.append(float(out["d_m"][b]))
+                r_cal.append(float(out["r_norm_raw"][b].detach().cpu()))
+                g_cal.append(float(out["g_norm_raw"][b].detach().cpu()))
+                dm_cal.append(float(out["d_m"][b].detach().cpu()))
                 err_cal.append(err_b)
                 gid_cal.append(g_idx)
 

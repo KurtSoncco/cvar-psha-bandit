@@ -24,6 +24,7 @@ from cvar_psha.eq_jepa.model_hjepa import (AnisotropicPPConfig, MultiScaleCatalo
 from cvar_psha.eq_jepa.baselines import HistoricalRateBaseline, ETASLiteBaseline
 sys.path.insert(0, WT + "/scripts")
 torch.set_num_threads(int(os.environ.get("F2_THREADS", 4)))
+DEV = torch.device(os.environ.get("F2_DEVICE", "cpu"))
 HERE = os.path.dirname(os.path.abspath(__file__))
 CAT = os.environ.get("F2_CAT", WT + "/experiments/iter3/california_m2_catalog.csv")
 TAG = os.environ.get("F2_TAG", "real")
@@ -54,10 +55,13 @@ def rolling(y0, y1, stride):
     return out
 
 
-TRAIN = rolling(P1["train_start_year"], P1["train_end_year"], P1["train_stride_days"])   # full training years 2006-2018
-TEST = rolling(P1["test_start_year"], P1["test_end_year"], P1["test_stride_days"])     # held-out test 2019-2024 (look #2)
+TRAIN_START_YR = int(os.environ.get("F2_START_YEAR", P1["train_start_year"]))
+TRAIN_STRIDE = float(os.environ.get("F2_STRIDE", P1["train_stride_days"]))
+TEST_STRIDE = float(os.environ.get("F2_TEST_STRIDE", P1["test_stride_days"]))
+TRAIN = rolling(TRAIN_START_YR, P1["train_end_year"], TRAIN_STRIDE)   # full training years (default 2006-2018)
+TEST = rolling(P1["test_start_year"], P1["test_end_year"], TEST_STRIDE)     # held-out test 2019-2024 (look #2)
 H = float(os.environ.get("F2_H", P1["horizon_days"]))
-CACHE = f"/.cache/{TAG}_H{H:g}.pt"
+CACHE = f"/.cache/{TAG}_y{TRAIN_START_YR}_s{TRAIN_STRIDE:g}_ts{TEST_STRIDE:g}_H{H:g}.pt"
 os.makedirs(HERE + "/.cache", exist_ok=True)
 
 
@@ -103,47 +107,48 @@ def make_model(seed, items, tr_idx):
 
 
 def pp_loss(model, par, batch):
-    """Point-process part of TwoScaleHJEPA.loss (teacher-forced Hawkes LL + moment hinge)."""
+    """Point-process part of TwoScaleHJEPA.loss (teacher-forced Hawkes LL + regime shrinkage + moment hinge)."""
     fut = batch["future_events"]; h = batch["horizon_days"]
+    p_ev = batch.get("parent_events", batch["events"])
+    p_mk = batch.get("parent_mask", batch["event_mask"])
     ll = model.pp_head.log_likelihood(par, lon=fut[..., 2], lat=fut[..., 1], dep=fut[..., 3], mag=fut[..., 4],
                                       mask=batch["future_mask"], horizon_days=h, future_count=batch.get("future_count"),
-                                      ht_scale=batch.get("ht_scale"), fut_dt=fut[..., 0], past_events=batch["events"],
-                                      past_mask=batch["event_mask"], teacher_forced_hawkes=True)
+                                      ht_scale=batch.get("ht_scale"), fut_dt=fut[..., 0], past_events=p_ev,
+                                      past_mask=p_mk, teacher_forced_hawkes=True)
+    reg_pen = model.pp_head.regime_modulation_penalty(par)
     sec = model.pp_head.secular_moment_rate_nm_yr(par).mean()
     lr_ = torch.log(sec.clamp_min(1e12) / model.cfg.pp.target_moment_rate_nm_yr)
     mom = F.relu(math.log(0.5) - lr_).pow(2) + F.relu(lr_ - math.log(1.6)).pow(2)
-    return -ll.mean() / 12.0 + model.cfg.moment_budget_weight * mom
+    return -ll.mean() / 12.0 + reg_pen + model.cfg.moment_budget_weight * mom
+
+
+def _to_dev(batch):
+    return {k: (v.to(DEV, non_blocking=True) if torch.is_tensor(v) else v) for k, v in batch.items()}
 
 
 def evaluate(model, loader, z_override=None):
-    mag_edges = torch.tensor(MAG_EDGES)
+    mag_edges = torch.tensor(MAG_EDGES, device=DEV)
     rates, cont_ll, zf = [], 0.0, []
     model.eval()
     with torch.no_grad():
-        for batch in loader:
+        for raw_b in loader:
+            batch = _to_dev(raw_b)
             B = batch["events"].shape[0]
             if z_override is None:
-                zs, zfa = model.encode(batch["events"], batch["event_mask"], batch["long_history"], batch.get("excitation"))
+                zs, zfa = model.encode(batch["events"], batch["event_mask"], batch["long_history"],
+                                       batch.get("excitation"), regime_context=batch.get("regime_context"))
             else:
                 zs, zfa = z_override[0].expand(B, -1), z_override[1].expand(B, -1)
-            par = model.pp_head(zs, zfa, batch["horizon_days"], events=batch["events"], event_mask=batch["event_mask"])
+            p_ev = batch.get("parent_events", batch["events"])
+            p_mk = batch.get("parent_mask", batch["event_mask"])
+            par = model.pp_head(zs, zfa, batch["horizon_days"], events=p_ev, event_mask=p_mk)
             fut = batch["future_events"]
             cont_ll += float(model.pp_head.log_likelihood(par, fut[..., 2], fut[..., 1], fut[..., 3], fut[..., 4], batch["future_mask"],
                                                           batch["horizon_days"], future_count=batch["future_count"],
-                                                          ht_scale=batch.get("ht_scale")).sum())
-            rates.append(model.pp_head.grid_rates(par, mag_edges).double().numpy()); zf.append(zfa.numpy())
+                                                          ht_scale=batch.get("ht_scale")).sum().detach().cpu())
+            rates.append(model.pp_head.grid_rates(par, mag_edges).detach().cpu().double().numpy()); zf.append(zfa.detach().cpu().numpy())
     return np.concatenate(rates), cont_ll, np.concatenate(zf)
 
-
-# ---- loss weights (scratch patch of TwoScaleHJEPA.loss; the repo code is unchanged) ----
-import inspect, re, textwrap
-import cvar_psha.eq_jepa.model_hjepa as _mh
-_src = textwrap.dedent(inspect.getsource(_mh.TwoScaleHJEPA.loss))
-_src, n_sub = re.subn(r"(\n\s*)loss_pp(\n\s*)\+ 0\.20 \* loss_jepa",
-                      r"\1getattr(self, '_fc_w', 1.0) * loss_pp\2+ getattr(self, '_jepa_w', 0.20) * loss_jepa", _src)
-assert n_sub == 1, "loss_pp / 0.20 * loss_jepa pattern not found"
-_src = _src.replace("    metrics = {", "    self._terms = (loss_pp, loss_jepa)\n    metrics = {", 1)
-_ns = {}; exec(compile(_src, "patched_loss", "exec"), _mh.__dict__, _ns); _mh.TwoScaleHJEPA.loss = _ns["loss"]
 
 W_ENV, LAM_ENV = os.environ.get("F2_W"), os.environ.get("F2_LAM")
 
@@ -152,7 +157,7 @@ def set_weights(model):
     if LAM_ENV is not None:
         lam = float(LAM_ENV); model._fc_w, model._jepa_w = 1.0 - lam, lam
         return {"form": "lambda", "lam": lam, "fc_w": 1.0 - lam, "jepa_w": lam}
-    w = float(W_ENV if W_ENV is not None else 0.20); model._fc_w, model._jepa_w = 1.0, w
+    w = float(W_ENV if W_ENV is not None else model.cfg.jepa_loss_weight); model._fc_w, model._jepa_w = 1.0, w
     return {"form": "w", "w": w, "fc_w": 1.0, "jepa_w": w}
 
 
@@ -164,7 +169,7 @@ def run(seed, epochs):
     tr_eval = DataLoader(items[:n_tr], batch_size=64, shuffle=False)
     n_te_events = float(sum(float(it["future_count"]) for it in te_items))
     out = dict(seed=seed, epochs=epochs, n_train=n_tr, n_test=len(te_items), split="test_2019_2024", catalogue=TAG, H=H)
-    model = make_model(seed, items, tr_idx)
+    model = make_model(seed, items, tr_idx).to(DEV)
     out["weights"] = set_weights(model)
     two_stage = LAM_ENV is not None and float(LAM_ENV) >= 1.0
     gen = torch.Generator().manual_seed(seed)
@@ -175,7 +180,8 @@ def run(seed, epochs):
     total = epochs * len(loader); step = 0; t0 = time.time()
     for ep in range(epochs):  # lam = 1: stage 1, encoder trained on L_JEPA (+ regularisers) only
         model.train()
-        for batch in loader:
+        for raw_b in loader:
+            batch = _to_dev(raw_b)
             loss, _ = model.loss(batch)
             opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0); opt.step()
             step += 1; model.update_target_ema(step, total)
@@ -189,10 +195,14 @@ def run(seed, epochs):
         loader2 = DataLoader(items[:n_tr], batch_size=int(P1["batch_size"]), shuffle=True, generator=gen2)
         for ep in range(epochs):
             model.train()
-            for batch in loader2:
+            for raw_b in loader2:
+                batch = _to_dev(raw_b)
                 with torch.no_grad():
-                    zs, zf = model.encode(batch["events"], batch["event_mask"], batch["long_history"], batch.get("excitation"))
-                par = model.pp_head(zs, zf, batch["horizon_days"], events=batch["events"], event_mask=batch["event_mask"])
+                    zs, zf = model.encode(batch["events"], batch["event_mask"], batch["long_history"],
+                                          batch.get("excitation"), regime_context=batch.get("regime_context"))
+                p_ev = batch.get("parent_events", batch["events"])
+                p_mk = batch.get("parent_mask", batch["event_mask"])
+                par = model.pp_head(zs, zf, batch["horizon_days"], events=p_ev, event_mask=p_mk, skip_volterra_psi=True)
                 loss = pp_loss(model, par, batch)
                 opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(head, 2.0); opt.step()
             sched.step()
@@ -203,8 +213,8 @@ def run(seed, epochs):
     out["a"]["latent"] = latent_collapse_diagnostics(zte)
 
     # ---- (c) ETAS kernel alone: constant learnable latents, same head, same warm start and loss (as in the F2 runner)
-    mc = make_model(seed, items, tr_idx)
-    zs_c = nn.Parameter(torch.zeros(1, P1["dim_slow"])); zf_c = nn.Parameter(torch.zeros(1, P1["dim_fast"]))
+    mc = make_model(seed, items, tr_idx).to(DEV)
+    zs_c = nn.Parameter(torch.zeros(1, P1["dim_slow"], device=DEV)); zf_c = nn.Parameter(torch.zeros(1, P1["dim_fast"], device=DEV))
     params = [p for n, p in mc.pp_head.named_parameters() if "disp_r" not in n] + [zs_c, zf_c]
     opt = torch.optim.AdamW(params, lr=float(P1["lr"]), weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=3e-4)
@@ -213,9 +223,12 @@ def run(seed, epochs):
     t0 = time.time()
     for ep in range(epochs):
         mc.train()
-        for batch in loader:
+        for raw_b in loader:
+            batch = _to_dev(raw_b)
             B = batch["events"].shape[0]
-            par = mc.pp_head(zs_c.expand(B, -1), zf_c.expand(B, -1), batch["horizon_days"], events=batch["events"], event_mask=batch["event_mask"])
+            p_ev = batch.get("parent_events", batch["events"])
+            p_mk = batch.get("parent_mask", batch["event_mask"])
+            par = mc.pp_head(zs_c.expand(B, -1), zf_c.expand(B, -1), batch["horizon_days"], events=p_ev, event_mask=p_mk, skip_volterra_psi=True)
             loss = pp_loss(mc, par, batch)
             opt.zero_grad(); loss.backward(); torch.nn.utils.clip_grad_norm_(params, 2.0); opt.step()
         sched.step()

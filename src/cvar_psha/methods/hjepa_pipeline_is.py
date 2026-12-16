@@ -59,16 +59,41 @@ class EpistemicHJEPAConfig:
     defensive_eps: float = 0.14
     max_eps_tilt: float = 1.45
     max_zgm_tilt: float = 0.55
+    max_zdur_tilt: float = 0.35
     hf_prob_floor: float = 0.04
     hf_prob_max: float = 0.65
     max_hh_leverage: float = 4.0      # A24 explicit Hansen-Hurwitz leverage bound on positive excess
     low_fidelity_level: int = 0       # 0 = BandFactored+AdditiveElastic, 3 = SeisGNO
     high_fidelity_level: int = 2      # 2 = Rayleigh MDOF / Frame NLTHA
     use_dm_amis: bool = True          # A27 exact joint 4-level Cornuet DM-AMIS weights
+    k_tilt: int = 3
+    ridge_zgm: float = 1.0
+    fault_focus: float = 0.0
+    fault_focus_scale: float = 0.35
+    weight_aware_hf_gate: bool = True
+    crossfit_cv_beta: bool = True
+    use_action_conditioned_jepa: bool = False
     site_lat: float = 34.0522
     site_lon: float = -118.2437
     apply_psis: bool = False
     seed: int = 0
+
+
+CANONICAL_PARETO_L4_KWARGS: dict[str, object] = {
+    "defensive_eps": 0.16,
+    "max_eps_tilt": 1.35,
+    "max_zgm_tilt": 0.45,
+    "max_zdur_tilt": 0.35,
+    "hf_prob_floor": 0.035,
+    "hf_prob_max": 0.58,
+    "k_tilt": 3,
+    "ridge_zgm": 0.80,
+    "fault_focus": 0.65,
+    "fault_focus_scale": 0.35,
+    "weight_aware_hf_gate": True,
+    "crossfit_cv_beta": True,
+    "use_dm_amis": True,
+}
 
 
 def _weighted_ridge_matrix(

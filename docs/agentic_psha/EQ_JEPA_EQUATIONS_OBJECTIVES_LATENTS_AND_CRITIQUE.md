@@ -1,0 +1,191 @@
+# Unified `EQ-JEPA + SeisGNO` Monograph: Equations, Latent Representations, Objectives, Assumptions & True-JEPA Critique
+
+> **Companion LaTeX Manuscript**: [`docs/agentic_psha/eq_jepa_unified_monograph.tex`](eq_jepa_unified_monograph.tex)  
+> **Unified Verification Runner (`G01–G27`)**: [`scripts/run_seisgno_hjepa_verification.py`](../../scripts/run_seisgno_hjepa_verification.py)  
+> **Unified CUDA/ROCm GPU Training Pipeline**: [`scripts/train_unified_hjepa_seisgno_gpu.py`](../../scripts/train_unified_hjepa_seisgno_gpu.py)  
+> **Lambda NVIDIA A10 (24 GB VRAM) Remote Runner**: [`scripts/sync_and_run_lambda_a10.sh`](../../scripts/sync_and_run_lambda_a10.sh)
+
+---
+
+## 1. Hierarchical World-Model Architecture & LeCun Configurator Boundary (`I1–I5`)
+
+```mermaid
+flowchart TB
+    subgraph CFG["Semantic Configurator Boundary (Clef System-1 /v1/systemone -> System-2 /api/chat)"]
+        M1["Field Inspection Memos"] -->|"Clamped [0,0.90] x [0.03,0.30]"| B0["Prior Belief b_0(theta_a)"]
+        M2["Governance Directives"] -->|"Clamped alpha, CVaR caps, Budget"| C0["(alpha, r_macro, r_meso, B_max)"]
+        M3["L4 Telemetry"] -->|"Gated by ParetoCertificationGatekeeper"| E0["Bounded EpistemicHJEPAConfig"]
+    end
+
+    subgraph WM["Certified Physical-Statistical World Model (PyTorch / NumPy)"]
+        L0["L0: TwoScaleHJEPA (T-JEPA + EO-JEPA) — z_slow (64-D), z_fast_pure (128-D), Procrustes OOF NB r(z)"]
+        L1["L1: Anisotropic Point-Process Decoder — Additive Bg + Omori Triggering + 2D Gauss-Legendre Disc"]
+        L2["L2: 3D Finite-Fault Spectral & Waveform Generator — (R_JB, R_rup, R_x, Z_TOR), k_gm=14, z_dur, Exact H_PSA"]
+        L3F0["L3 (f=0): PI-JEPA Operator-Split / AdditiveElastic — 4-Band z_band, 0-ODE Pretraining, Exact Slope=1"]
+        L3F3["L3 (f=3): SeisGNO Graph Neural Operator — Buckingham-Pi, P_C Projectors, PICNN 2nd Law, Citardauq Energy"]
+        L3F2["L3 (f=2): 3-Story Rayleigh MDOF / Multi-Story Frame NLTHA — 1.5*T1 Ring-Down + Static Unloading IDR_res"]
+        L4["L4: 16-D Cornuet DM-AMIS + 3-Tier MFIS + Agentic-JEPA — Zhang-Stephens k_hat <= 0.50, Analytic W_max"]
+        L5["L5: Two-Timescale POMDP-MPC & Portfolio MCKP+RU — Exact Particle Window Survival, 17-pt VoI, Autodiff Retrofit"]
+    end
+
+    L0 --> L1 --> L2
+    L2 --> L3F0 & L3F3 & L3F2
+    L3F0 & L3F3 & L3F2 --> L4 --> L5
+    B0 --> L5
+    C0 --> L4 & L5
+    E0 --> L4
+```
+
+### Five Hard Certified Invariants
+1. **I1 (Exogenous Hazard Separation)**: Infrastructure actions $a_t \in \mathcal{A}$ update only capacity $\theta_a$ or emit observations $o_t \sim p(o \mid D_t)$ into particle belief $b_t(\theta_a)$; $\partial \Lambda(z_{\text{eq}}, \Delta)/\partial a_t \equiv 0$.
+2. **I2 (Prospective Seismicity Calibration)**: Undeclustered sequence counts preserve Negative-Binomial overdispersion $r(z_{\text{eq}})$ fit out-of-fold in a Procrustes-aligned latent gauge, with Helmstetter STAI completeness $M_c(t)$.
+3. **I3 (Jointly Elicitable Tail Scoring)**: Tail forecasts $(\operatorname{VaR}_\alpha, \operatorname{CVaR}_\alpha)$ are scored strictly via bounded-domain exponential Fissler–Ziegel (2016) joint proper scoring rules ($\mathcal{G}_2(c) = 1 - e^{-c}$, $\gamma_1 = 0.25$):
+   $$S_{\text{FZ}}^{\alpha}(v, c; y) = 0.25\bigl[(1-\alpha)(v-y)_+ + \alpha(y-v)_+\bigr] + (1 - e^{-c}) + e^{-c}\left(v + \frac{(y-v)_+}{1-\alpha} - c\right).$$
+4. **I4 (Multi-Fidelity Physical Consistency)**: Every surrogate (`f=0` `AdditiveElasticHead`, `f=0` `PI-JEPA` `OperatorSplitStructuralHead`, and `f=3` `SeisGNO`) satisfies exact unit linear-elastic slope $\partial \ln \mu_d / \partial \ln(\mathrm{Sa}(T_1)/\eta) \to 1$ as $\mathrm{Sa} \to 0^+$.
+5. **I5 (Unbiasedness & Tail Weight Stability)**: Exact 16-D Girsanov / Cornuet DM-AMIS likelihood ratios satisfy $\max_i w_i / \bar{w} \le W_{\max}$, $\hat{k}_{\text{ZS}} \le 0.50$, $\operatorname{ESS}/N \ge 0.15$, and 3-Tier Horvitz–Thompson + 2-fold cross-fitted control variates remain strictly unbiased.
+
+---
+
+## 2. Complete Latent-Representation Dictionary
+
+| Layer | Latent Tensor | Space / Shape | Symmetry / Normalization | Cross-Layer Role |
+| :--- | :--- | :--- | :--- | :--- |
+| **L0** | $z_{\text{slow}, t}$ | $\mathbb{R}^{64}$ | `LayerNorm` + $O(64)$ Procrustes | Secular 120-month gridded count/moment crustal loading state; drives macro planning & background rate $\lambda_{\text{bg}}$. |
+| **L0** | $z_{\text{fast}, t}^{\text{pure}}$ | $\mathbb{R}^{128}$ | `LayerNorm`; **invariant** to $H_{\text{long}}, u_t$ | `T-JEPA` / `EO-JEPA` shortcut-free EMA target embedding of top-$M$ 30-day backward-age event tokens. |
+| **L0** | $z_{\text{fast}, t}$ | $\mathbb{R}^{128}$ | `LayerNorm` + $O(128)$ Procrustes | Operational sequence latent fusing $z_{\text{fast}, t}^{\text{pure}}$, $z_{\text{slow}, t}$, 11-D Omori/moment excitation $x_{\text{exc}, t}$, and 6-D exogenous forcing $u_t$. |
+| **L1** | $\psi_{\text{PP}}(z_{\text{eq}}, \Delta)$ | $\Delta^K \times \mathbb{R}_+^{4K+5}$ | Exact $\Delta$-linear bg additivity (`A5`) | $K$ rotated anisotropic fault Gaussians + $(K+1)$-th historical-cell background prior, $b$-value, and dispersion $r(z_{\text{eq}})$. |
+| **L2** | $\xi_{\text{GM}} = (\varepsilon, z_{\text{dur}}, z_{\text{gm}})$ | $\mathbb{R}^{16} \sim \mathcal{N}(0, I_{16})$ | Orthogonal $O(14)$ Baker–Jayaram basis | Inter-event residual $\varepsilon$, Afshari–Stewart log-duration innovation $z_{\text{dur}}$, and 14-mode spectral shape vector $z_{\text{gm}}$. |
+| **L2** | $(\delta S2S_{b,s}, \delta W_{e,s})$ | $\mathbb{R}^S \times \mathbb{R}^S$ | Off-diag spatial sill $\rho_0 = 0.486$, diag $1$ | Al Atik (2010) repeatable site-to-site epistemic branch residual & spatially correlated within-event residual ($\operatorname{Var} = \phi^2$). |
+| **L3 (`f=0`)** | $z_{\text{band}}$ | $\mathbb{R}^4$ | Disjoint period bands (`Gate C5 = 1.0`) | `BandFactoredEncoder` embedding of $x_{\text{shape}}(T) = \ln\mathrm{Sa}(T) - \ln\mathrm{Sa}(T_{1,\text{eff}})$ across `[0.01–0.15, 0.15–0.50, 0.50–1.50, 1.50–10] s`. |
+| **L3 (`f=0`)** | $(h_{\text{el}}, h_{\text{hy}}, h_{\text{in}})$ | $(\mathbb{R}^{32})^3$ | Zero-subtracted at $u_y = 0$ (`Gate C6`) | `PI-JEPA` Lie–Trotter operator-split sub-states for 3-story modal SRSS, hysteretic excursion/energy, and cyclic softening collapse. |
+| **L3 (`f=3`)** | $(h_v, h_e)$ | $\mathbb{R}^{N_s \times D} \times \mathbb{R}^{\|E\| \times D}$ | $S_{N_s}$-equivariant, Buckingham $\Pi_{1:3}$ | `SeisGNO` nondimensionalized story-node and beam/column member embeddings enabling zero-shot $3\to 12+$ story transfer. |
+| **L3 (`f=3`)** | $P_{\mathcal{C}}$ | $\mathbb{R}^{N_s \times N_s}$ | Sign & $\mathrm{SO}(\|\mathcal{C}\|)$-invariant (`Prop. 1`) | Cluster spectral projector $P_{\mathcal{C}} = \sum_{m \in \mathcal{C}} \phi_m \phi_m^\top M_L$ over near-degenerate modal frequencies. |
+| **L3 (`f=3`)** | $z_m(t) = (\kappa_m^p, \beta_m)$ | $\mathbb{R}^2 \times \mathbb{R}_+^2$ per member | Discrete 2nd Law $\mathcal{D}_m^k \ge 0$ | Member-end plastic curvatures and PICNN hardening internal variables re-integrated on energy-projected $u^*(t)$ (`F5`). |
+| **L4** | $(z_\theta, z_a, z_{\text{goal}})$ | $(\mathbb{R}^5)^3$ | Rolling replay buffer ($n \ge 16$) | `ActionConditionedLightweightJEPA` adaptive-IS proposal state, tilt-action latent, and batch-gain goal prototype. |
+| **L4** | $z_{\text{cfg}}$ | $\mathbb{R}^8$ | EMA target + VICReg | `LatentArchiveCriticJEPA` embedding of 14-D `EpistemicHJEPAConfig` mutations ranking Pareto variance-reduction candidates. |
+| **L5** | $b_t(\theta_a)$ | $\mathcal{P}(\Theta_a)$ ($N_p$ particles) | CRN-safe child RNG (`A31`) | Bayesian particle belief over hidden capacity $\theta_a = (\eta, \alpha_{\text{pv}}, D, T_1, \zeta, \text{closed})$. |
+
+---
+
+## 3. Exact Governing Equations & Training / Control Objectives
+
+### 3.1 Level L0 & L1: `T-JEPA` + `EO-JEPA` + Structurally Additive Anisotropic Point Process
+
+1. **Backward-Age Top-$M$ Window Selection & Horvitz–Thompson Scaling (`A1–A3`, `D2`, `F3`)**:
+   At reference time $t_{\text{ref}} \in \{t_0\} \cup \{t_0 + \Delta_h\}_{h \in \{1, 7, 30\}\text{d}}$, trailing 30-day events $\mathcal{E}(t_{\text{ref}}) = \{e_i : t_i \in [t_{\text{ref}} - 30\text{d}, t_{\text{ref}})\}$ retain the $M_{\text{top}}$ largest events deterministically plus a uniform random subset of the remainder with Horvitz–Thompson weight $s_{\text{HT}}$, encoded using backward age $\tau_i = (t_{\text{ref}} - t_i)/30\text{d} \in (0, 1]$.
+2. **Shortcut-Free Asymmetric Prediction**:
+   $$z_{\text{fast}, t_0}^{\text{pure}} = E_{\text{fast}}^{\text{pure}}(X_{\text{ev}, t_0}, M_{t_0}), \qquad z_{\text{fast}, t_0} = \operatorname{LN}\!\Big(z_{\text{fast}, t_0}^{\text{pure}} + \phi_{\text{fuse}}([z_{\text{slow}, t_0}, x_{\text{exc}, t_0}, u_{t_0}])\Big)$$
+   $$\hat{z}_{\text{fast}, t_0+\Delta}^{\text{pure}} = P_{\text{fast}}\big(z_{\text{fast}, t_0}, \operatorname{sg}[z_{\text{slow}, t_0}], u_{t_0}, \ln(1+\Delta)\big), \qquad \bar{z}_{\text{fast}, t_0+\Delta}^{\text{pure}} = \bar{E}_{\text{fast}}^{\text{pure}}(X_{\text{ev}, t_0+\Delta}, M_{t_0+\Delta})$$
+   Because $\bar{E}_{\text{fast}}^{\text{pure}}$ receives zero slow-history or excitation inputs, $\partial \bar{z}_{\text{fast}, t_0+\Delta}^{\text{pure}} / \partial H_{\text{long}} \equiv 0$ (`Gate G13`).
+3. **L0 Multi-Horizon Training Objective**:
+   $$\mathcal{L}_{\text{L0}} = \sum_{h \in \{1, 7, 30\}\text{d}} w_h \left(\|\hat{z}_{\text{fast}, t_0+h}^{\text{pure}} - \bar{z}_{\text{fast}, t_0+h}^{\text{pure}}\|_2^2 + \frac{1}{2}\|\hat{z}_{\text{slow}, t_0+h} - \bar{z}_{\text{slow}, t_0+h}\|_2^2 - \frac{1}{|B|}\ell_{\text{PP}}(\mathcal{Y}_{t_0:t_0+h} \mid \hat{z}_{\text{eq}, t_0+h}, s_{\text{HT}, h})\right) + \lambda_{\text{sem}}\mathcal{L}_{\text{semigroup}} + \lambda_{\text{VIC}}\mathcal{L}_{\text{VICReg}} + \lambda_{\text{SIG}}\mathcal{L}_{\text{SIGReg}} + \lambda_{\text{PDC}}(1 - \operatorname{PDC}) + \lambda_{\text{K}}\mathcal{L}_{\text{Kostrov}}^{\text{bg}}$$
+4. **Stage-2 Procrustes Basis-Aligned Out-of-Fold Dispersion (`A7`, `F11`, `Gate G02`)**:
+   Fold encoders $Z_{\text{blk}}^{(f)}$ are rotated onto the deployment encoder basis $Z_{\text{blk}}^{\star}$ via orthogonal Procrustes $R_{\text{blk}}^{(f)} = \arg\min_{R \in O(d)} \|Z_{\text{blk}}^{(f)}[\mathcal{I}_{\text{trn}}^{(f)}] R - Z_{\text{blk}}^{\star}[\mathcal{I}_{\text{trn}}^{(f)}]\|_F^2$ fitted **exclusively on `trn_pos`**, before maximizing out-of-fold Negative-Binomial log-Janossy likelihood over $r_\psi(\tilde{z}, x_{\text{exc}})$.
+5. **Exact Structural Background Additivity (`A5`, `F4`, `Gate G19`) & Rollout Dispersion (`EO-JEPA`, `D3`, `Gate G14`)**:
+   $$\Lambda_{\text{bg}}(z_{\text{eq}}, \Delta_1 + \Delta_2) \equiv \Lambda_{\text{bg}}(z_{\text{eq}}, \Delta_1) + \Lambda_{\text{bg}}(z_{\text{eq}}, \Delta_2), \qquad r_{\text{eff}, k} = \left(r_{\text{nom}}(\hat{z}_{\text{eq}, k})^{-1} + \exp(\gamma_r^2 \sigma_{\text{lat}, k}^2) - 1\right)^{-1}$$
+
+### 3.2 Level L2: 3D Finite-Fault Geometry, Exact PSA Transfer Function & Duration Scaling
+
+- **3D Rupture Coordinates**: Inclined rectangular Wells–Coppersmith plane yields $(R_{\text{JB}}, R_{\text{rup}}, R_x, Z_{\text{TOR}})$ driving NGA-West2 medians $\mu_{\ln\mathrm{Sa}}$ and Baker–Jayaram rank-14 conditional spectral factor $B_{\text{BJ}} z_{\text{gm}}$.
+- **Afshari–Stewart Significant Duration (`A12`, `D5`, `Gate G18`)**: $D_{5\text{--}95}(M, R_{\text{rup}}, z_{\text{dur}}) = D_{\text{med}}(M, R_{\text{rup}})\exp(0.45\,z_{\text{dur}})$ on adaptive grids up to $60\text{ s}$ across **both** `LatentL2Generator` and `NeuralL2Generator`.
+- **Exact Pseudo-Spectral Acceleration Transfer Function & Parity (`A11`, `A14`, `F2`, `Gate G17`)**:
+  $$H_{\text{PSA}}(\omega; \omega_0, \zeta) = \frac{-\omega_0^2}{\omega_0^2 - \omega^2 + 2i\zeta\omega_0\omega}$$
+  followed by broadband $[0.2 T_1, 2.0 T_1]$ scaling **and** exact time-domain Newmark SDOF rescaling at $T_{1,\text{eff}}$.
+
+### 3.3 Level L3: `PI-JEPA` Operator-Split Surrogate (`f=0`), Rayleigh MDOF (`f=2`) & `SeisGNO` (`f=3`)
+
+1. **`PI-JEPA` Lie–Trotter Operator-Split (`f=0`, `Gate G15`)**:
+   $$\ln\mu_d = \ln\!\left(\frac{\mathrm{Sa}(T_{1,\text{eff}})}{\eta_{\text{eff}}}\right) + \delta_{\text{elastic}}(z_{\text{band}}, c) + \Delta_{\text{hyst}}(u_y) + \Delta_{\text{instab}}(u_{\text{inst}})$$
+   with exact zero-subtraction $\Delta_{\text{hyst}}(0) = \Delta_{\text{instab}}(0) = 0$ (`Gate G08 / C6` slope $= 1.0000$), disjoint 4-band spectral support (`Gate G09 / C5 = 1.0`), 0-ODE masked-band + physics-residual pretraining, and detached auxiliary EDP supervision for $(E_H, \mathrm{IDR}_{\text{res}})$.
+2. **`SeisGNO` Physics-Guided Graph Neural Operator (`f=3`, `Gates G20–G25`, `F5`, `F10`)**:
+   - **Exact Elastic Limit (`G20`)**: $u_{\text{raw}}(t) = u_{\text{lin}}(t) + u_y \tanh(\|z(t)\|_1 / z_{\text{ref}})\tilde{w}_\theta(\mathcal{G}, \tilde{a}_g)(t)$.
+   - **Symmetry-Invariant Spectral-Temporal Convolution (`G23, G25`)**: 4 raised-cosine windows $\sum_{b=1}^4 \chi_b(\nu) + \chi_{\text{id}}(\nu) \equiv 1$ over cluster projectors $P_{\mathcal{C}} = \sum_{m\in\mathcal{C}} \phi_m\phi_m^\top M_L$.
+   - **PICNN Midpoint Second Law (`G21`)**: $\mathcal{D}_m^k = s_m^* \cdot \Delta\kappa_m^{p,k}/\Delta t - y_{\beta,m}^* \cdot \Delta\beta_m^k/\Delta t \ge 0$ for both hardening and post-capping softening ($\alpha_{\text{pv}} < 0$).
+   - **Citardauq Energy Projection & Post-Projection Plastic Re-Integration (`G22, F5`)**: Projects $\Delta u_k$ onto $E_I - E_K - E_S - E_D - E_H - E_G = 0$, then re-integrates member hysteresis on $u^*(t)$ so equilibrium $\mathrm{IDR}_{\text{res}}$ and $E_H$ match $u^*(t)$.
+   - **Graph-Split Conformal Error Monitor (`G24, F10`)**: Splits calibration strictly at the topology/graph level to certify both RRMSE $\widehat{Q}_{1-\alpha}(\eta)$ and additive loss bound $\mathbb{P}(|Y_{\text{HF}} - Y_{\text{SeisGNO}}| \le \widehat{Q}^{\text{loss}}_{1-\alpha}(\eta)) \ge 1 - \alpha$.
+
+### 3.4 Level L4: 16-D Cornuet DM-AMIS, 3-Tier MFIS & Replay-Buffered `Agentic-JEPA`
+
+- **16-D Cornuet DM-AMIS (`G11'`, `A27`, `F13`)**: Evaluates the exact deterministic-mixture density over all $B$ batch snapshots on $(M, k, x, \varepsilon, z_{\text{dur}}, z_{\text{gm}, 1:14})$, certifying $\max w_i / \bar{w} \le W_{\max}$ and $\operatorname{ESS}/N \ge 1/W_{\max}$, audited by Zhang–Stephens $\hat{k}_{\text{ZS}} \le 0.50$.
+- **3-Tier MFIS & 2-Fold Cross-Fitted Control Variates (`G26`, `A24–A26`, `D9`, `F10`)**:
+  - **Tier-A**: Deterministic fallback $p_i = 1$ when `SeisGNO` flags $\eta_i > \eta^*$ or $d_M > d_{\text{OOD}}$.
+  - **Tier-B**: Randomized unbiasing $p_i \in [p_{\min}(w_i), p_{\max}]$ capping Horvitz–Thompson leverage $w_i(1-p_i)/p_i \le L_{\max}\bar{w}$, paired with exact $O(N\log N)$ step-CDF $\hat{v}_\alpha$, 2-fold out-of-fold $\hat{\beta}_{(-f)}$ for **both** $\operatorname{CVaR}_\alpha$ and $\mathbb{E}[Y]$, and joint bootstrap re-estimation $(\hat{v}_\alpha^{(b)}, \hat{\beta}_{(-f)}^{(b)})$.
+  - **Tier-C**: Deterministic worst-case conformal envelope $[\operatorname{CVaR}_\alpha^-, \operatorname{CVaR}_\alpha^+]$ from $Y_{\text{LF}, i} \pm (1-\xi_i)\widehat{Q}^{\text{loss}}_{1-\alpha}(\eta_i)$.
+
+### 3.5 Level L5: Exact Particle Window Risk, 17-pt VoI, Lead-Time Rollout, Common-Shock MCKP & Autodiff Retrofit
+
+- **Exact Particle-Mixture NB Window Survival (`D10–D11`, `G27`)**:
+  $$S_W(y \mid b_t, a) = \sum_{i=1}^{N_p} w_t^{(i)} \left[1 - \left(1 + \frac{\Lambda\,\mathbb{P}(Y(\mathcal{T}_a(\theta_a^{(i)})) > y)}{r}\right)^{-r}\right] \ge S_W^{\text{como}}(y \mid b_t, a)$$
+  integrating belief uncertainty *outside* the nonlinear NB survival map and scoring via the discretized window-PMF Fissler–Ziegel integral.
+- **Unified Park–Ang Fatigue (`A35, F7`) & Lead-Time Ordering (`D12`)**: Zero-bias Park–Ang transition shared across environment, particle filter, and rollout planner, with mobilization counter $\ell_k \in \{0, \dots, L\}$ exposing un-upgraded capacity to shaking during construction steps $0, \dots, L-1$.
+- **Exact MCKP DP + Common-Shock Rockafellar–Uryasev Portfolio (`A36, D13`)**: Globally optimal budget allocation on a $10^{-4}$ cost grid refined via common-shock correlated tail subgradients across the heterogeneous 3–12 story `CALIFORNIA_10SITE_PORTFOLIO` (`F9`).
+- **Reverse-Mode `SeisGNO` Member Retrofit Gradients (`F12`, `G27`)**: Exact `torch.autograd.grad` of smooth Rockafellar–Uryasev $\widetilde{\operatorname{CVaR}}_\alpha(Y_{\text{SeisGNO}})$ wrt $(\ln M_{y, 1:|E|}, \ln EI_{1:|E|})$ in $O(|E|)$ single-pass reverse mode.
+
+---
+
+## 4. Resolved Audit & Merge-Trap Ledger (`D1–D14` & `F1–F13`)
+
+| ID | Defect / Merge Trap | Unified Resolution | Gate |
+| :--- | :--- | :--- | :---: |
+| `D1 / F8` | Missing real CUDA/ROCm GPU training pipeline; Slurm script ran CPU-only checks | Added `scripts/train_unified_hjepa_seisgno_gpu.py` (AMP, CUDA A10 / ROCm MI250X, saves `l0_hjepa_v5_unified.pt` & `seisgno_v1_unified.pt`) + `scripts/sync_and_run_lambda_a10.sh` | Smoke + GPU |
+| `D2 / F3` | `future_events` forward-offset tokens mismatched backward-age encoder; `origin/filippo` passed `target_long_history` | `_select_backward_window_tokens(t_0 + \Delta)` routed strictly through `encode_fast_pure` + `pure_to_fuse` supervision | `G13` |
+| `D3` | Rollout `k=0` ignored `exogenous_u` & used `0.65` vs `0.75` $\Delta M_c$ exponent | Aligned `batch["exogenous_u"]` at `k=0`, causal decay for `k>=1`, unified `0.75` exponent | `G14` |
+| `D4 / F1` | `comp == K` background drew flat `[min_lon, max_lon]` uniform while evaluating `bg_cell_probs` | Exact `bg_cell_probs` cell-weighted sampling (`local_radius_km > 0` guard) + `[min_depth, max_depth]` cancellation | `G19` |
+| `D5 / F2` | `LatentL2Generator` ignored `z_dur`; `A14` broadband early-return skipped exact `T1` parity | Added Afshari–Stewart `z_dur` + dynamic `60 s` grid to `LatentL2Generator`; broadband `[0.2 T1, 2.0 T1]` followed by exact `T1` SDOF parity | `G17, G18` |
+| `D6 / F5` | MDOF modal ratios/ring-down; `f=0` lacked `Y_res`; `SeisGNO` computed `residual_idr, E_H` on `u_raw` | Exact modal ratios `(1, 0.3895, 0.2661)`, `1.5 T1` ring-down, `Y_res` in `f=0`, `A20` smooth mixing, post-projection `hyst_post` on `u_star` | `G08, G22` |
+| `D7 / D8` | `agentic_jepa` level-vs-gain mismatch, batch-size 1 collapse, dummy seed self-transition | Rolling replay buffer ($n \ge 16$) in batch-gain coordinates; removed dummy self-transition in `GatedEvolutionaryAgent` | `G16` |
+| `D9` | `mean_cv` discarded; bootstrap held `(v_hat, beta)` fixed | Retained 2-fold cross-fitted `mean_cv`; joint bootstrap re-estimation of `(v_b, beta_{b,(-f)})` | `G26` |
+| `D10 / D11` | Single-point `[mean_w]` FZ score; `exp(-Lambda E_b[p])` Jensen bias; `use_nb_window=False` | Discretized window-PMF FZ integral; exact per-particle survival mixture outside NB map; `use_nb_window=True` + joint `(eps, z_gm0, z_dur)` tilt | `G12, G27` |
+| `D12` | Multi-step rollout upgraded capacity *before* step-0 shaking when `retrofit_lead_steps >= 1` | `_step_belief_with_lead_time` tracks `pending_lead`, exposing `noop` capacity during mobilization and retaining 50% mobilization fatigue | `G12` |
+| `D13 / F9` | Oscillating dual ascent, marginal-only portfolio, homogeneous 3-story `Vs30=760` defaults | Heterogeneous 3–12 story `FrameStructureGraph` & NEHRP `Vs30` portfolio + Exact MCKP DP (`1e-4` grid) + Common-Shock RU refinement | `G12` |
+| `D14` | Uncalibrated `MultiFidelityL3`, static cache, `voi_gain` bug in `mcp_server.py` | Cached PI-JEPA-calibrated `MultiFidelityL3`, Omori-decaying caches, `net_voi/gross_voi`, new `SeisGNO`/DM-AMIS Configurator operators | MCP test |
+| `F4` | Unconditional `A5` broke `strict=True` legacy `l0_hjepa_v4.pt` loading | Gated `enforce_exact_bg_additivity: bool | None` auto-detecting legacy nonzero `horizon_emb[-1]` | `G13, G19` |
+| `F6 / F13` | `origin/filippo` dropped 3D finite-fault & `z_dur` (15-D AMIS) | Full 16-D finite-fault + `z_dur` + gain-scaled Cornuet DM-AMIS snapshots & analytic $W_{\max}$ | `G11', G16` |
+| `F7` | Rectified Gaussian `max(d_inc + N(0,0.01), 0)` added `+0.004`/event upward filter drift | Unified `park_ang_damage_increment` with zero-mean inelastic-gated diffusion (`0.000` elastic drift) | `G27` |
+| `F10` | `n = 24 < 30` skipped split-conformal (`n_conf=0`); RRMSE bound plugged into loss space | Graph-level split conformal active down to `n >= 8` + calibrated additive loss bound `q_loss_bound` | `G24` |
+| `F11` | Fold models rotated wrt deployment `self` encoder basis in `fit_endogenous_dispersion_oof` | Block-orthogonal Procrustes alignment ($O(d_s) \times O(d_f)$) fit strictly on `trn_pos` | `G02` |
+| `F12` | Linear elastic proxy labeled as nonlinear `CVaR` retrofit gradient | Reverse-mode `torch.autograd.grad` through differentiable `SeisGNO(..., d_ln_my, d_ln_ei)` | `G27` |
+
+---
+
+## 5. Six True-JEPA World-Model Critiques & Next-Generation Roadmap
+
+1. **Critique 1 — 3D Crustal Fault-Graph & Geodetic GNSS/InSAR JEPA**: Replace point-catalog transformer tokens with a 3D fault-patch message-passing JEPA coupled by static/viscoelastic Okada Coulomb stress kernels $K_{\text{CFS}}$ and continuous GNSS/InSAR strain-rate encoders.
+2. **Critique 2 — Non-Ergodic 3D Basin Wavefield Conditional Flow JEPA**: Replace ergodic NGA-West2 medians and 1D wavelet matching with latent rupture-kinematics + 3D crustal velocity basin embeddings trained on 3-component broadband waveforms via conditional flow matching.
+3. **Critique 3 — Sequential Multi-Shock Tensorial Hysteretic Persistence**: Carry terminal member plastic tensors $z_{\text{struct}, j}^+ = (\kappa_m^p(T_j), \beta_m(T_j), u_{\text{res}, j})$ from mainshock $j$ directly into aftershock $j+1$ initial conditions, assimilated online from strong-motion/ambient SHM modal frequency drops $\Delta \hat{\omega}_{1:3}$.
+4. **Critique 4 — Multi-Modal SHM & FEMA P-58 Component-Graph Observation JEPA**: Replace 1-D scalar $o \sim \mathcal{N}(D, \sigma^2)$ with joint latent assimilation of tri-axial floor accelerometers, drone crack imagery, and story-level structural/nonstructural component damage states.
+5. **Critique 5 — Coupled Regional Lifeline Flow & Post-Earthquake Recovery Graph JEPA**: Replace additive $\sum_s \omega_s Y_s$ with coupled transportation–power–water–hospital network flow dynamics predicting time-to-functionality recovery curves $\mathcal{R}_s(t)$.
+6. **Critique 6 — Pretrained Cross-Site Amortized Adaptive-IS Proposal Critic**: Replace per-run online ridge `ActionConditionedLightweightJEPA` with a cross-sequence, cross-topology pretrained transformer proposal critic amortizing optimal 16-D Girsanov tilts from Batch 1.
+
+---
+
+## 6. Certified NVIDIA A10 GPU Training & `27 / 27` Gate Verification Summary
+
+Full CUDA training and certification were executed on an NVIDIA A10 GPU (`24 GB VRAM`, `device = cuda`) via `scripts/train_unified_hjepa_seisgno_gpu.py` and `scripts/run_seisgno_hjepa_verification.py --use-trained-checkpoints --device cuda` (full ledger in [`results/agentic_psha/UNIFIED_G01_G27_AUDIT_REPORT.md`](../../results/agentic_psha/UNIFIED_G01_G27_AUDIT_REPORT.md)):
+
+- **Trained Checkpoints**:
+  - `results/l0_l3/checkpoints/l0_hjepa_v5_unified.pt`: 36 epochs over 527 California catalog windows (`19,152` raw events, `5,491` declustered), 5-fold block-orthogonal Procrustes OOF dispersion $r_{\text{med}} = 1.391$, structural background additivity error `0.0` (`G19`).
+  - `results/l0_l3/checkpoints/seisgno_v1_unified.pt`: 120 epochs over 64 planar RC frame topologies (3–6 stories) + 18 disjoint graph-split calibration topologies (`n_conf = 48`), calibration Pearson $r = 0.778$, held-out conformal coverage `95.83%` (`85.0%` overall including zero-shot 8–12 story frames, `G24`).
+- **Key Certified Metrics (`27 / 27 PASS`)**:
+  - **2026 JEPA Pillars (`G13–G16`)**: `T-JEPA` slow-shortcut leakage `0.0` vs legacy `0.4217` (`G13`); `EO-JEPA` 4-step 128-D latent rollout $\operatorname{PDC} = 0.9688$ with monotone $r_{\text{eff}} \le r_{\text{nom}}$ (`G14`); `PI-JEPA` 0-ODE pretraining (`0` HF solves) lowers 48-shot 3-story MDOF $\ln\mu_d$ RMSE from `0.5009` to `0.4685` (`G15`); `Agentic-JEPA` replay-buffered proposal discrimination gap `+1.9951` (`G16`).
+  - **SeisGNO Physics Certificates (`G20–G25`)**: Exact small-amplitude elastic slope `0.9999993` and $|u_{\text{raw}} - u_{\text{lin}}|_\infty = 0.0$ (`G20`); PICNN midpoint dissipation $\min \mathcal{D}_m^k = 0.0 \ge 0$ (`G21`); $T_1$-scaled Citardauq energy projection contracts 4S median EGR `27.58% -> 0.00%` and 12S zero-shot EGR `21.02% -> 17.87%` with $\mathrm{EGR}_{\text{post}} \le \mathrm{EGR}_{\text{raw}}$ (`G22`); permutation/sign/$\mathrm{SO}(2)$ invariance `3.82e-8` (`G23`); raised-cosine partition of unity `0.0` (`G25`).
+  - **L4 & L5 Risk/Control (`G10–G12, G26–G27`)**: 16-D Cornuet DM-AMIS + MFIS achieves `4.38x` variance reduction vs Crude MC (`1.78x` vs Scalar Disagg IS) on July 5, 2019 Ridgecrest ($\operatorname{CVaR}_{0.99}^{\text{ref}} = 0.4789$, $\hat{k}_{\text{ZS}} = -1.541 \le 0.50$, $\max w / \bar{w} = 25.4 \le W_{\max} = 12487.69$); 200-rep 3-arm MFIS eliminates `-14.485%` deterministic-fallback bias down to `-0.617%` (`G26`); L5 17-point SHM inspection VoI peaks at `+0.0081` (`\ge 0`), Exact MCKP spends `0.0832 <= 0.085` lowering common-shock portfolio $\operatorname{CVaR}_{0.99}$, and `SeisGNO` reverse-mode `torch.autograd.grad` ranks all member retrofit sensitivities cleanly (`G12, G27`).
+
+### Publication Figures
+- [`figures/fig1_seisgno_zeroshot_and_energy.png`](figures/fig1_seisgno_zeroshot_and_energy.png) — Zero-shot 10-story roof waveform, 4S–12S cross-topology scaling, and energy-manifold contraction.
+- [`figures/fig2_seisgno_error_indicator_conformal.png`](figures/fig2_seisgno_error_indicator_conformal.png) — Graph-split conformal bound $\widehat{Q}_{0.90}(\eta)$ and 120-epoch A10 convergence.
+- [`figures/fig3_g22_mfis_unbiasedness_and_l4_cvar.png`](figures/fig3_g22_mfis_unbiasedness_and_l4_cvar.png) — 200-rep MFIS unbiasedness certificate, L4 multi-seed $\operatorname{CVaR}_{0.99}$ (`4.38x` VRF), and Fissler–Ziegel proper score surface.
+- [`figures/fig4_l0_l2_l5_statistical_verification.png`](figures/fig4_l0_l2_l5_statistical_verification.png) — Afshari–Stewart duration scaling, 17-point preposterior SHM VoI curve, and $O(|E|)$ autodiff member retrofit sensitivities.
+
+---
+
+## 7. Remote GPU Execution Commands (Lambda NVIDIA A10 24 GB VRAM)
+
+From WSL (where passwordless SSH to `ubuntu@170.9.21.84` is configured):
+
+```bash
+cd /mnt/c/Users/kurt-/Desktop/eqjepa
+bash scripts/sync_and_run_lambda_a10.sh ubuntu@170.9.21.84 /home/ubuntu/eqjepa_unified
+```
+
+This syncs the unified branch, trains unfrozen `TwoScaleHJEPA` (`l0_hjepa_v5_unified.pt`) and 64-topology 120-epoch `SeisGNO` (`seisgno_v1_unified.pt`) on the NVIDIA A10 (`--device cuda --amp`), runs all 35 unit tests and the 27-gate `G01–G27` certification suite, rebuilds the figures and HTML monograph, and pulls all checkpoints and certified JSON/NPZ/Markdown reports back into `results/`.

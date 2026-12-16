@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "eqjepa-certified-psha": {
+      "command": "c:\\Users\\kurt-\\Desktop\\eqjepa\\.venv\\Scripts\\python.exe",
+      "args": ["-m", "cvar_psha.mcp_server"],
+      "env": {
+        "PYTHONPATH": "c:\\Users\\kurt-\\Desktop\\eqjepa\\src",
+        "OLLAMA_MODEL": "gemma4:cloud",
+        "OLLAMA_ENDPOINT": "http://127.0.0.1:11434/api/chat"
+      }
+    }
+  }
+}

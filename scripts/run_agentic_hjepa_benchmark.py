@@ -152,6 +152,8 @@ def _warmstart_anisotropic_components(
         h0 = float(cached_items[train_indices[0]]["horizon_days"])
         daily_target = max(train_mean_count / max(h0, 1.0), 0.05)
         model.pp_head.base_rate.bias.fill_(math.log(math.expm1(daily_target)))
+        model.pp_head.fit_etas_anchor(cached_items, train_indices, smoothing=0.10, force_isotropic=force_isotropic)
+        model.tgt_pp_head.load_state_dict(model.pp_head.state_dict())
 
 
 def run_phase1_l0_verification(

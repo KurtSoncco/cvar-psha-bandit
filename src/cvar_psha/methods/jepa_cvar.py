@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from cvar_psha.continuous_env import ContinuousEpistemicEnv, GaussianProposal
+from cvar_psha.continuous_env import ContinuousEpistemicEnv, GaussianProposal, sadigh_ln_pga_median
 from cvar_psha.estimators import OnlineCVaRTracker, importance_weight, tail_reward
 from cvar_psha.jepa import LightweightJEPA, build_target_features
 from cvar_psha.methods import MethodResult
@@ -314,14 +314,15 @@ def run_jepa_cvar_v2(
     the proposal over successive batches, any off-mean draw (including the
     defensive-mixture ones) gets an increasingly extreme p(theta)/q(theta)
     ratio, because q is evaluated against only the single, ever-narrower
-    current proposal. This is a windowed Deterministic-Mixture PMC / AMIS
-    weighting (Cornuet, Marin, Mira & Robert 2012; Elvira, Martino, Luengo
-    & Bugallo 2019): the importance-weight denominator is the mixture of
-    the last `mixture_window` proposals actually used (not just the
-    latest), bounded rather than unbounded history (full AMIS keeps every
-    proposal ever used) so memory/compute stay flat over the run. Applied
-    consistently to both the refit weight and the reported estimator, as
-    in the reference algorithm (not a separate local-only weight)."""
+    current proposal. Each batch is drawn from the mixture of the last
+    `mixture_window` proposals (plus the defensive prior) and weighted by
+    that mixture density, which is then a plain, unbiased IS weight (audit
+    F5: the old code drew from the latest proposal only and divided by the
+    window mixture, which is biased). Applied consistently to both the
+    refit weight and the reported estimator.
+
+    Y | theta is drawn from the environment's GR magnitude mixture, as in
+    `env.sample_y` (audit F4); the joint tilt shifts ln Y | (theta, M)."""
     tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
     tracker_raw = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
     theta_dim = env.theta_dim
@@ -367,27 +368,47 @@ def run_jepa_cvar_v2(
         else:
             z_coarse_batch = None
 
-        # --- sample a population (defensive mixture, as in gpmc_ais.py) ---
-        use_prior_mask = env.rng.random(m) < defensive_eps
-        thetas = np.empty((m, theta_dim))
-        n_prior = int(use_prior_mask.sum())
-        n_prop = m - n_prior
-        if n_prop > 0:
-            thetas[~use_prior_mask] = proposal.sample(env.rng, n=n_prop)
-        if n_prior > 0:
-            thetas[use_prior_mask] = prior.sample(env.rng, n=n_prior)
-
-        # This batch's own generating proposal joins the window *before* the
-        # denominator is computed, so it is weighted against the mixture
-        # that includes itself (Deterministic Mixture PMC / AMIS).
+        # --- sample a population from the windowed defensive mixture ---
+        # psi_b(theta) = eps p(theta) + (1 - eps)/W sum_{j in window} q_j(theta).
+        # Audit F5: the old code drew every non-defensive theta from the latest
+        # proposal q_b but divided by psi_b, and never re-weighted earlier
+        # batches when the window moved; sum_b E_{q_b}[f p / psi_b] != B int f p,
+        # so the estimator was biased. Each draw now picks its window component
+        # uniformly, so psi_b is the exact density of the law the batch is drawn
+        # from and w = p / psi_b is a plain IS weight. Every window proposal
+        # depends only on earlier batches, so E[w f | past] = int p f for every
+        # batch (unbiased under adaptation, PMC argument of Cappe et al. 2004),
+        # while the denominator keeps the older, wider proposals of the DM
+        # weighting (Elvira et al. 2019 "mixture" weights; not in the library).
         proposal_window.append(proposal)
-        q_window_pdf = np.mean(
-            [comp.pdf(thetas) for comp in proposal_window], axis=0
-        )
+        window = list(proposal_window)
+        use_prior_mask = env.rng.random(m) < defensive_eps
+        comp_idx = env.rng.integers(0, len(window), size=m)
+        thetas = np.empty((m, theta_dim))
+        if use_prior_mask.any():
+            thetas[use_prior_mask] = prior.sample(env.rng, n=int(use_prior_mask.sum()))
+        for j, comp in enumerate(window):
+            sel = (~use_prior_mask) & (comp_idx == j)
+            if sel.any():
+                thetas[sel] = comp.sample(env.rng, n=int(sel.sum()))
+
+        q_window_pdf = np.mean([comp.pdf(thetas) for comp in window], axis=0)
         q_theta_mix_pdf = (1 - defensive_eps) * q_window_pdf + defensive_eps * prior.pdf(thetas)
         p_theta_pdf = prior.pdf(thetas)
 
-        mu_leaf, sigma_leaf = env.leaf_params(thetas)
+        # Audit F4: Y | theta follows the environment's GR magnitude mixture
+        # (env.sample_y; Helmstetter 2006 Eq. 9 mixes the rate over P_m(m),
+        # "Hazards/Seismic Hazard and Risk/2006 - Helmstetter - Comparison of
+        # Short-Term and Time-Independent Earthquake Forecast Models for Southern
+        # California.md#L113-L117"), not a single lognormal with the GR-averaged
+        # (mu, sigma) of env.leaf_params, whose upper tail is too light (v2 was
+        # -10% on CVaR_0.99). M is drawn from the untilted GR law and the tilt
+        # shifts ln Y | (theta, M); the joint ratio p(M, lnY | theta) / q(M, lnY |
+        # theta) is then the Gaussian mean-shift ratio of the drawn component.
+        theta_c = env._clip_theta(thetas)  # as in env.sample_y (draws off the support get p = 0)
+        mags = env.sample_magnitude(theta_c)
+        mu_leaf = sadigh_ln_pga_median(mags, env.spec.distance_km) + theta_c[:, 2]
+        sigma_leaf = env._effective_sigma(mags, theta_c[:, 3])
 
         if enable_hierarchical:
             fine_input = np.concatenate([thetas, np.tile(z_coarse_batch, (m, 1))], axis=1)

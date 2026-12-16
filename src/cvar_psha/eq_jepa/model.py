@@ -16,6 +16,7 @@ clustering, so a Poisson head under-penalizes confidently-wrong high-density pre
 """
 from __future__ import annotations
 import copy
+import math
 from dataclasses import asdict, dataclass
 import torch
 from torch import nn
@@ -63,6 +64,16 @@ class LongHistoryEncoder(nn.Module):
     def __init__(self, cfg): super().__init__(); self.net = nn.GRU(cfg.long_dim, cfg.dim, num_layers=2, batch_first=True)
     def forward(self, x): return self.net(x)[1][-1]
 
+def ema_momentum(tau_base: float, step: int | None = None, total_steps: int | None = None) -> float:
+    """EMA momentum at training step k of K: tau = 1 - (1 - tau_base) (cos(pi k / K) + 1) / 2
+    (BYOL, "Waveforms/Cross Domain Papers/Cross-Domain Transfer Learning/2020 - Grill - Bootstrap
+    your own latent - a new approach to self-supervised learning.md#L100"; I-JEPA ramps
+    0.996 -> 1 likewise, Assran 2023 #L202). Without a schedule it is the constant tau_base."""
+    if step is None or total_steps is None or total_steps <= 0:
+        return float(tau_base)
+    k = min(max(float(step), 0.0), float(total_steps))
+    return float(1.0 - (1.0 - tau_base) * (math.cos(math.pi * k / total_steps) + 1.0) / 2.0)
+
 def negative_binomial_nll(counts: torch.Tensor, mu: torch.Tensor, r: torch.Tensor, eps: float = 1e-8) -> torch.Tensor:
     """Per-element NB negative log-likelihood, mean/dispersion parametrization.
 
@@ -87,6 +98,8 @@ class EQJEPA(nn.Module):
             module.requires_grad_(False)
     def encode(self, batch, target=False):
         ev, lo, fu = (self.target_events, self.target_long, self.target_fuse) if target else (self.events, self.long, self.fuse)
+        if target:  # audit F12: the EMA target is a deterministic function (no dropout), as in BYOL/I-JEPA
+            for m in (ev, lo, fu): m.train(False)
         return fu(torch.cat([ev(batch["events"], batch["event_mask"]), lo(batch["long_history"])], -1))
     def forecast_rates(self, batch, horizon_days: torch.Tensor | None = None):
         """Decode the horizon-agnostic latent into a (rate, dispersion) pair at a chosen horizon.
@@ -107,9 +120,12 @@ class EQJEPA(nn.Module):
         dispersion = F.softplus(self.rate_dispersion(z)).view(-1, self.cfg.n_cells, self.cfg.n_mag) + self.cfg.min_dispersion
         return rates, dispersion
     @torch.no_grad()
-    def update_target(self):
+    def update_target(self, step: int | None = None, total_steps: int | None = None):
+        """EMA target update; with ``step``/``total_steps`` the momentum follows the BYOL cosine
+        ramp from ``cfg.ema_tau`` to 1 (audit F12, see ``ema_momentum``)."""
+        tau = ema_momentum(self.cfg.ema_tau, step, total_steps)
         for online, target in ((self.events,self.target_events),(self.long,self.target_long),(self.fuse,self.target_fuse)):
-            for p, q in zip(online.parameters(), target.parameters()): q.mul_(self.cfg.ema_tau).add_(p, alpha=1-self.cfg.ema_tau)
+            for p, q in zip(online.parameters(), target.parameters()): q.mul_(tau).add_(p, alpha=1-tau)
     def loss(self, context, future):
         z = self.encode(context); pred = F.normalize(self.predictor(z), dim=-1)
         target_view = {"events": future["future_events"], "event_mask": future["future_mask"], "long_history": future["future_long_history"]}

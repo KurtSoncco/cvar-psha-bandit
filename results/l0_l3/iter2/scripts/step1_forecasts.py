@@ -61,6 +61,13 @@ def main():
     model = EQJEPA(cfg); model.load_state_dict(ck["state_dict"]); model.eval()
 
     gr, etas = HistoricalRateBaseline(grid), ETASLiteBaseline(grid)
+    # Audit F19/F20: ETASLite now needs its background rate and productivity fitted by maximum
+    # likelihood, here on the same independent-event history the script feeds it, over the period
+    # before the first forecast window (1-year burn-in for parents). Note for the authors: an ETAS
+    # model scored against declustered (independent) targets is itself an inconsistent comparison.
+    cat_start = ind[0].time
+    etas.fit([e for e in ind if e.time < starts[0]], cat_start + timedelta(days=365), starts[0])
+    print(f"ETASLite fit: mu_s={etas.mu_s:.4f}/day, k={etas.k:.4f}", flush=True)
     rates_l0 = np.zeros((n_win, n_c, n_m)); rates_gr = np.zeros_like(rates_l0)
     rates_etas = np.zeros_like(rates_l0); obs = np.zeros_like(rates_l0)
     zlat = np.zeros((n_win, cfg.dim), np.float32)
@@ -78,7 +85,7 @@ def main():
 
         hist_ind = [e for e in ind if e.time < t]                       # all independent history
         hist_raw = [e for e in raw if t - timedelta(days=30) <= e.time < t]
-        rates_gr[w] = gr.fit_predict(hist_ind, h)
+        rates_gr[w] = gr.fit_predict(hist_ind, h, issue_time=t, history_start=cat_start)  # audit F20: rate over the true window
         rates_etas[w] = etas.fit_predict(hist_ind, h, issue_time=t)
 
         te = ends[w]

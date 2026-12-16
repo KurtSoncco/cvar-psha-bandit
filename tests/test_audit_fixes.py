@@ -1605,3 +1605,393 @@ def test_collapse_flag_and_returned_keys(g3, ref):
     one = sg.frame_nltha_reference(g3, acc[0], float(ref["dt"]))
     assert isinstance(one["mu_d"], float) and isinstance(one["collapsed"], bool)
     np.testing.assert_allclose(one["u"], out["u"][0], rtol=1e-9, atol=1e-12)
+
+
+# JEPA models and JEPA-CVaR
+# ============================================================================
+"""Audit JEPA layer (F4, F5, F12, F19, F20, F22, F23, F24, F25) against independent truths:
+quadrature CVaR, brute-force prior Monte Carlo, scipy numerical integration of HKJ06 Eq. 22,
+simulate-and-recover ETAS, grid integration of the target density, closed forms."""
+import math as _math
+from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+
+import yaml as _yaml
+
+# Quadrature truth of experiments/config_continuous.yaml at alpha = 0.99 (P(Y > v) = 1e-4 / nu).
+CVAR_CONT = 0.215315
+
+
+def _v2_kwargs():
+    return dict(batch_size=300, cov_inflation=1.15, defensive_eps=0.1, jepa_train_every=16,
+                enable_hierarchical=True, mixture_window=6, tilt_cap=1.0, eval_every=500)
+
+
+def test_jepa_f4_v2_cvar_at_estimated_var_matches_quadrature():
+    """F4: v2 drew Y | theta from one lognormal with GR-averaged (mu, sigma); CVaR_0.99 at its
+    own estimated VaR was -10.0% +- 0.5% (5 seeds). It must match the quadrature truth."""
+    from cvar_psha.methods.jepa_cvar import run_jepa_cvar_v2
+
+    cs = []
+    for s in range(5):
+        env = ContinuousEpistemicEnv(spec=SPEC, rng=np.random.default_rng(42 + 1000 * (s + 1) + 3))
+        with np.errstate(all="ignore"):
+            res = run_jepa_cvar_v2(env, V_CONT, 20000, seed=s, enable_joint_tilt=True, use_psis=True, **_v2_kwargs())
+        _v, c, _ = weighted_var_cvar(res.metrics["samples_y"], res.metrics["samples_w"], 0.99)
+        cs.append(c)
+    cs = np.asarray(cs)
+    se = cs.std(ddof=1) / np.sqrt(len(cs))
+    assert abs(cs.mean() - CVAR_CONT) < 4 * se + 0.005 * CVAR_CONT, (cs.mean(), se)
+    assert abs(cs.mean() / CVAR_CONT - 1) < 0.03
+
+
+def _v2_samples(seeds, budget, tilt):
+    from cvar_psha.methods.jepa_cvar import run_jepa_cvar_v2
+
+    out = []
+    for s in seeds:
+        env = ContinuousEpistemicEnv(spec=SPEC, rng=np.random.default_rng(5000 + s))
+        with np.errstate(all="ignore"):
+            res = run_jepa_cvar_v2(env, V_CONT, budget, seed=s, enable_joint_tilt=tilt, use_psis=False,
+                                   log_samples=True, **_v2_kwargs())
+        out.append((res.extras["thetas"], res.extras["ys"], res.extras["iws"]))
+    return out
+
+
+def test_jepa_f5_v2_theta_weights_are_unbiased(prior_truth):
+    """F5: windowed DM weights (draw from q_b, divide by the window mixture) were -22.5% +- 1.8%
+    biased on P(Y > v) (20 seeds x 3000). Rao-Blackwellised estimate vs brute-force prior MC."""
+    p_true, _ = prior_truth
+    est = []
+    for th, _y, w in _v2_samples(range(20), 3000, tilt=False):
+        thc = np.column_stack([np.clip(th[:, 0], SPEC.b_lo, SPEC.b_hi), np.clip(th[:, 1], SPEC.mmax_lo, SPEC.mmax_hi), th[:, 2:]])
+        est.append(np.mean(w * _cond(thc, V_CONT)[0]))  # w = 0 off the support; clipping only avoids NaN
+    est = np.asarray(est)
+    se = est.std(ddof=1) / np.sqrt(len(est))
+    assert abs(est.mean() - p_true) < 4 * se, (est.mean(), p_true, se)
+
+
+def test_jepa_f4_f5_v2_joint_estimator_is_unbiased(prior_truth):
+    """F4 + F5 with the joint (theta, ln Y) tilt: plain IS estimates of P(Y > v) and E[Y 1{Y>v}]
+    (no Rao-Blackwellisation, no PSIS) against brute-force prior MC."""
+    p_true, t_true = prior_truth
+    ps, ts = [], []
+    for _th, y, w in _v2_samples(range(10), 6000, tilt=True):
+        ps.append(np.mean(w * (y > V_CONT)))
+        ts.append(np.mean(w * y * (y > V_CONT)))
+    for est, truth in ((np.asarray(ps), p_true), (np.asarray(ts), t_true)):
+        se = est.std(ddof=1) / np.sqrt(len(est))
+        assert abs(est.mean() - truth) < 4 * se, (est.mean(), truth, se)
+
+
+def test_jepa_f22_background_draws_follow_bg_cell_probs():
+    """F22: background scenarios were drawn uniformly in the disc/region while their weight assumes
+    the bg_cell_probs density (P(top cell) 0.036 vs 0.254 in the disc). Weighted moments vs a
+    0.005-degree grid integral of bg_cell_probs[cell(x)] (restricted to the disc)."""
+    from cvar_psha.eq_jepa.model_hjepa import AnisotropicPointProcessHead, AnisotropicPPConfig
+
+    cfg = AnisotropicPPConfig(n_components=3, bg_uniform_eps=1.0, dim_slow=4, dim_fast=4)
+    torch.manual_seed(0)
+    head = AnisotropicPointProcessHead(cfg)
+    r0 = np.random.default_rng(1)
+    lons = np.concatenate([r0.normal(-118.3, 0.3, 4000), r0.normal(-117.2, 0.2, 1500), r0.uniform(-125, -114, 500)])
+    lats = np.concatenate([r0.normal(34.2, 0.3, 4000), r0.normal(33.6, 0.2, 1500), r0.uniform(32, 42, 500)])
+    head.set_historical_spatial_prior(lons, lats, smoothing=0.5)
+    K = 3
+    par = {"logw": torch.zeros(1, K), "mu_lon": torch.tensor([[-120.0, -121.0, -122.0]]),
+           "mu_lat": torch.tensor([[38.0, 39.0, 40.0]]), "ls_maj": torch.full((1, K), _math.log(0.3)),
+           "ls_min": torch.full((1, K), _math.log(0.1)), "theta": torch.zeros(1, K),
+           "mu_dep": torch.full((1, K), 8.0), "ls_dep": torch.full((1, K), _math.log(5.0)),
+           "beta": torch.tensor([2.3]), "mmax": torch.tensor(7.5), "total": torch.tensor([10.0])}
+    bgp = head.bg_cell_probs.numpy().astype(float)
+
+    def cell_of(x, y):
+        i = np.clip(((y - cfg.min_lat) / (cfg.max_lat - cfg.min_lat) * cfg.n_grid_lat).astype(int), 0, cfg.n_grid_lat - 1)
+        j = np.clip(((x - cfg.min_lon) / (cfg.max_lon - cfg.min_lon) * cfg.n_grid_lon).astype(int), 0, cfg.n_grid_lon - 1)
+        return i * cfg.n_grid_lon + j
+
+    h = 0.005
+    gx, gy = np.meshgrid(np.arange(cfg.min_lon + h / 2, cfg.max_lon, h), np.arange(cfg.min_lat + h / 2, cfg.max_lat, h))
+    gx, gy = gx.ravel(), gy.ravel()
+    site_lat, site_lon, R = 34.0, -118.0, 150.0
+    cl = _math.cos(_math.radians(site_lat))
+    top = int(np.argmax(bgp))
+    for use_disc in (True, False):
+        dens = bgp[cell_of(gx, gy)]
+        if use_disc:
+            dens = dens * (np.hypot((gx - site_lon) * 111.32 * cl, (gy - site_lat) * 110.57) <= R)
+        dens /= dens.sum()
+        truth = {"lon": (dens * gx).sum(), "lat": (dens * gy).sum(), "top": dens[cell_of(gx, gy) == top].sum()}
+        kw = dict(site_lat=site_lat, site_lon=site_lon, local_radius_km=R) if use_disc else \
+            dict(site_lat=None, site_lon=None, local_radius_km=None)
+        outs = [head.sample_scenarios(par, 0, 20000, np.random.default_rng(100 + s), min_engineering_mag=None, **kw)
+                for s in range(2)]
+        x = np.concatenate([o["lon"] for o in outs])
+        y = np.concatenate([o["lat"] for o in outs])
+        w = np.concatenate([o["iw_scenario"] for o in outs])
+        assert all(o["n_approx_fallback"] == 0 for o in outs)
+        for key, f in (("lon", x), ("lat", y), ("top", (cell_of(x, y) == top).astype(float))):
+            m = np.sum(w * f) / np.sum(w)
+            se = np.sqrt(np.sum((w / w.sum()) ** 2 * (f - m) ** 2))
+            assert abs(m - truth[key]) < 4 * se + 1e-4, (use_disc, key, m, truth[key], se)
+
+
+_ETAS_GRID_KW = dict(min_lat=34.0, max_lat=36.0, min_lon=-118.0, max_lon=-116.0, n_lat=4, n_lon=4,
+                     magnitude_edges=(2.8, 3.5, 4.5, 5.5, 8.5))
+
+
+def test_jepa_f19_etaslite_matches_numerical_eq22():
+    """F19: ETASLite put all offspring in the parent's magnitude bin, used rate x horizon instead
+    of the Omori integral and an unnormalised kernel (total 12.6 vs 4.9 expected for one M6
+    parent; bin [2.8, 3.5) got 0). Compare with scipy integration of HKJ06 Eq. 22."""
+    from scipy import integrate
+    from cvar_psha.eq_jepa.baselines import ETASLiteBaseline, powerlaw_rect_mass
+    from cvar_psha.eq_jepa.catalog import EarthquakeEvent
+    from cvar_psha.eq_jepa.data import RegionGrid
+
+    grid = RegionGrid(**_ETAS_GRID_KW)
+    K, ALPHA, P, C, B = 0.12, 0.8, 1.18, 0.0035, 1.0
+    m_par, age, hor, lat_p, lon_p = 6.0, 1.0, 7.0, 35.1, -116.9
+    issue = _dt(2000, 4, 10, tzinfo=_tz.utc)
+    et = ETASLiteBaseline(grid, k=K, alpha=ALPHA, c_days=C, p=P, mu_s=0.0, b=B)
+    out = et.fit_predict([EarthquakeEvent(issue - _td(days=age), lat_p, lon_p, 8.0, m_par)], hor, issue_time=issue)
+    d = 0.5 + 0.006 * 0.01 * 10 ** (0.5 * m_par)
+    cl = _math.cos(_math.radians(lat_p))
+    tm = integrate.quad(lambda s: (P - 1) * C ** (P - 1) / (s + C) ** P, age, age + hor, epsabs=1e-14, epsrel=1e-12)[0]
+    beta = B * _math.log(10)
+    norm = 1 - _math.exp(-beta * (8.0 - 2.8))
+
+    def f(yy, xx):
+        return d / (2 * _math.pi * (xx * xx + yy * yy + d * d) ** 1.5)
+
+    for cell in (10, 13, 14):
+        i, j = divmod(cell, 4)
+        x1, x2 = (-118 + 0.5 * j - lon_p) * 111.32 * cl, (-118 + 0.5 * (j + 1) - lon_p) * 111.32 * cl
+        y1, y2 = (34 + 0.5 * i - lat_p) * 110.57, (34 + 0.5 * (i + 1) - lat_p) * 110.57
+        xs = sorted([x1, x2] + ([0.0] if x1 < 0 < x2 else []))
+        ys = sorted([y1, y2] + ([0.0] if y1 < 0 < y2 else []))
+        space = sum(integrate.dblquad(f, a, b, c_, d_, epsabs=1e-13, epsrel=1e-11)[0]
+                    for a, b in zip(xs[:-1], xs[1:]) for c_, d_ in zip(ys[:-1], ys[1:]))
+        for mb, (lo, hi) in enumerate(zip(grid.magnitude_edges[:-1], grid.magnitude_edges[1:])):
+            pm = (_math.exp(-beta * (lo - 2.8)) - _math.exp(-beta * (min(hi, 8.0) - 2.8))) / norm
+            truth = K * 10 ** (ALPHA * (m_par - 2.8)) * tm * space * pm
+            assert out[cell, mb] == pytest.approx(truth, rel=1e-6, abs=1e-12), (cell, mb)
+    assert powerlaw_rect_mass(-1e7, 1e7, -1e7, 1e7, 0.7) == pytest.approx(1.0, abs=1e-6)
+
+
+def _simulate_etas(seed, T, mu, K, mu0, alpha=0.8, p=1.18, c=0.0035, b=1.0, mmax=8.0, d0=0.5, fd=0.006):
+    """Branching simulation of the ETES model on the 4 x 4 test grid (independent of baselines.py)."""
+    rng = np.random.default_rng(seed)
+    beta = b * _math.log(10)
+
+    def gr(n):
+        return 2.8 - np.log1p(-rng.random(n) * (1 - _math.exp(-beta * (mmax - 2.8)))) / beta
+
+    n0 = rng.poisson(mu * T)
+    cell = rng.choice(16, size=n0, p=mu0)
+    ii, jj = np.divmod(cell, 4)
+    t = rng.uniform(0, T, n0)
+    la = 34 + 0.5 * (ii + rng.random(n0))
+    lo = -118 + 0.5 * (jj + rng.random(n0))
+    m = gr(n0)
+    acc = [(t, la, lo, m)]
+    while t.size:
+        par = np.repeat(np.arange(t.size), rng.poisson(K * 10 ** (alpha * (m - 2.8))))
+        if par.size == 0:
+            break
+        tk = t[par] + c * ((1 - rng.random(par.size)) ** (-1 / (p - 1)) - 1)
+        d = d0 + fd * 0.01 * 10 ** (0.5 * m[par])
+        r = d * np.sqrt(1 / (1 - rng.random(par.size)) ** 2 - 1)
+        ang = 2 * _math.pi * rng.random(par.size)
+        lak = la[par] + r * np.sin(ang) / 110.57
+        lok = lo[par] + r * np.cos(ang) / (111.32 * np.cos(np.radians(la[par])))
+        ok = tk < T
+        t, la, lo, m = tk[ok], lak[ok], lok[ok], gr(int(ok.sum()))
+        acc.append((t, la, lo, m))
+    return [np.concatenate(z) for z in zip(*acc)]
+
+
+def test_jepa_f19_etaslite_recovers_simulated_etas_parameters():
+    """F19: K was a fixed constant. ML fit of (mu_s, k) on simulated ETES catalogues with known
+    parameters (4 seeds, 1500 days): mean estimates within 3 pooled standard errors."""
+    from cvar_psha.eq_jepa.baselines import ETASLiteBaseline
+    from cvar_psha.eq_jepa.catalog import EarthquakeEvent
+    from cvar_psha.eq_jepa.data import RegionGrid
+
+    grid = RegionGrid(**_ETAS_GRID_KW)
+    T0 = _dt(2000, 1, 1, tzinfo=_tz.utc)
+    MU, K, T = 1.0, 0.12, 1500.0
+    mu0 = np.array([4, 1, 1, 1, 1, 6, 1, 1, 1, 1, 3, 1, 1, 1, 1, 2], float)
+    mu0 /= mu0.sum()
+    ks, mus, sek, semu = [], [], [], []
+    for seed in range(1, 5):
+        t, la, lo, m = _simulate_etas(seed, T, MU, K, mu0)
+        evs = [EarthquakeEvent(T0 + _td(days=float(a)), float(b_), float(c_), 8.0, float(d_))
+               for a, b_, c_, d_ in zip(t, la, lo, m)]
+        fi = ETASLiteBaseline(grid).fit(evs, T0, T0 + _td(days=T), background_probs=mu0)
+        ks.append(fi["k"]); mus.append(fi["mu_s"]); sek.append(fi["se_k"]); semu.append(fi["se_mu_s"])
+    n = len(ks)
+    assert abs(np.mean(ks) - K) < 3 * np.sqrt(np.mean(np.square(sek)) / n), (ks, sek)
+    assert abs(np.mean(mus) - MU) < 3 * np.sqrt(np.mean(np.square(semu)) / n), (mus, semu)
+
+
+def test_jepa_f20_historical_rate_divides_by_window_length():
+    """F20: the rate divided by the first-to-last event span (here 9 d instead of 100 d)."""
+    from cvar_psha.eq_jepa.baselines import HistoricalRateBaseline
+    from cvar_psha.eq_jepa.catalog import EarthquakeEvent
+    from cvar_psha.eq_jepa.data import RegionGrid
+
+    grid = RegionGrid(**_ETAS_GRID_KW)
+    t_start = _dt(2010, 1, 1, tzinfo=_tz.utc)
+    issue = t_start + _td(days=100)
+    hist = [EarthquakeEvent(t_start + _td(days=90 + k), 34.2, -117.8, 5.0, 3.0) for k in range(10)]
+    r = HistoricalRateBaseline(grid, smoothing=0.0).fit_predict(hist, 7.0, issue_time=issue, history_start=t_start)
+    assert r[grid.cell_index(hist[0]), 0] == pytest.approx(10 / 100 * 7.0)
+    assert r.sum() == pytest.approx(10 / 100 * 7.0)
+
+
+def _months(y0, m0, n):
+    return [_dt(y0 + (m0 - 1 + i) // 12, (m0 - 1 + i) % 12 + 1, 1, tzinfo=_tz.utc).isoformat() for i in range(n)]
+
+
+def _write_train_setup(d, drop_after=None, seed=0):
+    rng = np.random.default_rng(seed)
+    t0 = _dt(2009, 1, 1, tzinfo=_tz.utc)
+    rows = []
+    for k in range(400):
+        t = t0 + _td(days=float(rng.uniform(0, 3 * 365)))
+        lat, lon, dep, mag = rng.uniform(33, 35), rng.uniform(-119, -117), rng.uniform(2, 15), 2.8 + rng.exponential(0.43)
+        if drop_after is not None and t >= drop_after:
+            continue
+        rows.append(f"{t.isoformat()},{lat:.4f},{lon:.4f},{dep:.2f},{mag:.2f},e{k}")
+    csv_p = d / "cat.csv"
+    csv_p.write_text("time,latitude,longitude,depth_km,magnitude,event_id\n" + "\n".join(rows) + "\n")
+    cfg = {"catalog": {"source": "local", "csv": str(csv_p)},
+           "grid": {"min_lat": 33.0, "max_lat": 35.0, "min_lon": -119.0, "max_lon": -117.0, "n_lat": 2, "n_lon": 2,
+                    "magnitude_edges": [2.8, 3.5, 4.5, 8.5]},
+           "training": {"issue_times": _months(2010, 1, 12),
+                        "windows": {"history_days": 30, "long_months": 12, "max_events": 32},
+                        "batch_size": 4, "epochs": 2, "lr": 1e-3, "horizons": [1, 7], "seed": 3},
+           "testing": {"issue_times": _months(2011, 1, 4)},
+           "model": {"dim": 16}, "output_dir": str(d / "out")}
+    cfg_p = d / "cfg.yaml"
+    cfg_p.write_text(_yaml.safe_dump(cfg))
+    return cfg_p, d / "out"
+
+
+def test_jepa_f23_train_time_split_seeded_and_heldout_forecasts(tmp_path):
+    """F23: train.py wrote an in-sample forecast averaged over a shuffled training batch, with no
+    seed (two identical runs differed). Now: identical reruns, one file per held-out issue time
+    and horizon, and events at or after a test issue time change neither the trained weights
+    nor the forecasts issued up to that time (no leakage)."""
+    from cvar_psha.eq_jepa import train as tr
+
+    def run(sub, drop_after=None):
+        d = tmp_path / sub
+        d.mkdir()
+        cfg_p, out = _write_train_setup(d, drop_after)
+        tr.main(["--config", str(cfg_p)])
+        files = {f.name: f.read_text() for f in sorted(out.glob("forecast_*.dat"))}
+        sd = torch.load(out / "model.pt", weights_only=False)["state_dict"]
+        return files, sd
+
+    f1, sd1 = run("a")
+    f2, sd2 = run("b")
+    cut = _dt(2011, 3, 1, tzinfo=_tz.utc)
+    f3, sd3 = run("c", drop_after=cut)
+    assert len(f1) == 4 * 2 and all(n.startswith("forecast_2011") for n in f1)
+    assert f1 == f2
+    assert all(torch.equal(sd1[k], sd2[k]) and torch.equal(sd1[k], sd3[k]) for k in sd1)
+    for name, txt in f1.items():
+        if name[len("forecast_"):len("forecast_") + 13] <= cut.strftime("%Y%m%dT%H%M"):
+            assert f3[name] == txt, name
+
+
+def test_jepa_f12_target_encoder_eval_mode_and_byol_ema_schedule():
+    """F12: target encoder ran with dropout (two target passes differed); EMA momentum constant.
+    BYOL #L100: tau_k = 1 - (1 - tau_base)(cos(pi k / K) + 1) / 2."""
+    from cvar_psha.eq_jepa.model import EQJEPA, EQJEPAConfig
+
+    torch.manual_seed(0)
+    model = EQJEPA(EQJEPAConfig(4, 3, dim=16))
+    model.train()
+    B = 3
+    batch = {"events": torch.randn(B, 10, 5), "event_mask": torch.ones(B, 10, dtype=torch.bool),
+             "long_history": torch.rand(B, 12, 2)}
+    with torch.no_grad():
+        assert torch.equal(model.encode(batch, target=True), model.encode(batch, target=True))
+        assert not torch.equal(model.encode(batch), model.encode(batch))  # online dropout still active
+    for p in model.parameters():
+        p.data.add_(0.1 * torch.randn_like(p))
+    online = [p.detach().clone() for p in model.events.parameters()]
+    before = [q.detach().clone() for q in model.target_events.parameters()]
+    k, Kt, tb = 30, 100, model.cfg.ema_tau
+    model.update_target(k, Kt)
+    tau = 1 - (1 - tb) * (np.cos(np.pi * k / Kt) + 1) / 2
+    for o, b_, q in zip(online, before, model.target_events.parameters()):
+        torch.testing.assert_close(q, tau * b_ + (1 - tau) * o)
+    snap = [q.detach().clone() for q in model.target_events.parameters()]
+    model.update_target(Kt, Kt)  # tau = 1 at the end of training
+    assert all(torch.equal(a, q) for a, q in zip(snap, model.target_events.parameters()))
+
+
+def test_jepa_f12_hjepa_target_branch_uses_ema_head():
+    """F12: the H-JEPA target branch used the online pp_head anchors/kernel for comp_act."""
+    from cvar_psha.eq_jepa.model_hjepa import AnisotropicPPConfig, TwoScaleHJEPA, TwoScaleHJEPAConfig
+
+    torch.manual_seed(0)
+    pp = AnisotropicPPConfig(dim_slow=8, dim_fast=16, n_components=6)
+    model = TwoScaleHJEPA(TwoScaleHJEPAConfig(dim_slow=8, dim_fast=16, heads=2, layers=1, pp=pp))
+    model.train()
+    B, E = 2, 12
+    g = torch.Generator().manual_seed(1)
+    ev = torch.stack([torch.rand(B, E, generator=g) * 20, 33 + 4 * torch.rand(B, E, generator=g),
+                      -121 + 4 * torch.rand(B, E, generator=g), 10 * torch.rand(B, E, generator=g),
+                      2.8 + 2 * torch.rand(B, E, generator=g)], -1)
+    args = (ev, torch.ones(B, E, dtype=torch.bool), torch.rand(B, 120, 2, generator=g), torch.rand(B, 9, generator=g))
+    with torch.no_grad():
+        t1 = model.encode(*args, target=True)
+        on1 = model.encode(*args)
+        model.pp_head.mu_lon_param.add_(0.7)
+        model.pp_head.raw_alpha_etas.add_(1.0)
+        t2 = model.encode(*args, target=True)
+        on2 = model.encode(*args)
+    assert all(torch.equal(a, b) for a, b in zip(t1, t2))  # target: EMA copy, no dropout
+    assert not torch.allclose(on1[1], on2[1])
+    # old checkpoints (no tgt_pp_head) still load strictly; the target head starts as the online head
+    state = {k: v for k, v in model.state_dict().items() if not k.startswith("tgt_pp_head.")}
+    fresh = TwoScaleHJEPA(TwoScaleHJEPAConfig(dim_slow=8, dim_fast=16, heads=2, layers=1, pp=pp))
+    fresh.load_state_dict(state)
+    assert torch.equal(fresh.tgt_pp_head.mu_lon_param, model.pp_head.mu_lon_param)
+
+
+def test_jepa_f24_collapse_diagnostics_keys_and_closed_forms():
+    """F24: the degenerate branch returned 'mean_cosine', the main branch
+    'mean_abs_centered_cosine', and the uncentred mean cosine of design note §10.2 was missing."""
+    from cvar_psha.eq_jepa.model_hjepa import latent_collapse_diagnostics
+
+    rng = np.random.default_rng(0)
+    n, d = 400, 128
+    iso = latent_collapse_diagnostics(rng.standard_normal((n, d)))
+    assert set(iso) == set(latent_collapse_diagnostics(rng.standard_normal((2, d))))
+    assert iso["mean_abs_centered_cosine"] == pytest.approx(np.sqrt(2 / (np.pi * d)), rel=0.05)
+    assert iso["participation_ratio"] == pytest.approx(d / (1 + d / n), rel=0.05)  # Marchenko-Pastur
+    a = 2.0
+    shifted = latent_collapse_diagnostics(a + rng.standard_normal((n, d)))
+    assert shifted["mean_cosine"] == pytest.approx(a * a / (a * a + 1), abs=0.01)
+
+
+def test_jepa_f25_moment_target_is_training_period_release():
+    """F25: the moment-rate target 1.26e19 was a full-catalogue (2000-2024) figure including the
+    test years; the default must be the 2006-2018 training-period release."""
+    import csv as _csv
+    from cvar_psha.eq_jepa.model_hjepa import AnisotropicPPConfig, observed_moment_rate_nm_yr
+
+    tot = 0.0
+    with open(REPO / "results/l0_l3/data/california_catalog_declustered_vetted.csv", encoding="utf-8") as f:
+        for row in _csv.DictReader(f):
+            yr, m = int(row["Time"][:4]), float(row["Magnitude"])
+            lat, lon = float(row["Latitude"]), float(row["Longitude"])
+            if 2006 <= yr <= 2018 and m >= 2.8 and 32 <= lat <= 42 and -125 <= lon <= -114:
+                tot += 10 ** (1.5 * m + 9.1)
+    assert AnisotropicPPConfig().target_moment_rate_nm_yr == pytest.approx(tot / 13.0, rel=0.005)
+    assert observed_moment_rate_nm_yr([5.0, 6.0], 2.0) == pytest.approx((10 ** 16.6 + 10 ** 18.1) / 2)

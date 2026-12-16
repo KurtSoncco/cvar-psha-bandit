@@ -852,6 +852,11 @@ class _HingedFrame:
         include_pdelta: bool = True,
         hinge_stiffness_factor: float | None = None,
         joint_gyration_m: float = _JOINT_GYRATION_M,
+        backbone: str = "bilinear",
+        modimk_theta_p: float = 0.025,
+        modimk_theta_pc: float = 0.15,
+        modimk_mc_my: float = 1.13,
+        modimk_res_ratio: float = 0.10,
     ) -> None:
         N = int(graph.n_stories)
         A = _frame_full_incidence(graph)
@@ -867,15 +872,29 @@ class _HingedFrame:
                              "(permuted or inconsistent graph)")
         a = np.minimum(np.asarray(graph.alpha_mem, dtype=np.float64), 1.0 - 1e-9)
         k6 = k[:, 0, 0] + k[:, 0, 1]                       # 6 EI / L (double-curvature member stiffness)
+        self.backbone = str(backbone).lower()
+        self.modimk_theta_p = float(max(modimk_theta_p, 1e-4))
+        self.modimk_theta_pc = float(max(modimk_theta_pc, 1e-4))
+        self.modimk_mc_my = float(max(modimk_mc_my, 1.0))
+        self.modimk_res_ratio = float(np.clip(modimk_res_ratio, 0.02, 0.50))
+        if self.backbone == "modimk":
+            # Audit §2b / §6.3 / §6.6: Ibarra-Medina-Krawinkler hardening branch up to theta_p
+            # (M_c = mc_my * M_y at plastic rotation theta_p), followed by post-capping softening.
+            # Effective hardening modulus H_hard = (mc_my - 1) * M_y / theta_p.
+            my_arr = np.asarray(graph.my_mem, dtype=np.float64)
+            H_hard = (self.modimk_mc_my - 1.0) * my_arr / self.modimk_theta_p
+            a_eff = H_hard / (k6 + H_hard)
+        else:
+            a_eff = a
         if hinge_stiffness_factor is None:
             Ke = k.copy()
-            H = a / (1.0 - a) * k6
+            H = a_eff / (1.0 - a_eff) * k6
         else:
             nh = float(hinge_stiffness_factor)
             k_mod = k * (nh + 1.0) / nh
             Ks = nh * k6 * (nh + 1.0) / nh
             Ke = np.linalg.inv(np.linalg.inv(k_mod) + np.eye(2)[None] / Ks[:, None, None])
-            a_s = a / (1.0 + nh * (1.0 - a))
+            a_s = a_eff / (1.0 + nh * (1.0 - a_eff))
             H = a_s * Ks / (1.0 - a_s)
         Ke = 0.5 * (Ke + np.transpose(Ke, (0, 2, 1)))
         self.N, self.n, self.n_mem = N, n, n_mem
@@ -912,44 +931,76 @@ class _HingedFrame:
         self.n_rm_fallback = 0                                # return-map updates without a KKT candidate
 
     # ------------------------------------------------------------------ constitutive state determination
+    def _modimk_backstress_and_yield(self, thp_n: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Return ``(beta_env, My_eff, H_step)`` for exact bilinear or ModIMK trilinear backbone.
+
+        * ``backbone="bilinear"``: ``beta_env = H * thp_n``, ``My_eff = M_y``, ``H_step = H`` (identical
+          to the OpenSees-verified linear kinematic hardening/softening return map).
+        * ``backbone="modimk"``: Ibarra-Medina-Krawinkler monotonic envelope:
+          - Hardening (``|thp| <= theta_p``): ``M_y -> M_c = mc_my * M_y`` with ``H_step = H_hard``.
+          - Post-capping softening (``theta_p < |thp| < theta_p + theta_pc``): linear drop from ``M_c``
+            to ``M_res = res_ratio * M_y`` with ``My_eff > 0`` everywhere (``H_step = 0``).
+          - Residual plateau (``|thp| >= theta_p + theta_pc``): ``beta_env = 0``, ``My_eff = M_res``, ``H_step = 0``.
+        """
+        my_b = np.broadcast_to(self.My[None, :, None], thp_n.shape)
+        h_b = np.broadcast_to(self.H[None, :, None], thp_n.shape)
+        if self.backbone != "modimk":
+            return h_b * thp_n, my_b, h_b
+        abs_tp = np.abs(thp_n)
+        mc = self.modimk_mc_my * my_b
+        m_res = self.modimk_res_ratio * my_b
+        excess = np.maximum(abs_tp - self.modimk_theta_p, 0.0)
+        frac_soft = np.minimum(excess / self.modimk_theta_pc, 1.0)
+        in_soft = abs_tp > self.modimk_theta_p
+        beta_soft = np.sign(thp_n) * (mc - my_b) * (1.0 - frac_soft)
+        my_soft = my_b * (1.0 - frac_soft) + m_res * frac_soft
+        beta_env = np.where(in_soft, beta_soft, h_b * thp_n)
+        my_eff = np.where(in_soft, my_soft, my_b)
+        h_step = np.where(in_soft, 0.0, h_b)
+        return beta_env, my_eff, h_step
+
     def return_map(self, kap: np.ndarray, thp_n: np.ndarray):
         """Exact return mapping for all member ends (b, m, 2).
 
-        Trial xi = K_e (kappa - theta_p,n) - H theta_p,n.  Plastic increments on the active set J with signs
-        sigma_J solve (K_e[J, J] + H I) dtheta_J = xi_J - sigma_J M_y; the solution is the unique candidate with
-        sigma_J dtheta_J >= 0 and |xi_i - (K_e dtheta)_i| <= M_y on the elastic ends (K_e + H I is positive
-        definite for alpha > -0.5, so the 2x2 complementarity problem has exactly one solution).
+        Trial xi = K_e (kappa - theta_p,n) - beta_env(theta_p,n).  Plastic increments on the active set J with
+        signs sigma_J solve (K_e[J, J] + H_step I) dtheta_J = xi_J - sigma_J M_y_eff; the solution is the unique
+        candidate with sigma_J dtheta_J >= 0 and |xi_i - (K_e dtheta)_i| <= M_y_eff on the elastic ends.
         Returns s, the pattern index (0 elastic, 1 end 1, 2 end 2, 3 both) for the consistent tangent,
         theta_p and the number of member updates with no consistent candidate (0 in exact arithmetic).
         """
-        k00, k01, k11, H, My = self.k00, self.k01, self.k11, self.H, self.My
+        k00, k01, k11 = self.k00, self.k01, self.k11
+        beta_env, My_eff, H_step = self._modimk_backstress_and_yield(thp_n)
+        My0, My1 = My_eff[..., 0], My_eff[..., 1]
+        H0, H1 = H_step[..., 0], H_step[..., 1]
         th0, th1 = thp_n[..., 0], thp_n[..., 1]
         d0, d1 = kap[..., 0] - th0, kap[..., 1] - th1
-        xi0 = k00 * d0 + k01 * d1 - H * th0
-        xi1 = k01 * d0 + k11 * d1 - H * th1
-        tm = 1e-11 * My
-        elastic = (np.abs(xi0) <= My + tm) & (np.abs(xi1) <= My + tm)
+        xi0 = k00 * d0 + k01 * d1 - beta_env[..., 0]
+        xi1 = k01 * d0 + k11 * d1 - beta_env[..., 1]
+        tm0, tm1 = 1e-11 * My0, 1e-11 * My1
+        elastic = (np.abs(xi0) <= My0 + tm0) & (np.abs(xi1) <= My1 + tm1)
         pat = np.zeros(xi0.shape, dtype=np.int64)
         n_bad = 0
         if not np.all(elastic):
             # Candidate enumeration only for the member updates whose trial state violates a yield function.
             ib, im = np.nonzero(~elastic)
             x0, x1 = xi0[ib, im], xi1[ib, im]
-            c00, c01, c11, hh, my = k00[im], k01[im], k11[im], H[im], My[im]
-            tmi, tti = 1e-11 * my, 1e-11 * self.th_scale[im]
+            c00, c01, c11 = k00[im], k01[im], k11[im]
+            hh0, hh1 = H0[ib, im], H1[ib, im]
+            my0, my1 = My0[ib, im], My1[ib, im]
+            tmi0, tmi1, tti = 1e-11 * my0, 1e-11 * my1, 1e-11 * self.th_scale[im]
             z = np.zeros_like(x0)
             cand = []
             # end 1 only (its sign must be the trial sign), end 2 only
-            g0 = (x0 - np.sign(x0) * my) / (c00 + hh)
-            cand.append(((np.abs(x0) > my) & (np.abs(x1 - c01 * g0) <= my + tmi), g0, z, 1))
-            g1 = (x1 - np.sign(x1) * my) / (c11 + hh)
-            cand.append(((np.abs(x1) > my) & (np.abs(x0 - c01 * g1) <= my + tmi), z, g1, 2))
+            g0 = (x0 - np.sign(x0) * my0) / (c00 + hh0)
+            cand.append(((np.abs(x0) > my0) & (np.abs(x1 - c01 * g0) <= my1 + tmi1), g0, z, 1))
+            g1 = (x1 - np.sign(x1) * my1) / (c11 + hh1)
+            cand.append(((np.abs(x1) > my1) & (np.abs(x0 - c01 * g1) <= my0 + tmi0), z, g1, 2))
             # both ends, all sign pairs
-            q00, q11 = c00 + hh, c11 + hh
+            q00, q11 = c00 + hh0, c11 + hh1
             det = q00 * q11 - c01 * c01
             for s0 in (1.0, -1.0):
                 for s1 in (1.0, -1.0):
-                    r0, r1 = x0 - s0 * my, x1 - s1 * my
+                    r0, r1 = x0 - s0 * my0, x1 - s1 * my1
                     e0 = (q11 * r0 - c01 * r1) / det
                     e1 = (q00 * r1 - c01 * r0) / det
                     cand.append(((s0 * e0 >= -tti) & (s1 * e1 >= -tti), e0, e1, 3))
@@ -964,7 +1015,7 @@ class _HingedFrame:
                 found |= take
             n_bad = int(np.count_nonzero(~found))
             if n_bad:   # not reached in practice; radial return with the trial signs
-                r0, r1 = x0 - np.sign(x0) * my, x1 - np.sign(x1) * my
+                r0, r1 = x0 - np.sign(x0) * my0, x1 - np.sign(x1) * my1
                 dt0 = np.where(found, dt0, (q11 * r0 - c01 * r1) / det)
                 dt1 = np.where(found, dt1, (q00 * r1 - c01 * r0) / det)
                 p_sub = np.where(found, p_sub, 3)
@@ -1110,6 +1161,9 @@ def _frame_nltha_core(
     n_sub: int | None = None,
     joint_gyration_m: float = _JOINT_GYRATION_M,
     diagnostics: bool = False,
+    backbone: str = "bilinear",
+    init_state: dict[str, np.ndarray] | None = None,
+    return_final_state: bool = False,
 ) -> dict[str, Any]:
     """Implementation of ``frame_nltha_reference`` (private options are for verification only)."""
     ag_arr = np.asarray(accel_ms2, dtype=np.float64)
@@ -1117,7 +1171,7 @@ def _frame_nltha_core(
     if single:
         ag_arr = ag_arr[None, :]
     B, Nt = ag_arr.shape
-    mdl = _HingedFrame(graph, include_pdelta, hinge_stiffness_factor, joint_gyration_m)
+    mdl = _HingedFrame(graph, include_pdelta, hinge_stiffness_factor, joint_gyration_m, backbone=backbone)
     N, n = mdl.N, mdl.n
     if n_sub is None:
         # Sub-step: <= 0.004 s and <= T_N / 20 (highest floor mode of K_L).  Accuracy, not stability, sets it
@@ -1140,10 +1194,31 @@ def _frame_nltha_core(
 
     x = np.zeros((B, n))
     v = np.zeros((B, n))
-    acc = np.zeros((B, n))
-    acc[:, :N] = -ag_arr[:, :1]                     # equilibrium at rest: M a_0 = -M iota a_g(0)
     thp = np.zeros((B, mdl.n_mem, 2))
     s = np.zeros((B, mdl.n_mem, 2))
+    if init_state is not None:
+        if "x" in init_state:
+            x = np.broadcast_to(np.asarray(init_state["x"], dtype=np.float64), (B, n)).copy()
+        elif "u0" in init_state:
+            u0_arr = np.broadcast_to(np.asarray(init_state["u0"], dtype=np.float64), (B, N)).copy()
+            x[:, :N] = u0_arr
+            x[:, N:] = u0_arr @ graph.T_cr.T
+        if "v" in init_state:
+            v = np.broadcast_to(np.asarray(init_state["v"], dtype=np.float64), (B, n)).copy()
+        elif "v0" in init_state:
+            v0_arr = np.broadcast_to(np.asarray(init_state["v0"], dtype=np.float64), (B, N)).copy()
+            v[:, :N] = v0_arr
+            v[:, N:] = v0_arr @ graph.T_cr.T
+        if "thp" in init_state:
+            thp = np.broadcast_to(np.asarray(init_state["thp"], dtype=np.float64), (B, mdl.n_mem, 2)).copy()
+        f0, _, s0, thp = mdl.internal(x, thp)
+        s = s0
+        rhs0 = -(v @ mdl.C.T) - f0
+        rhs0[:, :N] -= mdl.m_floor[None, :] * ag_arr[:, :1]
+        acc = rhs0 / mdl.mass[None, :]
+    else:
+        acc = np.zeros((B, n))
+        acc[:, :N] = -ag_arr[:, :1]                     # equilibrium at rest: M a_0 = -M iota a_g(0)
     e_i = np.zeros(B)
     e_d = np.zeros(B)
     e_h = np.zeros(B)
@@ -1153,7 +1228,13 @@ def _frame_nltha_core(
     jmom_max = np.zeros(B)
     K_G = mdl.K_G
     K_ax = np.asarray(graph.K_axial_L, dtype=np.float64)
+    u0_init = x[:, :N]
+    u_hist[:, 0, :] = u0_init
+    v_hist[:, 0, :] = v[:, :N]
     acc_tot_hist[:, 0, :] = acc[:, :N] + ag_arr[:, :1]
+    e_k_hist[:, 0] = 0.5 * np.sum(mdl.mass[None] * v * v, axis=1)
+    e_s_hist[:, 0] = 0.5 * np.einsum("bmi,mij,bmj->b", s, mdl.Ke_inv, s) + 0.5 * np.sum((u0_init @ K_ax.T) * u0_init, axis=1)
+    e_g_hist[:, 0] = -0.5 * np.sum((u0_init @ K_G.T) * u0_init, axis=1)
 
     for t_idx in range(1, Nt):
         ag_p = ag_arr[:, t_idx - 1]
@@ -1252,6 +1333,13 @@ def _frame_nltha_core(
         out["_x_end"] = x
         out["_a_end"] = acc
         out["_thp_end"] = thp
+    if return_final_state:
+        out["final_state"] = {
+            "x": x[0].copy() if single else x.copy(),
+            "v": v[0].copy() if single else v.copy(),
+            "thp": thp[0].copy() if single else thp.copy(),
+            "s": s[0].copy() if single else s.copy(),
+        }
     return out
 
 
@@ -1261,24 +1349,27 @@ def frame_nltha_reference(
     dt: float,
     idr_collapse_cap: float = 0.08,
     include_pdelta: bool = True,
+    backbone: str = "bilinear",
+    init_state: dict[str, np.ndarray] | None = None,
+    return_final_state: bool = False,
 ) -> dict[str, np.ndarray]:
     """Nonlinear time-history reference solver on arbitrary ``FrameStructureGraph``.
 
     Solves  M x_ddot + C x_dot + f_int(x) = -M iota a_g(t)  on x = [floor translations u; joint rotations]
-    (rigid diaphragm, axially rigid members):
-      * concentrated plastic hinges at all 2|E| member ends in series with the elastic member, bilinear
-        kinematic hardening/softening with the graph's M_y and post-yield ratio alpha (member-level ratio in
-        double curvature), exact coupled return mapping and consistent tangent;
-      * joint moment equilibrium at every step (joint rotations are DOFs with a small rotational inertia
-        m_j (0.1 m)^2; the elastic condensation T_cr is *not* used after yielding);
-      * Rayleigh damping C_L on the floor DOFs, gravity P-Delta -K_G u (``include_pdelta``);
-      * implicit Newmark average acceleration with Newton-Raphson on the full residual and step halving.
-    Returns the same keys as before.  ``collapsed``: some story IDR >= ``idr_collapse_cap`` during the record
-    (the state at that step is kept, then frozen; ``residual_idr`` = cap).  ``residual_idr``: static unloading
-    from the end-of-record state with joint equilibrium (cap if no static equilibrium exists).  Energies:
-    E_I = E_K + E_D + E_S + E_H + E_G to Newton tolerance (E_H = plastic work of the hinges).
+    (rigid diaphragm, axially rigid members). Supports ``backbone="bilinear"`` (default, matching OpenSees
+    concentrated-plasticity twin) and ``backbone="modimk"`` (Ibarra-Medina-Krawinkler hardening + capping),
+    as well as nonzero initial states ``init_state`` for multi-shock mainshock-aftershock sequences (T1-2).
     """
-    out = _frame_nltha_core(graph, accel_ms2, dt, idr_collapse_cap=idr_collapse_cap, include_pdelta=include_pdelta)
+    out = _frame_nltha_core(
+        graph,
+        accel_ms2,
+        dt,
+        idr_collapse_cap=idr_collapse_cap,
+        include_pdelta=include_pdelta,
+        backbone=backbone,
+        init_state=init_state,
+        return_final_state=return_final_state,
+    )
     return out
 
 
@@ -1430,12 +1521,16 @@ class TopologyAdaptiveModalSpectralLayer(nn.Module):
         kernel_width: int = 48,
         n_nu_grid: int = 64,
         nu_max: float = 2.10,
+        causal: bool = True,
+        n_poles: int = 4,
     ):
         super().__init__()
         self.channels = channels
         self.n_nu_grid = n_nu_grid
         self.nu_max = nu_max
-        # 4 band kernels R_theta^(b)(nu, psi_m) -> (real, imag) for each channel (Eq. 12)
+        self.causal = bool(causal)
+        self.n_poles = max(1, int(n_poles))
+        # Legacy acausal band kernels R_theta^(b)(nu, psi_m) -> (real, imag) for each channel (Eq. 12)
         self.band_mlps = nn.ModuleList([
             nn.Sequential(
                 nn.Linear(1 + 7, kernel_width),
@@ -1446,18 +1541,65 @@ class TopologyAdaptiveModalSpectralLayer(nn.Module):
             )
             for _ in range(4)
         ])
-        # Initialize close to identity gain (1 + 0i) for stable training
         with torch.no_grad():
             for mlp in self.band_mlps:
                 mlp[-1].weight.mul_(0.05)
                 mlp[-1].bias.zero_()
                 mlp[-1].bias[:channels].fill_(1.0)
 
+        # T1-2: Strictly causal continuous-time LHP pole-residue modal filter
+        # h_c(t) = D_c delta(t) + sum_{r=1}^P 2 exp(-alpha_r t) [A_r cos(beta_r t) - B_r sin(beta_r t)] 1_{t>=0}
+        # Maps sign- & rotation-invariant cluster descriptor psi_cl (7,) -> (D_c, alpha_r, beta_r, A_r, B_r).
+        self.causal_pole_mlp = nn.Sequential(
+            nn.Linear(7, kernel_width),
+            nn.SiLU(),
+            nn.Linear(kernel_width, kernel_width),
+            nn.SiLU(),
+            nn.Linear(kernel_width, channels * (1 + 4 * self.n_poles)),
+        )
+        with torch.no_grad():
+            self.causal_pole_mlp[-1].weight.mul_(0.02)
+            self.causal_pole_mlp[-1].bias.zero_()
+            # Initialize direct feedthrough D_c = 1.0, residues near 0 (near-identity causal filter!)
+            self.causal_pole_mlp[-1].bias[:channels].fill_(1.0)
+
         self.residual_op = LocalResidualGraphOp(channels)
         self.out_proj = nn.Linear(channels, channels)
         self.norm = nn.LayerNorm(channels)
 
         self.register_buffer("nu_grid", torch.linspace(0.0, nu_max, n_nu_grid))
+
+    def _eval_causal_cluster_impulse(
+        self,
+        psi_cl: torch.Tensor,
+        w_cl: torch.Tensor,
+        Nt: int,
+        dt: float,
+    ) -> torch.Tensor:
+        """Causal BIBO-stable LHP pole-residue impulse response ``h_c (Nt, D)`` (T1-2)."""
+        device, dtype = psi_cl.device, psi_cl.dtype
+        D, P = self.channels, self.n_poles
+        raw = self.causal_pole_mlp(psi_cl)  # (D * (1 + 4P),)
+        d_feed = raw[:D]                    # (D,)
+        pr = raw[D:].view(D, P, 4)
+        # Strictly positive decay rates alpha_r > 0 (left-half-plane BIBO stability!)
+        alpha_r = w_cl * (F.softplus(pr[..., 0]) + 0.12)   # (D, P)
+        beta_r = w_cl * (F.softplus(pr[..., 1]) + 0.05)    # (D, P)
+        res_a = 0.25 * torch.tanh(pr[..., 2]) * w_cl       # (D, P)
+        res_b = 0.25 * torch.tanh(pr[..., 3]) * w_cl       # (D, P)
+
+        t = torch.arange(Nt, device=device, dtype=dtype) * dt  # (Nt,)
+        # Evaluate 2 * exp(-alpha * t) * (A cos(beta * t) - B sin(beta * t)) * dt: (Nt, D, P)
+        decay = torch.exp(-torch.clamp(t[:, None, None] * alpha_r[None, :, :], max=40.0))
+        ang = t[:, None, None] * beta_r[None, :, :]
+        h_smooth = (2.0 * dt) * torch.sum(
+            decay * (res_a[None, :, :] * torch.cos(ang) - res_b[None, :, :] * torch.sin(ang)),
+            dim=-1,
+        )  # (Nt, D)
+        # Add direct causal feedthrough delta[k == 0]
+        delta0 = torch.zeros_like(h_smooth)
+        delta0[0] = d_feed
+        return delta0 + h_smooth
 
     def _eval_cluster_kernel_on_freqs(
         self,
@@ -1529,10 +1671,14 @@ class TopologyAdaptiveModalSpectralLayer(nn.Module):
             v_c = torch.einsum("nc,bctd->bntd", phi_c, q_c)  # (B, N, Nt, D)
 
             w_cl = omega_t[cl].mean().clamp_min(1e-6)
-            nu_freqs = omega_fft / w_cl
-            gain_c = self._eval_cluster_kernel_on_freqs(psi_t[cl[0]], nu_freqs)  # (F, D)
-
-            v_c_fft = torch.fft.rfft(v_c, n=n_fft, dim=2)                        # (B, N, F, D)
+            v_c_fft = torch.fft.rfft(v_c, n=n_fft, dim=2)  # (B, N, F, D)
+            if self.causal:
+                # T1-2: Exact zero-padded linear convolution with causal impulse h_c(t) = 0 for t < 0
+                h_c = self._eval_causal_cluster_impulse(psi_t[cl[0]], w_cl, Nt, dt)  # (Nt, D)
+                gain_c = torch.fft.rfft(h_c, n=n_fft, dim=0)                         # (F, D)
+            else:
+                nu_freqs = omega_fft / w_cl
+                gain_c = self._eval_cluster_kernel_on_freqs(psi_t[cl[0]], nu_freqs)  # (F, D)
             v_c_out = torch.fft.irfft(v_c_fft * gain_c[None, None, :, :], n=n_fft, dim=2)[:, :, :Nt, :]
             v_spec = v_spec + v_c_out
 
@@ -1763,6 +1909,8 @@ class MemberGSMHysteresisPICNN(nn.Module):
         dt: float,
         z_decimation: int = 8,
         n_substeps: int = 4,
+        kp0: torch.Tensor | None = None,
+        beta0: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Integrate member internal variables z_ij = (kappa_p, beta) along trajectory ``u_traj (B, Nt, N)``.
 
@@ -1804,19 +1952,20 @@ class MemberGSMHysteresisPICNN(nn.Module):
             idx_dec.append(Nt - 1)
         n_dec = len(idx_dec)
 
-        kp = torch.zeros(B, E, 2, device=device, dtype=dtype)
-        beta = torch.zeros(B, E, 2, device=device, dtype=dtype)
+        kp = torch.zeros(B, E, 2, device=device, dtype=dtype) if kp0 is None else kp0.to(device=device, dtype=dtype).expand(B, E, 2).clone()
+        beta = torch.zeros(B, E, 2, device=device, dtype=dtype) if beta0 is None else beta0.to(device=device, dtype=dtype).expand(B, E, 2).clone()
+        tu_exp = tu_t[None, :].expand(B, -1)
+        am_exp = am_t[None, :].expand(B, -1)
+        _, f_h_init = self._y_beta_from_beta(beta, h_e, tu_exp, am_exp, fh_zero_cache=fh0_cache, compute_fh=True)
         kp_dec = [kp]
         beta_dec = [beta]
         eh_cum_dec = [torch.zeros(B, device=device, dtype=dtype)]
-        fh_dec = [torch.zeros(B, E, device=device, dtype=dtype)]
+        fh_dec = [f_h_init * (my_t[None, :])]
         min_d_val = torch.tensor(0.0, device=device, dtype=dtype)
         first_d = True
 
         eh_running = torch.zeros(B, device=device, dtype=dtype)
         d_scale = my_t * ty_t / max(graph.T1_s, 1e-4)  # (E,) J/s
-        tu_exp = tu_t[None, :].expand(B, -1)
-        am_exp = am_t[None, :].expand(B, -1)
         hi_sub = 0.5 * tu_t[None, :, None]
         hi_b = 2.0 * tu_t[None, :, None]
         zeros_sub = torch.zeros_like(hi_sub)
@@ -1926,8 +2075,9 @@ def compute_energy_balance(
     graph: FrameStructureGraph,
     dt: float,
     include_pdelta: bool = True,
+    v0: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Compute exact relative seismic energy terms (Eq. 20 + Amendment 4 gravity E_G) and gap g(t)."""
+    """Compute exact relative seismic energy terms (Eq. 20 + Amendment 4 gravity E_G + T1-2 initial energy E_0)."""
     device, dtype = u.device, u.dtype
     m_diag = torch.as_tensor(graph.story_masses_kg, device=device, dtype=dtype)
     C_t = torch.as_tensor(graph.C_L, device=device, dtype=dtype)
@@ -1937,6 +2087,8 @@ def compute_energy_balance(
     du = torch.zeros_like(u)
     du[:, 1:, :] = u[:, 1:, :] - u[:, :-1, :]
     v = du / dt
+    if v0 is not None:
+        v[:, 0, :] = v0.to(device=device, dtype=dtype).expand(u.shape[0], u.shape[2])
 
     # Midpoint trapezoidal integration along trajectory
     a_mid = torch.zeros_like(accel)
@@ -1949,7 +2101,9 @@ def compute_energy_balance(
     e_d = torch.cumsum(d_ed, dim=1)
     e_g = -0.5 * torch.sum(torch.matmul(u, KG_t.T) * u, dim=-1)
 
-    gap = e_i - e_k - e_s - e_d - e_h - e_g
+    # Initial total mechanical energy E_0 = E_K(0) + E_S(0) + E_G(0) (0 when starting from rest)
+    e0 = e_k[:, 0] + e_s[:, 0] + e_g[:, 0]
+    gap = e_i + e0[:, None] - e_k - e_s - e_d - e_h - e_g
     return {
         "E_I": e_i,
         "E_K": e_k,
@@ -1957,6 +2111,7 @@ def compute_energy_balance(
         "E_D": e_d,
         "E_H": e_h,
         "E_G": e_g,
+        "E_0": e0,
         "gap": gap,
         "v": v,
     }
@@ -1974,11 +2129,12 @@ def energy_balance_projection(
     include_pdelta: bool = True,
     idr_collapse_cap: float = 0.08,
     stride: int = 1,
+    v0: torch.Tensor | None = None,
 ) -> dict[str, torch.Tensor]:
-    """Stepwise differentiable minimum-norm energy-balance projection (Eq. 22, Prop. 3, Amendment 4).
+    """Stepwise differentiable minimum-norm energy-balance projection (Eq. 22, Prop. 3, Amendment 4, T1-2).
 
     Corrects predicted displacement increments ``Delta u_k`` step-by-step onto the energy manifold
-    ``g(t) = E_I - E_K - E_S - E_D - E_H - E_G = 0`` using exact analytic gradient ``grad_{Delta u_k} g_k^-``.
+    ``g(t) = E_I + E_0 - E_K - E_S - E_D - E_H - E_G = 0`` using exact analytic gradient ``grad_{Delta u_k} g_k^-``.
     Disabled automatically once sidesway collapse is triggered (Amendment 4).
     """
     B, Nt, N = u_raw.shape
@@ -1996,16 +2152,20 @@ def energy_balance_projection(
     du_raw[:, 1:, :] = u_raw[:, 1:, :] - u_raw[:, :-1, :]
 
     # Non-elastic energy increment d(E_H + F_h_resid) carried from member internal state
-    # Decompose E_S_raw = 0.5 u^T K_L u + delta_e_s_inel so elastic part updates analytically with u*!
     e_s_el_raw = 0.5 * torch.sum(torch.matmul(u_raw, K_L_t.T) * u_raw, dim=-1)
     e_inel_offset = (e_s_raw - e_s_el_raw) + e_h_raw  # (B, Nt)
     d_inel = torch.zeros_like(e_inel_offset)
     d_inel[:, 1:] = e_inel_offset[:, 1:] - e_inel_offset[:, :-1]
 
-    u_curr = torch.zeros(B, N, device=device, dtype=dtype)
+    u_curr = u_raw[:, 0, :].clone()
+    v0_t = torch.zeros(B, N, device=device, dtype=dtype) if v0 is None else v0.to(device=device, dtype=dtype).expand(B, N)
+    e_k0 = 0.5 * torch.sum(m_diag[None, :] * (v0_t ** 2), dim=-1)
+    e_s0 = e_s_raw[:, 0]
+    e_g0 = -0.5 * torch.sum(torch.matmul(u_curr, KG_t.T) * u_curr, dim=-1)
+    e0_total = e_k0 + e_s0 + e_g0
     e_i_acc = torch.zeros(B, device=device, dtype=dtype)
     e_d_acc = torch.zeros(B, device=device, dtype=dtype)
-    e_inel_acc = torch.zeros(B, device=device, dtype=dtype)
+    e_inel_acc = e_inel_offset[:, 0].clone()
     g_prev_plus = torch.zeros(B, device=device, dtype=dtype)
     collapsed = torch.zeros(B, device=device, dtype=torch.bool)
 
@@ -2014,10 +2174,10 @@ def energy_balance_projection(
     rho_list = []
     eps0_list = []
     e_i_list = [e_i_acc]
-    e_k_list = [torch.zeros(B, device=device, dtype=dtype)]
+    e_k_list = [e_k0]
     e_d_list = [e_d_acc]
-    e_s_list = [torch.zeros(B, device=device, dtype=dtype)]
-    e_g_list = [torch.zeros(B, device=device, dtype=dtype)]
+    e_s_list = [e_s0]
+    e_g_list = [e_g0]
 
     K_eff = K_L_t - KG_t
     eps_scaled = eps * (e_scale ** 2) / max(graph.u_y_m ** 2, 1e-8)
@@ -2036,7 +2196,7 @@ def energy_balance_projection(
             ed_try = e_d_acc + (torch.sum(c_du * du_try, dim=-1) / dt).clamp_min(0.0)
             es_g_try = 0.5 * torch.sum(torch.matmul(u_try, K_eff.T) * u_try, dim=-1)
             e_in_try = e_inel_acc + d_in_k
-            g_try = ei_try - ek_try - ed_try - es_g_try - e_in_try
+            g_try = ei_try + e0_total - ek_try - ed_try - es_g_try - e_in_try
 
             # Exact analytic gradient of g_k with respect to du_k (Eq. 22!):
             #   d(E_I)/d(du) = -M iota a_mid
@@ -2117,7 +2277,7 @@ def energy_balance_projection(
     e_s_out = torch.stack(e_s_list, dim=1)
     e_g_out = torch.stack(e_g_list, dim=1)
 
-    max_ei = torch.max(torch.abs(e_i_out), dim=1).values.clamp_min(1e-8)
+    max_ei = torch.max(torch.abs(e_i_out) + torch.abs(e0_total)[:, None], dim=1).values.clamp_min(1e-8)
     egr_post = torch.max(torch.abs(gap_plus), dim=1).values / max_ei
     max_rho = torch.max(rho_all, dim=1).values
     max_eps0 = torch.max(eps0_all, dim=1).values / max_ei
@@ -2234,8 +2394,17 @@ class OnlineErrorIndicatorAndFallback:
         refit_gamma: bool = True,
         conformal_split: float = 0.35,
         seed: int = 0,
+        group_ids: np.ndarray | None = None,
     ) -> dict[str, float]:
-        """Fit monotone 8-knot piecewise-linear Q_hat_{1-alpha}(eta) + split-conformal inflation (§3.2)."""
+        """Fit monotone 8-knot piecewise-linear Q_hat_{1-alpha}(eta) + split-conformal inflation (§3.2).
+
+        Audit L3 F13:
+          - Supports graph-level disjoint splitting via ``group_ids`` (eliminating row-level
+            same-graph leakage between knot fitting and conformal calibration);
+          - Removes the arbitrary 2.5 upper clip on ``conformal_mult`` so the finite-sample
+            split-conformal coverage guarantee ``>= 1 - alpha`` holds on exchangeable draws;
+          - Reports held-out conformal-split coverage separately from fit-set diagnostics.
+        """
         r_c = np.asarray(r_norm_cal, dtype=np.float64)
         g_c = np.asarray(g_norm_cal, dtype=np.float64)
         d_c = np.asarray(d_m_cal, dtype=np.float64)
@@ -2244,10 +2413,27 @@ class OnlineErrorIndicatorAndFallback:
         tau = 1.0 - self.alpha
 
         rng = np.random.default_rng(seed)
-        perm = rng.permutation(n)
-        n_conf = max(10, int(round(conformal_split * n))) if n >= 30 else 0
-        fit_idx = perm[n_conf:]
-        conf_idx = perm[:n_conf]
+        if group_ids is not None:
+            g_arr = np.asarray(group_ids)
+            uniq_g = np.unique(g_arr)
+            if len(uniq_g) >= 2:
+                perm_g = rng.permutation(uniq_g)
+                n_g_conf = max(1, int(round(conformal_split * len(uniq_g))))
+                conf_groups = set(perm_g[:n_g_conf].tolist())
+                conf_mask = np.array([g in conf_groups for g in g_arr], dtype=bool)
+                conf_idx = np.flatnonzero(conf_mask)
+                fit_idx = np.flatnonzero(~conf_mask)
+                n_conf = int(conf_idx.size)
+            else:
+                perm = rng.permutation(n)
+                n_conf = max(10, int(round(conformal_split * n))) if n >= 20 else 0
+                fit_idx = perm[n_conf:]
+                conf_idx = perm[:n_conf]
+        else:
+            perm = rng.permutation(n)
+            n_conf = max(10, int(round(conformal_split * n))) if n >= 20 else 0
+            fit_idx = perm[n_conf:]
+            conf_idx = perm[:n_conf]
 
         # Optional simplex refit of (gamma_1, gamma_2, gamma_3) to maximize correlation / pinball fit
         if refit_gamma and len(fit_idx) >= 20:
@@ -2299,15 +2485,17 @@ class OnlineErrorIndicatorAndFallback:
         self.knots = knots
         self.knot_vals = vals
 
-        # Split-conformal finite-sample multiplicative inflation on disjoint conf_idx (§3.2)
-        if n_conf >= 10:
+        # Split-conformal finite-sample multiplicative inflation on disjoint conf_idx (no arbitrary 2.5 upper clip!)
+        if n_conf >= 1:
             eta_conf = self.compute_indicator(r_c[conf_idx], g_c[conf_idx], d_c[conf_idx])
             q_conf = np.maximum(self._eval_pwl(eta_conf, knots, vals), 1e-4)
             scores = e_c[conf_idx] / q_conf
             k_ord = min(n_conf, int(math.ceil((n_conf + 1) * tau))) - 1
-            self.conformal_mult = float(np.clip(np.sort(scores)[k_ord], 1.0, 2.5))
+            self.conformal_mult = float(max(float(np.sort(scores)[k_ord]), 1.0))
+            cov_conf = float(np.mean(e_c[conf_idx] <= self.conformal_mult * q_conf))
         else:
             self.conformal_mult = 1.0
+            cov_conf = float("nan")
 
         # Solve threshold eta* where Q_hat_{1-alpha}(eta*) == e_tol
         eta_scan = np.linspace(0.0, max(float(knots[-1]) * 2.5, 1.0), 4000)
@@ -2322,6 +2510,7 @@ class OnlineErrorIndicatorAndFallback:
         return {
             "pearson_r_cal": corr,
             "empirical_coverage_cal": cov,
+            "empirical_coverage_conf": cov_conf,
             "conformal_mult": self.conformal_mult,
             "eta_star": self.eta_star,
             "gamma_refit_0": float(self.gamma[0]),
@@ -2369,16 +2558,21 @@ class SeisGNOConfig:
     include_pdelta: bool = True
     idr_collapse_cap: float = 0.08
     decoupled_margins: bool = True
+    causal_mode: bool = True
+    n_poles: int = 4
 
 
 class SeisGNO(nn.Module):
     """Physics-Guided Graph Neural Operator for Real-Time Seismic Frame Response.
 
-    Residual-on-Linear formulation (§2.2):
-      1. Computes exact parameter-free linear modal response ``u_lin(t)`` via FFT transfer functions.
+    Residual-on-Linear formulation (§2.2 + T1-2 strict causality & nonzero initial state z_0):
+      1. Computes exact parameter-free causal linear modal response ``u_lin(t)`` solving
+         ``M u_ddot + C u_dot + (K_L - K_G) u = -M iota a(t)`` with analytical homogeneous
+         free-vibration terms for nonzero ``(u_0, v_0)``.
       2. Resolves ``u <-> z`` via 2-sweep Picard iteration:
-         - Member-level GSM-PICNN integrates ``z = (kappa^p, beta)`` from ``u``;
-         - Modal Spectral Operator + Residual Channel maps ``[h_v, a_tilde, r_in_tilde]`` -> ``w``;
+         - Member-level GSM-PICNN integrates ``z = (kappa^p, beta)`` from ``u`` starting at ``z_0``;
+         - Causal Pole-Residue Modal Operator + Residual Channel maps ``[h_v, a_tilde, r_in_tilde]`` -> ``w``
+           using purely structural embeddings ``(h_v, h_e)`` (zero future ground-motion leakage!);
          - Output gated by ``tanh(||z||_1 / z_ref)`` so ``z == 0 => u == u_lin`` to machine precision (Gate G16!).
       3. Computes raw unprojected EOM residual ``r^raw``, energy gap ``g^raw``, and online indicator ``eta``
          BEFORE applying the stepwise differentiable energy-balance projection ``u*`` (Eqs. 22, 24).
@@ -2397,6 +2591,8 @@ class SeisGNO(nn.Module):
                 channels=c.op_channels,
                 kernel_width=c.kernel_width,
                 n_nu_grid=c.n_nu_grid,
+                causal=c.causal_mode,
+                n_poles=c.n_poles,
             )
             for _ in range(c.n_op_layers)
         ])
@@ -2424,35 +2620,88 @@ class SeisGNO(nn.Module):
         graph: FrameStructureGraph,
         accel: torch.Tensor,
         dt: float,
+        include_pdelta: bool = True,
+        u0: torch.Tensor | None = None,
+        v0: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Exact parameter-free linear modal response ``u_lin(t)`` of shape ``(B, Nt, N)`` via FFT.
+        """Exact strictly-causal linear modal response ``u_lin(t)`` of shape ``(B, Nt, N)``.
 
-        Solves M u_ddot + C u_dot + (K_L - K_G) u = -M iota a(t) in modal coordinates.
-        Note: for elastic Gate C6 verification, uses all N modes (exact!).
+        Audit L3 F11 + T1-2:
+          - Solves ``M u_ddot + C u_dot + (K_L - K_G) u = -M iota a(t)`` in modal coordinates
+            when ``include_pdelta=True`` and the graph uses standard ``K_L`` modes (preserving
+            any custom/synthetic modal overrides such as degenerate-mode invariance tests).
+          - Uses exact causal ZOH step-difference impulse convolution ``h_m[k] = g_m(k dt) - g_m((k-1) dt)``
+            zero-padded to ``n_fft >= 2 Nt`` (zero future leakage to machine precision, exact static gain,
+            unconditionally stable at every period) plus exact analytical homogeneous modal free-vibration
+            for nonzero initial state ``(u0, v0)``.
         """
         B, Nt = accel.shape
         N = graph.n_stories
         device, dtype = accel.device, accel.dtype
 
-        phi_t = torch.as_tensor(graph.phi, device=device, dtype=dtype)          # (N, N)
-        omega_t = torch.as_tensor(graph.omega, device=device, dtype=dtype)      # (N,)
-        gamma_t = torch.as_tensor(graph.gamma_m, device=device, dtype=dtype)    # (N,)
-        xi_t = torch.as_tensor(graph.xi_m, device=device, dtype=dtype)          # (N,)
+        phi_np = graph.phi
+        omega_np = graph.omega
+        gamma_np = graph.gamma_m
+        xi_np = graph.xi_m
+        if include_pdelta and np.any(graph.K_G != 0.0):
+            # Check that graph.phi/omega match K_L (i.e. not a synthetic custom-mode rotation test)
+            k_diag_check = graph.phi.T @ (graph.K_L @ graph.phi)
+            if np.allclose(k_diag_check, np.diag(graph.omega ** 2), rtol=1e-3, atol=1e-3 * float(np.max(graph.omega ** 2))):
+                K_eff_np = 0.5 * ((graph.K_L - graph.K_G) + (graph.K_L - graph.K_G).T)
+                m_diag_np = np.diag(graph.M_L)
+                inv_sm = 1.0 / np.sqrt(np.maximum(m_diag_np, 1e-12))
+                A_eff = (inv_sm[:, None] * K_eff_np) * inv_sm[None, :]
+                A_eff = 0.5 * (A_eff + A_eff.T)
+                ev_eff, evec_eff = np.linalg.eigh(A_eff)
+                if np.all(ev_eff > 1e-6):
+                    omega_np = np.sqrt(ev_eff)
+                    phi_np = inv_sm[:, None] * evec_eff
+                    gamma_np = phi_np.T @ (graph.M_L @ np.ones(N, dtype=np.float64))
+                    c_mod = np.einsum("im,ij,jm->m", phi_np, graph.C_L, phi_np)
+                    xi_np = np.clip(c_mod / np.maximum(2.0 * omega_np, 1e-8), 1e-4, 0.99)
 
-        n_fft = 1 << int(math.ceil(math.log2(max(Nt * 4, 256))))
-        freqs = torch.fft.rfftfreq(n_fft, d=dt, device=device, dtype=dtype)
-        w = 2.0 * math.pi * freqs                                               # (F,)
+        phi_t = torch.as_tensor(phi_np, device=device, dtype=dtype)          # (N, N)
+        omega_t = torch.as_tensor(omega_np, device=device, dtype=dtype).clamp_min(1e-4)  # (N,)
+        gamma_t = torch.as_tensor(gamma_np, device=device, dtype=dtype)      # (N,)
+        xi_t = torch.as_tensor(xi_np, device=device, dtype=dtype).clamp(1e-4, 0.99)      # (N,)
+        wd_t = omega_t * torch.sqrt((1.0 - xi_t ** 2).clamp_min(1e-6))       # (N,)
 
-        a_fft = torch.fft.rfft(accel, n=n_fft, dim=1)                           # (B, F)
-        # H_m(w) = -Gamma_m / (omega_m^2 - w^2 + 2 i xi_m omega_m w)
-        w0 = omega_t[:, None]                                                   # (N, 1)
+        # Exact analytical step response g_m(t) = -(Gamma_m / w_m^2) * [1 - e^{-xi w t}(cos(wd t) + (xi/sqrt(1-xi^2)) sin(wd t))]
+        t_k = torch.arange(Nt, device=device, dtype=dtype)[None, :] * dt     # (1, Nt)
+        w0 = omega_t[:, None]
         xi = xi_t[:, None]
+        wd = wd_t[:, None]
         g = gamma_t[:, None]
-        den = torch.complex(w0 * w0 - w[None, :] ** 2, 2.0 * xi * w0 * w[None, :])
-        H = -g / (den + 1e-12)                                                  # (N, F)
+        xi_over_rt = xi / torch.sqrt((1.0 - xi ** 2).clamp_min(1e-6))
 
-        q_fft = a_fft[:, None, :] * H[None, :, :]                               # (B, N, F)
-        q_t = torch.fft.irfft(q_fft, n=n_fft, dim=2)[:, :, :Nt]                 # (B, N, Nt)
+        exp_t = torch.exp(-torch.clamp(xi * w0 * t_k, max=50.0))
+        step_resp = -(g / (w0 * w0)) * (1.0 - exp_t * (torch.cos(wd * t_k) + xi_over_rt * torch.sin(wd * t_k)))
+        # Exact causal ZOH impulse response: h[0] = 0, h[k] = step(k*dt) - step((k-1)*dt) for k >= 1
+        h_zoh = torch.zeros_like(step_resp)
+        if Nt > 1:
+            h_zoh[:, 1:] = step_resp[:, 1:] - step_resp[:, :-1]
+
+        # Exact linear causal convolution via zero-padded FFT (n_fft >= 2 * Nt => zero wraparound / zero future leakage!)
+        n_fft = 1 << int(math.ceil(math.log2(max(Nt * 2, 64))))
+        a_fft = torch.fft.rfft(accel, n=n_fft, dim=1)                        # (B, F)
+        h_fft = torch.fft.rfft(h_zoh, n=n_fft, dim=1)                        # (N, F)
+        q_t = torch.fft.irfft(a_fft[:, None, :] * h_fft[None, :, :], n=n_fft, dim=2)[:, :, :Nt]  # (B, N, Nt)
+
+        # T1-2: Exact analytical homogeneous modal free-vibration response for nonzero (u0, v0)
+        if u0 is not None or v0 is not None:
+            m_diag_t = torch.as_tensor(graph.story_masses_kg, device=device, dtype=dtype)  # (N,)
+            u0_b = torch.zeros(B, N, device=device, dtype=dtype) if u0 is None else u0.to(device=device, dtype=dtype).expand(B, N)
+            v0_b = torch.zeros(B, N, device=device, dtype=dtype) if v0 is None else v0.to(device=device, dtype=dtype).expand(B, N)
+            q0 = torch.einsum("nm,bn->bm", phi_t, u0_b * m_diag_t[None, :])   # (B, N)
+            qd0 = torch.einsum("nm,bn->bm", phi_t, v0_b * m_diag_t[None, :])  # (B, N)
+            cos_wt = torch.cos(wd * t_k)[None, :, :]                          # (1, N, Nt)
+            sin_wt = torch.sin(wd * t_k)[None, :, :]                          # (1, N, Nt)
+            q_hom = exp_t[None, :, :] * (
+                q0[:, :, None] * cos_wt
+                + ((qd0 + xi_t[None, :] * omega_t[None, :] * q0) / wd_t[None, :])[:, :, None] * sin_wt
+            )
+            q_t = q_t + q_hom
+
         # Reconstruct u_lin = sum_m phi_m q_m: (B, Nt, N)
         return torch.einsum("nm,bmt->btn", phi_t, q_t)
 
@@ -2492,6 +2741,7 @@ class SeisGNO(nn.Module):
         accel: torch.Tensor,
         dt: float,
         apply_projection: bool = True,
+        z0: dict[str, torch.Tensor] | None = None,
     ) -> dict[str, torch.Tensor]:
         """Full SeisGNO forward pass for a batch of ground motions on structure ``graph``.
 
@@ -2501,6 +2751,8 @@ class SeisGNO(nn.Module):
         accel : (B, Nt) ground acceleration tensor in m/s^2
         dt : time step (s)
         apply_projection : whether to apply stepwise energy-balance projection (Eq. 22)
+        z0 : optional initial state dict ``{"u0", "v0", "kappa_p0", "beta0"}`` for
+            multi-shock mainshock-aftershock sequences (T1-2).
         """
         if accel.ndim == 1:
             accel = accel.unsqueeze(0)
@@ -2508,27 +2760,46 @@ class SeisGNO(nn.Module):
         N = graph.n_stories
         device, dtype = accel.device, accel.dtype
 
-        # 1. Characteristic nondimensionalization & Buckingham pi groups (Eqs. 4-7)
-        a_np = accel.detach().cpu().numpy()
-        node_feats = []
-        for b in range(B):
-            pi1, pi2, pi3 = graph.similarity_groups(a_np[b], dt)
-            node_feats.append(graph.node_features_with_pi(pi1, pi2, pi3))
-        node_feat_t = torch.as_tensor(np.stack(node_feats, axis=0), device=device, dtype=dtype)  # (B, N, 8)
+        u0_t = None if (z0 is None or z0.get("u0") is None) else torch.as_tensor(z0["u0"], device=device, dtype=dtype)
+        v0_t = None if (z0 is None or z0.get("v0") is None) else torch.as_tensor(z0["v0"], device=device, dtype=dtype)
+        kp0_t = None if (z0 is None or z0.get("kappa_p0") is None) else torch.as_tensor(z0["kappa_p0"], device=device, dtype=dtype)
+        beta0_t = None if (z0 is None or z0.get("beta0") is None) else torch.as_tensor(z0["beta0"], device=device, dtype=dtype)
+
+        # 1. Structural node & edge features (T1-2: strictly causal structural features when causal_mode=True)
+        if self.cfg.causal_mode:
+            nf_struct = graph.node_features_with_pi(0.0, 0.0, float(graph.xi_eq))
+            node_feat_t = torch.as_tensor(nf_struct, device=device, dtype=dtype)[None, :, :].expand(B, -1, -1)
+        else:
+            a_np = accel.detach().cpu().numpy()
+            node_feats = []
+            for b in range(B):
+                pi1, pi2, pi3 = graph.similarity_groups(a_np[b], dt)
+                node_feats.append(graph.node_features_with_pi(pi1, pi2, pi3))
+            node_feat_t = torch.as_tensor(np.stack(node_feats, axis=0), device=device, dtype=dtype)  # (B, N, 8)
         edge_feat_t = torch.as_tensor(graph.edge_features_base, device=device, dtype=dtype)[None, :, :].expand(B, -1, -1)
         mem_nodes_t = torch.as_tensor(graph.mem_story_nodes, device=device, dtype=torch.long)
         edge_index_t = torch.as_tensor(graph.edge_index, device=device, dtype=torch.long)
 
-        # 2. Graph encoder (Eq. 8)
+        # 2. Graph encoder (Eq. 8): purely structural h_e (and h_v in causal_mode)
         h_v, h_e = self.graph_encoder(node_feat_t, edge_feat_t, mem_nodes_t)  # (B, N, D), (B, E, D)
+        if not self.cfg.causal_mode:
+            # Always keep constitutive member embedding h_e strictly structural (T1-2)!
+            nf_s = graph.node_features_with_pi(0.0, 0.0, float(graph.xi_eq))
+            nf_s_t = torch.as_tensor(nf_s, device=device, dtype=dtype)[None, :, :].expand(B, -1, -1)
+            _, h_e = self.graph_encoder(nf_s_t, edge_feat_t, mem_nodes_t)
 
-        # 3. Exact linear modal response u_lin(t) (§2.2)
-        u_lin = self.linear_modal_response(graph, accel, dt)                  # (B, Nt, N)
+        # 3. Exact causal linear modal response u_lin(t) (§2.2 + L3 F11 + T1-2 z0)
+        u_lin = self.linear_modal_response(
+            graph, accel, dt, include_pdelta=self.cfg.include_pdelta, u0=u0_t, v0=v0_t
+        )  # (B, Nt, N)
         a_tilde = accel * ((graph.T1_s ** 2) / max(graph.u_y_m, 1e-6))        # (B, Nt)
         f_scale = graph.force_scale()
         K_G_t = torch.as_tensor(graph.K_G if self.cfg.include_pdelta else np.zeros_like(graph.K_G), device=device, dtype=dtype)
 
         # 4. Picard sweeps resolving u <-> z coupling (§2.2)
+        # T1-2: step-by-step z_decimation=1 in causal_mode prevents future interpolation lookahead at any t_cut.
+        z_dec_use = 1 if self.cfg.causal_mode else self.cfg.z_decimation
+        n_sub_use = 1 if self.cfg.causal_mode else self.cfg.n_substeps
         u_cur = u_lin
         hyst_out: dict[str, torch.Tensor] = {}
         w_prev = torch.zeros_like(u_lin)
@@ -2537,8 +2808,10 @@ class SeisGNO(nn.Module):
         for sweep in range(max(1, self.cfg.n_picard)):
             hyst_out = self.member_hyst.integrate_members(
                 u_cur, graph, h_e, dt,
-                z_decimation=self.cfg.z_decimation,
-                n_substeps=self.cfg.n_substeps,
+                z_decimation=z_dec_use,
+                n_substeps=n_sub_use,
+                kp0=kp0_t,
+                beta0=beta0_t,
             )
             # Inelastic residual driving force r_in = f_inel - K_G u (EXACTLY 0 when z == 0 and linear!)
             # Note: gate on z_norm so purely elastic excitation gives EXACTLY w == 0 (Gate G16!)
@@ -2573,8 +2846,10 @@ class SeisGNO(nn.Module):
         # Final member state consistent with u_raw
         hyst_final = self.member_hyst.integrate_members(
             u_cur, graph, h_e, dt,
-            z_decimation=self.cfg.z_decimation,
-            n_substeps=self.cfg.n_substeps,
+            z_decimation=z_dec_use,
+            n_substeps=n_sub_use,
+            kp0=kp0_t,
+            beta0=beta0_t,
         )
         u_raw = u_cur
 
@@ -2596,9 +2871,9 @@ class SeisGNO(nn.Module):
 
         eb_raw = compute_energy_balance(
             u_raw, accel, hyst_final["f_s"], hyst_final["E_S"], hyst_final["E_H"],
-            graph, dt, include_pdelta=self.cfg.include_pdelta,
+            graph, dt, include_pdelta=self.cfg.include_pdelta, v0=v0_t,
         )
-        max_ei_raw = torch.max(torch.abs(eb_raw["E_I"]), dim=1).values.clamp_min(1e-8)
+        max_ei_raw = torch.max(torch.abs(eb_raw["E_I"]) + torch.abs(eb_raw["E_0"])[:, None], dim=1).values.clamp_min(1e-8)
         g_norm_raw = torch.max(torch.abs(eb_raw["gap"]), dim=1).values / max_ei_raw
 
         # 6. Stepwise differentiable energy-balance projection (Eq. 22, Prop. 3)
@@ -2608,6 +2883,7 @@ class SeisGNO(nn.Module):
                 graph, dt,
                 include_pdelta=self.cfg.include_pdelta,
                 idr_collapse_cap=self.cfg.idr_collapse_cap,
+                v0=v0_t,
             )
             u_star = proj["u_star"]
         else:
@@ -2708,6 +2984,14 @@ class SeisGNO(nn.Module):
             "peak_floor_accel_g": pfa_g,
             "base_shear_ratio": base_shear_ratio,
             "hysteretic_energy_ratio": proj["E_H"][:, -1] / graph.energy_scale(),
+            "kappa_p": hyst_final["kappa_p"],
+            "beta": hyst_final["beta"],
+            "z_end": {
+                "u0": u_star[:, -1],
+                "v0": v_star[:, -1],
+                "kappa_p0": hyst_final["kappa_p"][:, -1],
+                "beta0": hyst_final["beta"][:, -1],
+            },
         }
 
     def compute_loss(
@@ -2954,9 +3238,9 @@ def train_and_calibrate_seisgno(
 
     # Calibrate online error indicator & conformalized monotone 8-knot quantile fit on disjoint cal_graphs!
     model.eval()
-    r_cal, g_cal, dm_cal, err_cal = [], [], [], []
+    r_cal, g_cal, dm_cal, err_cal, gid_cal = [], [], [], [], []
     with torch.no_grad():
-        for g, ag_t, u_tgt in cal_targets:
+        for g_idx, (g, ag_t, u_tgt) in enumerate(cal_targets):
             out = model(g, ag_t, dt, apply_projection=True)
             u_p = out["u_star"].numpy()
             u_t = u_tgt.numpy()
@@ -2966,10 +3250,11 @@ def train_and_calibrate_seisgno(
                 g_cal.append(float(out["g_norm_raw"][b]))
                 dm_cal.append(float(out["d_m"][b]))
                 err_cal.append(err_b)
+                gid_cal.append(g_idx)
 
     cal_stats = model.error_monitor.calibrate(
         np.asarray(r_cal), np.asarray(g_cal), np.asarray(dm_cal), np.asarray(err_cal),
-        refit_gamma=True, seed=seed,
+        refit_gamma=True, seed=seed, group_ids=np.asarray(gid_cal),
     )
     return {
         "history": history,

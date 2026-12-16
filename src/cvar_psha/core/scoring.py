@@ -73,6 +73,28 @@ def fissler_ziegel_score(
     return float(np.sum(w * score_i) / w_sum)
 
 
+def out_of_sample_fissler_ziegel_score(
+    v_hat: float,
+    c_hat: float,
+    y_eval: np.ndarray,
+    weights_eval: np.ndarray | None = None,
+    alpha: float = 0.99,
+    gamma1: float = 0.25,
+) -> float:
+    """Out-of-sample Fissler-Ziegel (2016) joint score on an independent held-out sample (audit L4 F9).
+
+    Strict consistency of the Fissler-Ziegel score (Invariant I3) holds for ``E_F[S(v_hat, c_hat; Y)]``
+    where ``Y ~ F`` is independent of the sample used to estimate ``(v_hat, c_hat)``. Scoring on the
+    estimation sample itself is optimistically biased and proposal-dependent.
+    """
+    return float(
+        fissler_ziegel_score(
+            v_hat, c_hat, np.asarray(y_eval, dtype=np.float64),
+            alpha=alpha, weights=weights_eval, gamma1=gamma1, reduce=True,
+        )
+    )
+
+
 def weighted_quantile(values: np.ndarray, weights: np.ndarray, quantile: float) -> float:
     """Exact self-normalized importance-weighted empirical quantile."""
     y = np.asarray(values, dtype=np.float64)
@@ -184,8 +206,15 @@ def estimate_elicitable_tail_risk(
     compute_cost_units: float = 0.0,
     seed: int = 0,
     analytic_w_max: float | None = None,
+    eval_y: np.ndarray | None = None,
+    eval_weights: np.ndarray | None = None,
 ) -> ElicitableRiskEstimate:
-    """Estimate ``(VaR_alpha, CVaR_alpha)`` via Rockafellar-Uryasev SNIS + diagnostics."""
+    """Estimate ``(VaR_alpha, CVaR_alpha)`` via Rockafellar-Uryasev SNIS + diagnostics.
+
+    Pass an independent held-out sample ``(eval_y, eval_weights)`` to compute an unbiased
+    out-of-sample Fissler-Ziegel score (audit L4 F9 / Invariant I3); omitting it falls back
+    to the in-sample diagnostic score.
+    """
     y_a = np.asarray(y, dtype=np.float64)
     w_raw = np.maximum(np.asarray(weights, dtype=np.float64), 0.0)
     psis_res = psis_smooth(w_raw, analytic_w_max=analytic_w_max)
@@ -211,7 +240,10 @@ def estimate_elicitable_tail_risk(
     coll_mask = (y_a >= 0.999) if collapsed is None else np.asarray(collapsed, dtype=bool)
     p_coll = float(np.sum(w * coll_mask.astype(np.float64)) / w_sum)
     mean_loss = float(np.sum(w * y_a) / w_sum)
-    fz = float(fissler_ziegel_score(v_hat, c_hat, y_a, alpha=alpha, weights=w))
+    if eval_y is not None:
+        fz = out_of_sample_fissler_ziegel_score(v_hat, c_hat, eval_y, eval_weights, alpha=alpha)
+    else:
+        fz = float(fissler_ziegel_score(v_hat, c_hat, y_a, alpha=alpha, weights=w))
 
     ess_tot = ess(w)
     tail_mask = y_a > v_hat
@@ -278,16 +310,25 @@ def estimate_mfis_tail_risk(
     seed: int = 0,
     analytic_w_max: float | None = None,
     q_err_bound: np.ndarray | None = None,
+    loss_err_bound: np.ndarray | None = None,
+    eval_y: np.ndarray | None = None,
+    eval_weights: np.ndarray | None = None,
 ) -> ElicitableRiskEstimate:
-    """Exact unbiased Multi-Fidelity Importance Sampling (MFIS) CVaR estimator (Invariant I5).
+    """Two-phase randomized-fidelity Horvitz-Thompson difference CVaR estimator (audit L3 F15 / L4 F7).
 
-    Uses the Peherstorfer-Willcox / Hansen-Hurwitz difference control variate:
+    Uses the two-phase Poisson-sampling difference control variate:
       ``g_hat_i = g(y_LF_i) + (xi_i / p_HF_i) * (g(y_HF_i) - g(y_LF_i))``
-    Conditioning on ``F = sigma(all omega, all y_LF, prior xi)``: ``p_HF_i`` is F-measurable
-    and strictly positive, ``xi_i | F ~ Bern(p_HF_i)`` independently, and ``y_HF_i`` is
-    F-measurable, so ``E[xi_i / p_HF_i | F] == 1`` identically (zero surrogate bias).
+    Conditioning on ``F = sigma(all omega, all y_LF, prior xi)`` with fixed threshold ``v``
+    and unnormalized weights, ``E[xi_i / p_HF_i | F] == 1`` identically (zero surrogate bias).
+    Because ``v_hat`` is estimated from the monotonized signed-mass empirical CDF and the
+    estimator is self-normalized by ``sum(w)``, the resulting ``(v_hat, c_hat)`` is consistent
+    with ``O(1/n)`` finite-sample SNIS/plug-in bias (not exact finite-sample unbiasedness).
     When Tier-A deterministic fallback sets ``p_HF_i = 1.0`` and ``xi_i = 1``, that draw
-    contributes exact ``g(y_HF_i)`` with ZERO Hansen-Hurwitz variance!
+    contributes exact ``g(y_HF_i)`` with zero randomization variance.
+
+    Conformal envelopes (audit L3 F14): prefer ``loss_err_bound`` (additive bound directly in
+    loss space ``[clip(y_lf - q_loss, 0, 1), clip(y_lf + q_loss, 0, 1)]``). ``q_err_bound`` is
+    retained only for backward-compatible response-scale sensitivity diagnostics.
     """
     yl = np.asarray(y_lf, dtype=np.float64)
     yh = np.asarray(y_hf, dtype=np.float64)
@@ -338,21 +379,33 @@ def estimate_mfis_tail_risk(
     coll_cv = coll_l + hh * (coll_h - coll_l)
     p_coll = float(np.clip(np.sum(w * coll_cv) / w_sum, 0.0, 1.0))
 
-    # Vectorized unbiased MFIS Fissler-Ziegel score estimate
-    s_lf = np.asarray(fissler_ziegel_score(v_hat, c_raw, yl, alpha=alpha, reduce=False), dtype=np.float64)
-    s_hf = np.zeros_like(s_lf)
+    # Fissler-Ziegel score: out-of-sample when held-out (eval_y, eval_weights) supplied (L4 F9)
     hf_mask = xi > 0.5
-    if np.any(hf_mask):
-        s_hf[hf_mask] = np.asarray(
-            fissler_ziegel_score(v_hat, c_raw, yh[hf_mask], alpha=alpha, reduce=False),
-            dtype=np.float64,
-        )
-    s_cv = s_lf + hh * (s_hf - s_lf)
-    fz = float(np.sum(w * s_cv) / w_sum)
+    if eval_y is not None:
+        fz = out_of_sample_fissler_ziegel_score(v_hat, c_raw, eval_y, eval_weights, alpha=alpha)
+    else:
+        s_lf = np.asarray(fissler_ziegel_score(v_hat, c_raw, yl, alpha=alpha, reduce=False), dtype=np.float64)
+        s_hf = np.zeros_like(s_lf)
+        if np.any(hf_mask):
+            s_hf[hf_mask] = np.asarray(
+                fissler_ziegel_score(v_hat, c_raw, yh[hf_mask], alpha=alpha, reduce=False),
+                dtype=np.float64,
+            )
+        s_cv = s_lf + hh * (s_hf - s_lf)
+        fz = float(np.sum(w * s_cv) / w_sum)
 
-    # Optional Tier-C deterministic calibrated error envelope [CVaR^-, CVaR^+] (when SeisGNO Q_hat(eta) given)
+    # Optional Tier-C calibrated error envelope [CVaR^-, CVaR^+]
+    # Audit L3 F14: prefer additive loss-space bound ``loss_err_bound`` directly on Y in [0, 1].
     c_env_lo, c_env_hi = float("nan"), float("nan")
-    if q_err_bound is not None:
+    if loss_err_bound is not None:
+        lb = np.clip(np.asarray(loss_err_bound, dtype=np.float64), 0.0, 1.0)
+        y_lo = np.where(hf_mask, yh, np.clip(yl - lb, 0.0, 1.0))
+        y_hi = np.where(hf_mask, yh, np.clip(yl + lb, 0.0, 1.0))
+        v_lo = weighted_quantile(y_lo, w, alpha)
+        v_hi = weighted_quantile(y_hi, w, alpha)
+        c_env_lo = float(v_lo + (1.0 / (1.0 - alpha)) * (np.sum(w * np.maximum(y_lo - v_lo, 0.0)) / w_sum))
+        c_env_hi = float(v_hi + (1.0 / (1.0 - alpha)) * (np.sum(w * np.maximum(y_hi - v_hi, 0.0)) / w_sum))
+    elif q_err_bound is not None:
         qb = np.clip(np.asarray(q_err_bound, dtype=np.float64), 0.0, 1.0)
         y_lo = np.where(hf_mask, yh, np.clip(yl * (1.0 - qb), 0.0, 1.0))
         y_hi = np.where(hf_mask, yh, np.clip(yl * (1.0 + qb), 0.0, 1.0))

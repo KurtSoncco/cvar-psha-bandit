@@ -112,22 +112,26 @@ def replication_error(final_estimates: np.ndarray | list[float], truth: float) -
 
 @dataclass
 class OnlineCVaRTracker:
-    """Track an IS-weighted tail mean at a fixed threshold v (`v95`).
+    """Track an IS-weighted CVaR/tail-mean estimate, either at a fixed threshold ``v95``
+    or using an online SNIS VaR estimate at level ``alpha`` (when ``v95 is None``).
 
-    Running estimate (used online by adaptive methods):
-        sum(W_t * Y_t * 1{Y_t > v}) / sum(W_t * 1{Y_t > v})
-    This equals CVaR only when v is the true VaR. To estimate CVaR without
-    an oracle VaR, use `reestimate_at_level(tracker.finalize(), alpha)`, which
-    estimates VaR from the weighted sample (Hong 2014).
+    When ``v95`` is provided (fixed threshold):
+        running estimate = sum(W_t * Y_t * 1{Y_t > v95}) / sum(W_t * 1{Y_t > v95}).
+        Use ``reestimate_at_level(tracker.finalize(), alpha)`` to obtain VaR-estimated CVaR.
+    When ``v95 is None`` (audit §6.6 — no oracle VaR during adaptation):
+        online VaR ``v_hat`` is refreshed every ``var_update_every`` steps after ``var_warmup``
+        samples from the method's own weighted sample via ``weighted_var_cvar(y, w, alpha)``,
+        and ``current_threshold()`` / ``current_cvar()`` use that purely self-estimated level.
 
     "variance" is the SNIS Monte Carlo variance (MCSE^2, Vehtari et al. PSIS
-    Eq. 5) of the reported estimate. It used to be the sample variance of the
-    last >= 200 running estimates, which are nested and almost identical, so
-    that number badly understated the estimator variance (audit L4 F4).
+    Eq. 5) of the reported estimate.
     """
 
-    v95: float
+    v95: float | None = None
     eval_every: int = 200
+    alpha: float = 0.95
+    var_update_every: int = 50
+    var_warmup: int = 100
     budgets: list[int] = field(default_factory=list)
     cvar_estimates: list[float] = field(default_factory=list)
     rolling_vars: list[float] = field(default_factory=list)
@@ -138,16 +142,50 @@ class OnlineCVaRTracker:
     _all_w: list[float] = field(default_factory=list)
     _all_y: list[float] = field(default_factory=list)
     _n: int = 0
+    _online_var: float = float("nan")
+    _online_cvar: float = float("nan")
+    _online_mcse2: float = float("nan")
+
+    def _refresh_online_var(self) -> None:
+        if self._n == 0:
+            return
+        y = np.asarray(self._all_y, dtype=float)
+        w = np.asarray(self._all_w, dtype=float)
+        v, c, s2 = weighted_var_cvar(y, w, self.alpha)
+        self._online_var = v
+        self._online_cvar = c
+        self._online_mcse2 = s2
+
+    def current_threshold(self) -> float:
+        """Threshold ``v`` currently used for tail-reward adaptation (never oracle when ``v95 is None``)."""
+        if self.v95 is not None:
+            return float(self.v95)
+        if np.isfinite(self._online_var):
+            return float(self._online_var)
+        if self._n > 0:
+            y = np.asarray(self._all_y, dtype=float)
+            w = np.asarray(self._all_w, dtype=float)
+            v, _, _ = weighted_var_cvar(y, w, self.alpha)
+            return float(v)
+        return float("nan")
 
     def update(self, y: float, w: float) -> None:
         self._n += 1
         self._all_w.append(w)
         self._all_y.append(y)
-        if y > self.v95:
-            self._sum_wy += w * y
-            self._sum_w += w
+        if self.v95 is not None:
+            if y > self.v95:
+                self._sum_wy += w * y
+                self._sum_w += w
+        else:
+            if self._n >= self.var_warmup and (
+                self._n == self.var_warmup or self._n % self.var_update_every == 0
+            ):
+                self._refresh_online_var()
 
         if self._n % self.eval_every == 0:
+            if self.v95 is None:
+                self._refresh_online_var()
             estimate = self.current_cvar()
             self.budgets.append(self._n)
             self.cvar_estimates.append(estimate)
@@ -155,13 +193,16 @@ class OnlineCVaRTracker:
             self.ess_values.append(ess(np.asarray(self._all_w, dtype=float)))
 
     def current_cvar(self) -> float:
+        if self.v95 is None:
+            return float(self._online_cvar)
         if self._sum_w <= 0:
             return float("nan")
         return self._sum_wy / self._sum_w
 
     def _rolling_variance(self) -> float:
-        """MCSE^2 of the fixed-threshold SNIS tail mean (Vehtari Eq. 5 with
-        h = y on the exceedance set, normalised tail weights)."""
+        """MCSE^2 of the reported SNIS estimate (Vehtari Eq. 5)."""
+        if self.v95 is None:
+            return float(self._online_mcse2)
         y = np.asarray(self._all_y, dtype=float)
         w = np.asarray(self._all_w, dtype=float)
         tail = y > self.v95
@@ -174,6 +215,8 @@ class OnlineCVaRTracker:
 
     def finalize(self) -> dict[str, np.ndarray]:
         if self._n > 0 and (not self.budgets or self.budgets[-1] != self._n):
+            if self.v95 is None:
+                self._refresh_online_var()
             self.budgets.append(self._n)
             self.cvar_estimates.append(self.current_cvar())
             self.rolling_vars.append(self._rolling_variance())

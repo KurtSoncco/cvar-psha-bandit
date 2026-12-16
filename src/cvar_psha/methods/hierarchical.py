@@ -43,13 +43,14 @@ class HierarchicalPolicy:
 
 def run_hierarchical(
     env: TreeLogicEnv,
-    v95: float,
+    v95: float | None,
     budget: int,
     learning_rate: float = 0.05,
     baseline_alpha: float = 0.1,
     eval_every: int = 200,
+    alpha: float = 0.95,
 ) -> MethodResult:
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
     policy = HierarchicalPolicy(env)
     baseline = EMABaseline(baseline_alpha)
     scaler = RewardScaler()
@@ -60,8 +61,10 @@ def run_hierarchical(
 
         _path, y, iw, traj = env.rollout_with_policy(action_fn)
         tracker.update(y, iw)
-        advantage = baseline.advantage(scaler.scale(path_tail_reward(y, iw, v95)))
-        policy.update(traj, advantage, learning_rate)
+        v_thr = tracker.current_threshold()
+        if np.isfinite(v_thr):
+            advantage = baseline.advantage(scaler.scale(path_tail_reward(y, iw, v_thr)))
+            policy.update(traj, advantage, learning_rate)
 
     return MethodResult(
         name="Hierarchical",

@@ -179,7 +179,7 @@ def _pinball_update(
 
 def run_qr_srm_ais(
     env: ContinuousEpistemicEnv,
-    v95: float,
+    v95: float | None,
     budget: int,
     batch_size: int = 300,
     smoothing: float = 0.5,
@@ -204,7 +204,7 @@ def run_qr_srm_ais(
     """
     if alpha is None:
         alpha = 0.05
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=1.0 - float(alpha))
     prior = env.prior
     mean = prior.mean.copy()
     cov = prior.cov.copy()

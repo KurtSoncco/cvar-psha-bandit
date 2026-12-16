@@ -65,42 +65,47 @@ def run_3node(cfg: dict, config_path: Path | None = None) -> dict:
         "CO-STC": [],
     }
 
+    alpha = float(gt.percentile)
+
     for rep in range(n_reps):
         rep_seed = seed + 1000 * (rep + 1)
         print(f"\nReplication {rep + 1}/{n_reps} (seed={rep_seed})")
 
         env = tree_env_from_config(cfg, np.random.default_rng(rep_seed))
-        method_runs["Naive MC"].append(run_tree_mc(env, gt.v95, budget, eval_every=eval_every))
+        method_runs["Naive MC"].append(run_tree_mc(env, None, budget, eval_every=eval_every, alpha=alpha))
 
         env = tree_env_from_config(cfg, np.random.default_rng(rep_seed + 10))
         method_runs["q* oracle"].append(
-            run_tree_oracle(env, gt.v95, budget, gt.q_star, name="q* oracle", eval_every=eval_every)
+            run_tree_oracle(env, gt.v95, budget, gt.q_star, name="q* oracle", eval_every=eval_every, alpha=alpha)
         )
 
         env = tree_env_from_config(cfg, np.random.default_rng(rep_seed + 11))
         method_runs["Disagg-IS oracle"].append(
             run_tree_oracle(
-                env, gt.v95, budget, gt.q_disagg, name="Disagg-IS oracle", eval_every=eval_every
+                env, gt.v95, budget, gt.q_disagg, name="Disagg-IS oracle", eval_every=eval_every, alpha=alpha
             )
         )
 
+        # Audit §6.6: adaptive methods track VaR online (no oracle gt.v95 passed).
         env = tree_env_from_config(cfg, np.random.default_rng(rep_seed + 1))
         method_runs["CEM-IS"].append(
             run_tree_cem(
                 env,
-                gt.v95,
+                None,
                 budget,
                 batch_size=int(cem_cfg.get("batch_size", 500)),
                 elite_frac=float(cem_cfg.get("elite_frac", 0.05)),
                 smoothing=float(cem_cfg.get("smoothing", 0.7)),
+                defensive_eps=float(cem_cfg.get("defensive_eps", 0.15)),
                 eval_every=eval_every,
+                alpha=alpha,
             )
         )
 
         env = tree_env_from_config(cfg, np.random.default_rng(rep_seed + 2))
         method_runs["Flat Exp3"].append(
             run_tree_exp3(
-                env, gt.v95, budget, gamma=float(exp3_cfg.get("gamma", 0.05)), eval_every=eval_every
+                env, None, budget, gamma=float(exp3_cfg.get("gamma", 0.05)), eval_every=eval_every, alpha=alpha
             )
         )
 
@@ -108,11 +113,12 @@ def run_3node(cfg: dict, config_path: Path | None = None) -> dict:
         method_runs["Flat REINFORCE"].append(
             run_tree_reinforce(
                 env,
-                gt.v95,
+                None,
                 budget,
                 learning_rate=float(rf_cfg.get("learning_rate", 0.05)),
                 baseline_alpha=float(rf_cfg.get("baseline_alpha", 0.1)),
                 eval_every=eval_every,
+                alpha=alpha,
             )
         )
 
@@ -120,11 +126,12 @@ def run_3node(cfg: dict, config_path: Path | None = None) -> dict:
         method_runs["Hierarchical"].append(
             run_hierarchical(
                 env,
-                gt.v95,
+                None,
                 budget,
                 learning_rate=float(hier_cfg.get("learning_rate", 0.05)),
                 baseline_alpha=float(hier_cfg.get("baseline_alpha", 0.1)),
                 eval_every=eval_every,
+                alpha=alpha,
             )
         )
 
@@ -132,7 +139,7 @@ def run_3node(cfg: dict, config_path: Path | None = None) -> dict:
         method_runs["CVaR-CPO"].append(
             run_cvar_cpo(
                 env,
-                gt.v95,
+                None,
                 budget,
                 learning_rate=float(cpo_cfg.get("learning_rate", 0.05)),
                 dual_lr=float(cpo_cfg.get("dual_lr", 0.05)),
@@ -140,7 +147,8 @@ def run_3node(cfg: dict, config_path: Path | None = None) -> dict:
                 cvar_tol=float(cpo_cfg.get("cvar_tol", 0.15)),
                 target_ema=float(cpo_cfg.get("target_ema", 0.05)),
                 eval_every=eval_every,
-                # No true_cvar: the method must not see the ground truth (audit V3).
+                alpha=alpha,
+                # No true_cvar or oracle v95: the method must not see ground truth (audit V3 / §6.6).
             )
         )
 
@@ -148,7 +156,7 @@ def run_3node(cfg: dict, config_path: Path | None = None) -> dict:
         method_runs["CO-STC"].append(
             run_tree_sto_assign(
                 env,
-                gt.v95,
+                None,
                 budget,
                 fan_size=int(sto_cfg.get("fan_size", 128)),
                 group_size=int(sto_cfg.get("group_size", 8)),
@@ -162,12 +170,12 @@ def run_3node(cfg: dict, config_path: Path | None = None) -> dict:
                 entropy_coef=float(sto_cfg.get("entropy_coef", 0.02)),
                 kl_stop=float(sto_cfg.get("kl_stop", 0.05)),
                 eval_every=eval_every,
+                alpha=alpha,
             )
         )
 
     # Audit L4 F4/F5: CVaR at a VaR estimated from each method's weighted
     # sample (Hong 2014), not the tail mean at the oracle gt.v95.
-    alpha = float(gt.percentile)
     for runs in method_runs.values():
         for r in runs:
             r.metrics = reestimate_at_level(r.metrics, alpha)

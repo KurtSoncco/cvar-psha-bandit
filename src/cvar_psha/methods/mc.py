@@ -15,41 +15,45 @@ from cvar_psha.env import LogicTreeEnv
 
 def run_mc(
     env: LogicTreeEnv,
-    v95: float,
+    v95: float | None,
     budget: int,
     eval_every: int = 200,
+    alpha: float = 0.95,
 ) -> MethodResult:
-    return _run_mc(BanditProblem(env), v95, budget, eval_every=eval_every)
+    return _run_mc(BanditProblem(env), v95, budget, eval_every=eval_every, alpha=alpha)
 
 
 def run_oracle(
     env: LogicTreeEnv,
-    v95: float,
+    v95: float | None,
     budget: int,
     q: np.ndarray,
     name: str = "q* oracle",
     eval_every: int = 200,
+    alpha: float = 0.95,
 ) -> MethodResult:
-    return _run_oracle(BanditProblem(env), v95, budget, q, name=name, eval_every=eval_every)
+    return _run_oracle(BanditProblem(env), v95, budget, q, name=name, eval_every=eval_every, alpha=alpha)
 
 
 def run_exp3(
     env: LogicTreeEnv,
-    v95: float,
+    v95: float | None,
     budget: int,
     gamma: float = 0.05,
     eval_every: int = 200,
+    alpha: float = 0.95,
 ) -> MethodResult:
-    return _run_exp3(BanditProblem(env), v95, budget, gamma=gamma, eval_every=eval_every)
+    return _run_exp3(BanditProblem(env), v95, budget, gamma=gamma, eval_every=eval_every, alpha=alpha)
 
 
 def run_reinforce(
     env: LogicTreeEnv,
-    v95: float,
+    v95: float | None,
     budget: int,
     learning_rate: float = 0.05,
     baseline_alpha: float = 0.1,
     eval_every: int = 200,
+    alpha: float = 0.95,
 ) -> MethodResult:
     return _run_reinforce(
         BanditProblem(env),
@@ -58,18 +62,21 @@ def run_reinforce(
         learning_rate=learning_rate,
         baseline_alpha=baseline_alpha,
         eval_every=eval_every,
+        alpha=alpha,
     )
 
 
 def run_cem(
     env: LogicTreeEnv,
-    v95: float,
+    v95: float | None,
     budget: int,
     batch_size: int = 500,
     elite_frac: float = 0.05,
     smoothing: float = 0.7,
     eval_every: int = 200,
     q_init: np.ndarray | None = None,
+    defensive_eps: float = 0.15,
+    alpha: float = 0.95,
 ) -> MethodResult:
     return _run_cem(
         BanditProblem(env),
@@ -80,4 +87,6 @@ def run_cem(
         smoothing=smoothing,
         eval_every=eval_every,
         q_init=q_init,
+        defensive_eps=defensive_eps,
+        alpha=alpha,
     )

@@ -61,6 +61,60 @@ def _gauss_hermite_normal(std: float, deg: int) -> tuple[np.ndarray, np.ndarray]
     return pts, weights
 
 
+def _exact_piecewise_mmax_quadrature(
+    mean: float,
+    std: float,
+    lo: float,
+    hi: float,
+    m_min: float,
+    m_step: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Exact piecewise quadrature over ``m_max`` aligned to discrete magnitude bin edges (audit L2 F17).
+
+    In ``ContinuousEpistemicEnv``, the magnitude grid ``mags <= m_max + 1e-9`` is a step
+    function of ``m_max`` that jumps at ``m_min + k * m_step`` and is identically constant
+    inside each open interval ``[a_j, b_j)``.  Integrating with a single Gauss-Legendre rule
+    mis-weights the rarest magnitude bins (e.g., M7.0 mass 0.124 instead of exact 0.207).
+    Splitting ``[lo, hi]`` at every bin edge and assigning each sub-interval its exact
+    analytical truncated-normal probability mass and conditional mean makes integration of
+    all piecewise-constant conditional hazard/tail functions exact to machine precision.
+    """
+    a_tot = (lo - mean) / std
+    b_tot = (hi - mean) / std
+    # Collect all magnitude grid jump points strictly inside (lo, hi)
+    k_start = int(np.floor((lo - m_min) / m_step))
+    k_end = int(np.ceil((hi - m_min) / m_step)) + 1
+    raw_edges = [m_min + k * m_step for k in range(k_start, k_end)]
+    inner = sorted(e for e in raw_edges if lo + 1e-9 < e < hi - 1e-9)
+    edges = [lo] + inner + [hi]
+
+    pts: list[float] = []
+    weights: list[float] = []
+    cdf_lo = float(stats.norm.cdf(a_tot))
+    cdf_hi = float(stats.norm.cdf(b_tot))
+    z_tot = max(cdf_hi - cdf_lo, 1e-300)
+
+    for e0, e1 in zip(edges[:-1], edges[1:]):
+        if e1 <= e0 + 1e-12:
+            continue
+        za = (e0 - mean) / std
+        zb = (e1 - mean) / std
+        mass = float(stats.norm.cdf(zb) - stats.norm.cdf(za)) / z_tot
+        if mass <= 1e-15:
+            continue
+        # Conditional mean E[X | e0 <= X < e1] strictly inside (e0, e1)
+        denom = max(float(stats.norm.cdf(zb) - stats.norm.cdf(za)), 1e-300)
+        cond_mean = mean + std * (float(stats.norm.pdf(za) - stats.norm.pdf(zb)) / denom)
+        # Keep strictly inside [e0 + eps, e1 - eps] so discrete bin inclusion matches open [e0, e1)
+        cond_mean = float(np.clip(cond_mean, e0 + 1e-7 * (e1 - e0), e1 - 1e-7 * (e1 - e0)))
+        pts.append(cond_mean)
+        weights.append(mass)
+
+    w_arr = np.asarray(weights, dtype=float)
+    w_arr = w_arr / w_arr.sum()
+    return np.asarray(pts, dtype=float), w_arr
+
+
 def quadrature_grid(
     spec: ContinuousEpistemicSpec,
     deg_trunc: int = 8,
@@ -68,13 +122,15 @@ def quadrature_grid(
 ) -> tuple[np.ndarray, np.ndarray]:
     """Product quadrature for the four-dimensional epistemic prior.
 
+    Uses Gauss-Legendre on smooth ``b``, exact piecewise-aligned analytical bin integration
+    on discontinuous ``m_max`` (audit L2 F17), and Gauss-Hermite on ``(dmu, dsigma)``.
     Returns (nodes (N, 4), weights (N,)) summing to 1.
     """
     b_pts, b_w = _gauss_legendre_truncated_normal(
         spec.b_mean, spec.b_std, spec.b_lo, spec.b_hi, deg_trunc
     )
-    m_pts, m_w = _gauss_legendre_truncated_normal(
-        spec.mmax_mean, spec.mmax_std, spec.mmax_lo, spec.mmax_hi, deg_trunc
+    m_pts, m_w = _exact_piecewise_mmax_quadrature(
+        spec.mmax_mean, spec.mmax_std, spec.mmax_lo, spec.mmax_hi, spec.m_min, spec.m_step
     )
     dmu_pts, dmu_w = _gauss_hermite_normal(spec.dmu_std, deg_normal)
     ds_pts, ds_w = _gauss_hermite_normal(spec.dsigma_std, deg_normal)

@@ -72,26 +72,37 @@ def sdof_max_ductility(
     fy = eta * G
     uy = fy / k0
 
-    N = accel.shape[0]
+    # Audit L3 F3: explicit central-difference stability requires dt / T1 < 1 / pi (~0.318).
+    # Automatically sub-step whenever dt > T1 / 12 so short-period oscillators (e.g. T1 = 0.04 s
+    # at dt = 0.02 s) never diverge into spurious NaN "collapses".
+    dt_max_stable = max(T1 / 12.0, 1e-5)
+    n_sub = max(1, int(np.ceil(dt / dt_max_stable)))
+    dt_s = dt / n_sub
+
+    N, n_steps = accel.shape
     u_prev = np.zeros(N)
     u = np.zeros(N)
     fh = np.zeros(N)
     fh_cap = (1 - alpha) * fy
-    a1 = 1 / dt**2 + c / (2 * dt)
-    a2 = 2 / dt**2
-    a3 = 1 / dt**2 - c / (2 * dt)
+    a1 = 1 / dt_s**2 + c / (2 * dt_s)
+    a2 = 2 / dt_s**2
+    a3 = 1 / dt_s**2 - c / (2 * dt_s)
     umax = np.zeros(N)
     dead = np.zeros(N, dtype=bool)
 
-    for i in range(accel.shape[1]):
-        fs = k0 * u if elastic else alpha * k0 * u + fh
-        un = (-accel[:, i] - fs + a2 * u - a3 * u_prev) / a1
-        if not elastic:
-            fh = np.clip(fh + (1 - alpha) * k0 * (un - u), -fh_cap, fh_cap)
-        u_prev, u = u, np.where(dead, u, un)
-        umax = np.maximum(umax, np.abs(u))
-        dead |= ~np.isfinite(umax) | (umax > mu_coll * uy)
-        umax = np.where(dead, mu_coll * uy * 1.001, umax)
+    for i in range(n_steps):
+        ag_prev = accel[:, i - 1] if i > 0 else accel[:, 0]
+        ag_curr = accel[:, i]
+        for s in range(n_sub):
+            ag = ag_prev + ((s + 1) / n_sub) * (ag_curr - ag_prev) if n_sub > 1 else ag_curr
+            fs = k0 * u if elastic else alpha * k0 * u + fh
+            un = (-ag - fs + a2 * u - a3 * u_prev) / a1
+            if not elastic:
+                fh = np.clip(fh + (1 - alpha) * k0 * (un - u), -fh_cap, fh_cap)
+            u_prev, u = u, np.where(dead, u, un)
+            umax = np.maximum(umax, np.abs(u))
+            dead |= ~np.isfinite(umax) | (umax > mu_coll * uy)
+            umax = np.where(dead, mu_coll * uy * 1.001, umax)
 
     return umax / uy
 

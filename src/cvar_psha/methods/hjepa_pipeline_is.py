@@ -212,11 +212,14 @@ def run_crude_mc_pipeline(
     eps = rng.standard_normal(N)
     z_gm = rng.standard_normal((N, k_gm))
 
-    spec = l2_gen.generate_spectra(scen["mag"], r_hyp, eps, z_gm, epistemic_ln_scale=0.0)
+    spec = l2_gen.generate_spectra(
+        scen["mag"], r_hyp, eps, z_gm, epistemic_ln_scale=0.0, hypo_depth_km=scen["depth_km"]
+    )
     sa_g = spec["sa_g"] * np.exp(theta_ep)[:, None]
 
     res_hf = l3_eval.evaluate(
-        sa_g, theta_a, fidelity=cfg.high_fidelity_level, l2_gen=l2_gen, z_gm=z_gm, frame_graph=frame_graph
+        sa_g, theta_a, fidelity=cfg.high_fidelity_level, l2_gen=l2_gen, z_gm=z_gm,
+        frame_graph=frame_graph, mag=scen["mag"], r_hyp_km=r_hyp,
     )
     cost = N * l3_eval.FIDELITY_COST_UNITS[cfg.high_fidelity_level]
 
@@ -274,10 +277,13 @@ def run_disagg_is_pipeline(
     z_gm = rng.standard_normal((N, k_gm))
     iw_total = scen["iw_scenario"] * iw_eps
 
-    spec = l2_gen.generate_spectra(scen["mag"], r_hyp, eps, z_gm, epistemic_ln_scale=0.0)
+    spec = l2_gen.generate_spectra(
+        scen["mag"], r_hyp, eps, z_gm, epistemic_ln_scale=0.0, hypo_depth_km=scen["depth_km"]
+    )
     sa_g = spec["sa_g"] * np.exp(theta_ep)[:, None]
     res_hf = l3_eval.evaluate(
-        sa_g, theta_a, fidelity=cfg.high_fidelity_level, l2_gen=l2_gen, z_gm=z_gm, frame_graph=frame_graph
+        sa_g, theta_a, fidelity=cfg.high_fidelity_level, l2_gen=l2_gen, z_gm=z_gm,
+        frame_graph=frame_graph, mag=scen["mag"], r_hyp_km=r_hyp,
     )
     cost = N * l3_eval.FIDELITY_COST_UNITS[cfg.high_fidelity_level]
 
@@ -436,14 +442,17 @@ def run_hjepa_mfis_pipeline(
             pool_rhyp.append(r_hyp)
             pool_z_joint.append(z_joint)
 
-        # Generate spectra
-        spec = l2_gen.generate_spectra(scen["mag"], r_hyp, eps, z_gm, epistemic_ln_scale=0.0)
+        # Generate spectra (passing hypocentral depth for BSSA14 R_JB conversion)
+        spec = l2_gen.generate_spectra(
+            scen["mag"], r_hyp, eps, z_gm, epistemic_ln_scale=0.0, hypo_depth_km=scen["depth_km"]
+        )
         sa_g = spec["sa_g"] * np.exp(theta_ep)[:, None]
 
         # --- Level 3: Active Multi-Fidelity Gatekeeper (LF Surrogate or SeisGNO Tier-A+B+C) ---
         if use_seisgno:
             res_lf = l3_eval.evaluate(
-                sa_g, theta_a, fidelity=3, l2_gen=l2_gen, z_gm=z_gm, frame_graph=frame_graph
+                sa_g, theta_a, fidelity=3, l2_gen=l2_gen, z_gm=z_gm,
+                frame_graph=frame_graph, mag=scen["mag"], r_hyp_km=r_hyp,
             )
             sg_fb = res_lf["seisgno_fallback"]
             sg_qb = res_lf["seisgno_q_bound"]
@@ -490,6 +499,8 @@ def run_hjepa_mfis_pipeline(
                     l2_gen=l2_gen,
                     z_gm=z_gm[idx_hf],
                     frame_graph=frame_graph,
+                    mag=scen["mag"][idx_hf],
+                    r_hyp_km=r_hyp[idx_hf],
                 )
                 y_hf[idx_hf] = res_sub["loss"]
                 coll_hf[idx_hf] = res_sub["collapsed"]

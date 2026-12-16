@@ -18,32 +18,35 @@ from cvar_psha.spatial_env import MANAGER_DEPTHS, SpatialPortfolioEnv
 
 def run_spatial_mc(
     env: SpatialPortfolioEnv,
-    v95: float,
+    v95: float | None,
     budget: int,
     eval_every: int = 500,
+    alpha: float = 0.95,
 ) -> MethodResult:
-    return _run_mc(FlatPathProblem(env), v95, budget, eval_every=eval_every)
+    return _run_mc(FlatPathProblem(env), v95, budget, eval_every=eval_every, alpha=alpha)
 
 
 def run_spatial_qstar(
     env: SpatialPortfolioEnv,
-    v95: float,
+    v95: float | None,
     budget: int,
     q_star: np.ndarray,
     eval_every: int = 500,
+    alpha: float = 0.95,
 ) -> MethodResult:
     return _run_oracle(
-        FlatPathProblem(env), v95, budget, q_star, name="q* oracle", eval_every=eval_every
+        FlatPathProblem(env), v95, budget, q_star, name="q* oracle", eval_every=eval_every, alpha=alpha
     )
 
 
 def run_spatial_flat_reinforce(
     env: SpatialPortfolioEnv,
-    v95: float,
+    v95: float | None,
     budget: int,
     learning_rate: float = 0.03,
     baseline_alpha: float = 0.1,
     eval_every: int = 500,
+    alpha: float = 0.95,
 ) -> MethodResult:
     return _run_reinforce(
         FlatPathProblem(env),
@@ -54,12 +57,13 @@ def run_spatial_flat_reinforce(
         eval_every=eval_every,
         q_init="prior",
         name="Flat REINFORCE",
+        alpha=alpha,
     )
 
 
 def run_spatial_cvar_cpo(
     env: SpatialPortfolioEnv,
-    v95: float,
+    v95: float | None,
     budget: int,
     learning_rate: float = 0.03,
     dual_lr: float = 0.05,
@@ -69,6 +73,7 @@ def run_spatial_cvar_cpo(
     target_ema: float = 0.05,
     eval_every: int = 500,
     true_cvar: float | None = None,
+    alpha: float = 0.95,
 ) -> MethodResult:
     return _run_cvar_cpo(
         FlatPathProblem(env),
@@ -82,6 +87,7 @@ def run_spatial_cvar_cpo(
         target_ema=target_ema,
         eval_every=eval_every,
         true_cvar=true_cvar,
+        alpha=alpha,
     )
 
 
@@ -156,7 +162,7 @@ def _gae_advantages(
 
 def run_spatial_hierarchical(
     env: SpatialPortfolioEnv,
-    v95: float,
+    v95: float | None,
     budget: int,
     learning_rate: float = 0.05,
     baseline_alpha: float = 0.1,
@@ -174,9 +180,10 @@ def run_spatial_hierarchical(
     soft_mix_end: float = 0.0,
     prior_mix: float = 0.0,
     q_star: np.ndarray | None = None,
+    alpha: float = 0.95,
 ) -> MethodResult:
     """Hierarchical with per-depth baselines, mild temp/entropy, two-timescale LRs, GAE."""
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
     policy = ManagerWorkerPolicy(env)
     depth_baselines = np.zeros(env.depth, dtype=float)
     global_baseline = 0.0
@@ -201,7 +208,10 @@ def run_spatial_hierarchical(
         _path, L, iw, traj, _pga = env.rollout_with_policy(action_fn)
         tracker.update(L, iw)
 
-        hard_r = path_tail_reward(L, iw, v95)
+        v_thr = tracker.current_threshold()
+        if not np.isfinite(v_thr):
+            continue
+        hard_r = path_tail_reward(L, iw, v_thr)
         r_max = max(r_max, abs(hard_r), 1e-8)
         r_scaled = hard_r / r_max
 

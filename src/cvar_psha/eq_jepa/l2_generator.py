@@ -84,17 +84,18 @@ def afshari_stewart_duration_s(
     r_hyp_km: np.ndarray | float,
     vs30: float = 760.0,
 ) -> np.ndarray:
-    """Afshari & Stewart (2016)-style significant duration D_{5-95}(M, R, Vs30) in seconds (A12).
+    """Empirical active-crustal significant duration D_{5-95}(M, R, Vs30) in seconds (A12).
 
-    Captures source-duration scaling (10^(0.5*M) corner scaling), path spreading, and
-    soft-soil prolongation so M7.5+ events generate realistically longer strong-motion
-    envelopes than M5.0 events (critical for cumulative hysteretic collapse).
+    Empirical source + path + site scaling approximating Afshari & Stewart (2016) /
+    Kempton & Stewart (2006) trends (~2 s at M5, ~7-10 s at M6.5, ~20-26 s at M7.5,
+    plus path spreading and soft-soil prolongation). Note (audit L2 F4): this is a
+    compact 3-term parametric approximation, not the exact 19-coefficient AS16 table.
     """
     m = np.atleast_1d(np.asarray(mag, dtype=np.float64))
     r = np.atleast_1d(np.asarray(r_hyp_km, dtype=np.float64))
-    # Source duration (s): ~1.8s at M5, ~6.5s at M6.5, ~18s at M7.5
-    d_src = np.exp(1.12 * (m - 5.5) + 1.05)
-    # Path duration (s): ~0.075 s/km at moderate distance
+    # Brune corner-frequency source scaling ~ 10^(0.5*M) => ln(10)*0.5 = 1.1513
+    d_src = np.exp(1.1513 * (m - 5.5) + 1.02)
+    # Path duration (s): ~0.075 s/km at near-to-moderate distance, flattening beyond 80 km
     d_path = 0.075 * np.minimum(r, 80.0) + 0.035 * np.maximum(r - 80.0, 0.0)
     # Site amplification factor for softer soils (Vs30 < 760 m/s)
     f_site = np.exp(-0.28 * math.log(max(vs30, 150.0) / 760.0))
@@ -309,8 +310,15 @@ class LatentL2Generator:
         T1: float,
         rng: np.random.Generator,
         eps_inter_delta: np.ndarray | float = 0.0,
+        vs30_clustered: bool = False,
     ) -> dict[str, np.ndarray]:
-        """Multi-site spatially correlated Sa(T1) generator (Roadmap v2 §5 Gate E1b)."""
+        """Multi-site spatially correlated Sa(T1) generator using Jayaram & Baker (2009) (audit §6.6).
+
+        Combines BSSA14 between-event residuals ``tau(T1) * eta`` with Jayaram & Baker (2009)
+        Eqs. 17-20 exponentially correlated within-event residuals ``rho(h) = exp(-3 h / b(T1))``.
+        """
+        from cvar_psha.spatial_env import jayaram_baker_2009_range_km, jayaram_baker_2009_rho
+
         n_ev = len(mag)
         n_sites = site_coords_latlon.shape[0]
         # Pairwise inter-site distance matrix (km)
@@ -319,7 +327,8 @@ class LatentL2Generator:
         _, dist_mat = hypocentral_distance_km(
             lat_s[:, None], lon_s[:, None], lat_s[None, :], lon_s[None, :], 0.0
         )
-        C_within = self.cfg.spatial_rho0 * np.exp(-dist_mat / self.cfg.spatial_range_km)
+        jb_range_km = jayaram_baker_2009_range_km(float(T1), vs30_clustered=vs30_clustered)
+        C_within = jayaram_baker_2009_rho(dist_mat, jb_range_km)
         np.fill_diagonal(C_within, 1.0)
         L_within = np.linalg.cholesky(C_within + 1e-8 * np.eye(n_sites))
 
@@ -338,7 +347,7 @@ class LatentL2Generator:
             ln_sa = mu[0] + tau[0] * eta_std + phi[0] * phi_std[:, s_idx]
             sa_sites[:, s_idx] = np.exp(np.clip(ln_sa, -12.0, 4.0))
 
-        return {"sa_sites_g": sa_sites, "iw_inter": iw_inter, "eta_std": eta_std}
+        return {"sa_sites_g": sa_sites, "iw_inter": iw_inter, "eta_std": eta_std, "jb_range_km": jb_range_km}
 
     def _batch_response_spectra_fft(self, accel: np.ndarray, periods: np.ndarray, zeta: float = 0.05) -> np.ndarray:
         """Fast vectorized 5%-damped SDOF pseudo-spectral acceleration ``PSA(T)`` in g via FFT (A11).
@@ -366,6 +375,34 @@ class LatentL2Generator:
             sa_out[:, p_idx] = np.max(np.abs(resp), axis=1) / 9.81
         return np.maximum(sa_out, 1e-8)
 
+    def _make_time_grid(self, mag: np.ndarray | None, r_hyp_km: np.ndarray | None, duration_s_override: float | None = None) -> tuple[np.ndarray, np.ndarray | None]:
+        """Build dynamic record time grid long enough that M>=7 envelopes never clip before peak (audit L2 F3)."""
+        d595 = None
+        if mag is not None and r_hyp_km is not None:
+            d595 = afshari_stewart_duration_s(mag, r_hyp_km, vs30=self.cfg.vs30)
+            dur_req = min(60.0, max(self.cfg.waveform_duration_s, 1.8 * float(np.max(d595)) + 6.0))
+        else:
+            dur_req = self.cfg.waveform_duration_s
+        if duration_s_override is not None:
+            dur_req = max(dur_req, float(duration_s_override))
+        n_steps = int(round(dur_req / self.cfg.waveform_dt))
+        if n_steps == len(self._t_grid):
+            return self._t_grid, d595
+        return np.arange(n_steps, dtype=np.float64) * self.cfg.waveform_dt, d595
+
+    def _interp_target_sa_t1(self, sa_g: np.ndarray, T1: float) -> np.ndarray:
+        """Log-log interpolate target Sa(T1) from self.periods without nearest-bin snapping (audit L2 F7)."""
+        lp = np.log(self.periods)
+        lt = math.log(max(float(T1), 1e-4))
+        ln_sa = np.log(np.maximum(sa_g, 1e-8))
+        if lt <= lp[0]:
+            return np.exp(ln_sa[:, 0])
+        if lt >= lp[-1]:
+            return np.exp(ln_sa[:, -1])
+        j = int(np.clip(np.searchsorted(lp, lt) - 1, 0, len(lp) - 2))
+        frac = (lt - lp[j]) / max(lp[j + 1] - lp[j], 1e-12)
+        return np.exp((1.0 - frac) * ln_sa[:, j] + frac * ln_sa[:, j + 1])
+
     def synthesize_waveforms(
         self,
         sa_g: np.ndarray,
@@ -376,22 +413,31 @@ class LatentL2Generator:
         mag: np.ndarray | None = None,
         r_hyp_km: np.ndarray | None = None,
         band_calibrate: bool = True,
+        stochastic_phases: bool = True,
+        duration_s_override: float | None = None,
     ) -> tuple[np.ndarray, float]:
-        """Synthesize SOTA non-stationary wavelet-packet spectrum-compatible accelerograms (m/s^2).
+        """Synthesize non-stationary wavelet-packet spectrum-compatible accelerograms (m/s^2).
 
-        Includes A11 (PSA transfer function), A12 (optional Afshari-Stewart M/R duration scaling),
-        and A14 (broadband [0.2*T1, 2.0*T1] log-spectral calibration preserving broadband match).
+        Audit L2 F2/F3/F6/F7:
+          - Dynamic record duration whenever ``(mag, r_hyp_km)`` are provided so M>=7 envelopes
+            are never truncated at 10 s before their peak.
+          - Independent stochastic random phases ``Uniform(0, 2pi)`` when ``stochastic_phases=True``
+            so record-to-record phase variability is genuinely represented independently of ``z_gm``.
+          - Exact log-interpolated ``Sa(T1)`` hazard-consistency calibration after broadband matching.
         """
         N = sa_g.shape[0]
+        t_grid, d595_all = self._make_time_grid(mag, r_hyp_km, duration_s_override=duration_s_override)
+        dur_full = len(t_grid) * self.cfg.waveform_dt
         if N > chunk_size:
-            out = np.empty((N, len(self._t_grid)), dtype=np.float64)
+            out = np.empty((N, len(t_grid)), dtype=np.float64)
             for s in range(0, N, chunk_size):
                 e = min(N, s + chunk_size)
                 m_s = None if mag is None else mag[s:e]
                 r_s = None if r_hyp_km is None else r_hyp_km[s:e]
                 out[s:e], _ = self.synthesize_waveforms(
-                    sa_g[s:e], T1, z_gm[s:e], seed_offset=seed_offset, chunk_size=chunk_size,
+                    sa_g[s:e], T1, z_gm[s:e], seed_offset=seed_offset + s, chunk_size=chunk_size,
                     mag=m_s, r_hyp_km=r_s, band_calibrate=band_calibrate,
+                    stochastic_phases=stochastic_phases, duration_s_override=dur_full,
                 )
             return out, self.cfg.waveform_dt
         freqs = self._synth_freqs
@@ -400,23 +446,27 @@ class LatentL2Generator:
         lf = np.log(periods_f)
         sa_interp = np.exp(np.array([np.interp(lf, lp, np.log(np.maximum(row, 1e-8))) for row in sa_g]))  # (N, Nf)
 
-        # Deterministic smooth phases + latent duration/envelope modulation from z_gm
-        k = z_gm.shape[1]
-        idx_f = np.arange(len(freqs), dtype=np.float64)[None, :]
-        phase = (
-            1.73 * idx_f
-            + seed_offset * 0.618
-            + np.sum(z_gm[:, :, None] * np.sin((np.arange(1, k + 1)[:, None] * 0.91) * (idx_f + 1.0)), axis=1)
-        )  # (N, Nf)
+        # Audit L2 F6: independent stochastic Uniform(0, 2pi) phases decoupled from z_gm
+        if stochastic_phases:
+            rng_ph = np.random.default_rng(int(seed_offset) + 104729)
+            phase = rng_ph.uniform(0.0, 2.0 * math.pi, size=(N, len(freqs)))
+        else:
+            k = z_gm.shape[1]
+            idx_f = np.arange(len(freqs), dtype=np.float64)[None, :]
+            phase = (
+                1.73 * idx_f
+                + seed_offset * 0.618
+                + np.sum(z_gm[:, :, None] * np.sin((np.arange(1, k + 1)[:, None] * 0.91) * (idx_f + 1.0)), axis=1)
+            )  # (N, Nf)
 
-        wt = 2.0 * math.pi * freqs[:, None] * self._t_grid[None, :]  # (Nf, Nt)
-        # A12: Magnitude/distance-dependent significant duration envelope scaling when (mag, r_hyp) provided
-        if mag is not None and r_hyp_km is not None:
-            d595 = afshari_stewart_duration_s(mag, r_hyp_km, vs30=self.cfg.vs30)  # (N,)
-            # Reference duration of base envelope is ~6.0 s; scale decay rate inversely with D5-95
-            dur_scale = np.clip(6.0 / d595, 0.25, 2.2)[:, None, None]             # (N, 1, 1)
+        wt = 2.0 * math.pi * freqs[:, None] * t_grid[None, :]  # (Nf, Nt)
+        # A12 + L2 F3: Magnitude/distance-dependent significant duration envelope scaling on dynamic t_grid
+        if d595_all is not None:
+            d595 = d595_all  # (N,)
+            # Reference duration of base envelope is ~6.0 s; scale time axis proportionally to D5-95
+            dur_scale = np.clip(6.0 / d595, 0.13, 2.5)[:, None, None]             # (N, 1, 1)
             f_norm = np.clip(np.log(freqs / 0.20) / math.log(22.0 / 0.20), 0.0, 1.0)[None, :, None]
-            t_rel = np.maximum(self._t_grid[None, None, :] - (0.65 - 0.25 * f_norm), 0.0)
+            t_rel = np.maximum(t_grid[None, None, :] - (0.65 - 0.25 * f_norm), 0.0)
             decay_f = (0.42 + 0.36 * f_norm) * dur_scale
             env_b = ((t_rel / (2.2 / dur_scale)) ** (1.6 + 0.3 * f_norm)) * np.exp(-decay_f * t_rel)
             env_b = env_b / np.maximum(env_b.max(axis=2, keepdims=True), 1e-8)    # (N, Nf, Nt)
@@ -436,8 +486,16 @@ class LatentL2Generator:
                     - np.einsum("bf,bft,ft->bt", amps * np.sin(phase), env_b, sin_wt)
                 ) * 9.81
         else:
-            cos_basis = np.cos(wt) * self._envelope_tf  # (Nf, Nt)
-            sin_basis = np.sin(wt) * self._envelope_tf  # (Nf, Nt)
+            if len(t_grid) == len(self._t_grid):
+                env_tf = self._envelope_tf
+            else:
+                f_norm = np.clip(np.log(freqs / 0.20) / math.log(22.0 / 0.20), 0.0, 1.0)[:, None]
+                t_rel = np.maximum(t_grid[None, :] - (0.65 - 0.25 * f_norm), 0.0)
+                decay_f = 0.42 + 0.36 * f_norm
+                env_tf = ((t_rel / 2.2) ** (1.6 + 0.3 * f_norm)) * np.exp(-decay_f * t_rel)
+                env_tf = env_tf / np.maximum(env_tf.max(axis=1, keepdims=True), 1e-8)
+            cos_basis = np.cos(wt) * env_tf  # (Nf, Nt)
+            sin_basis = np.sin(wt) * env_tf  # (Nf, Nt)
             amps = sa_interp / np.sqrt(freqs[None, :] * 3.2)
             accel = ((amps * np.cos(phase)) @ cos_basis - (amps * np.sin(phase)) @ sin_basis) * 9.81
             for _ in range(3):
@@ -446,18 +504,20 @@ class LatentL2Generator:
                 amps = amps * (ratio ** 0.85)
                 accel = ((amps * np.cos(phase)) @ cos_basis - (amps * np.sin(phase)) @ sin_basis) * 9.81
 
-        # A14: Broadband [0.2*T1, 2.0*T1] geometric-mean log-spectral calibration (preserves broadband match!)
+        # Audit L2 F7: enforce exact hazard consistency at T1 (log-interpolated) after broadband matching!
+        target_sa_t1 = self._interp_target_sa_t1(sa_g, T1)
         if band_calibrate:
             band_mask = (periods_f >= max(0.05, 0.2 * T1)) & (periods_f <= min(4.0, 2.0 * T1))
             if not np.any(band_mask):
                 band_mask = np.ones(len(periods_f), dtype=bool)
             sa_real_b = self._batch_response_spectra_fft(accel, periods_f[band_mask], zeta=0.05)
             log_ratio = np.mean(np.log(np.maximum(sa_interp[:, band_mask], 1e-8) / sa_real_b), axis=1)
-            scale = np.exp(np.clip(log_ratio, -0.5, 0.5))
-            return accel * scale[:, None], self.cfg.waveform_dt
+            accel = accel * np.exp(np.clip(log_ratio, -0.5, 0.5))[:, None]
+            # Final anchor rescaling at exact T1 so realized PSA(T1) reproduces hazard-sampled Sa(T1)
+            sa_t1_real = self._batch_response_spectra_fft(accel, np.array([max(float(T1), 0.04)]), zeta=0.05)[:, 0]
+            scale_t1 = np.clip(target_sa_t1 / np.maximum(sa_t1_real, 1e-8), 0.5, 2.0)
+            return accel * scale_t1[:, None], self.cfg.waveform_dt
 
-        j_t1 = int(np.argmin(np.abs(self.periods - T1)))
-        target_sa_t1 = sa_g[:, j_t1]
         from cvar_psha.eq_jepa.sdof import sdof_max_ductility
         sa_realized = sdof_max_ductility(
             accel, alpha=1.0, T1=T1, zeta=0.05, eta=1.0, dt=self.cfg.waveform_dt, elastic=True, mu_coll=1e6
@@ -615,18 +675,27 @@ class NeuralL2Generator(LatentL2Generator):
         mag: np.ndarray | None = None,
         r_hyp_km: np.ndarray | None = None,
         band_calibrate: bool = True,
+        stochastic_phases: bool = True,
+        duration_s_override: float | None = None,
     ) -> tuple[np.ndarray, float]:
-        """Synthesize neural-decoded, wavelet-packet spectrum-compatible accelerograms (m/s^2)."""
+        """Synthesize neural-decoded, wavelet-packet spectrum-compatible accelerograms (m/s^2).
+
+        Audit L2 F2/F3/F6/F7: wires ``(mag, r_hyp_km)`` duration scaling onto a dynamic time
+        grid, uses independent stochastic phases, and enforces exact log-interpolated ``Sa(T1)``.
+        """
         N = sa_g.shape[0]
+        t_grid, d595_all = self._make_time_grid(mag, r_hyp_km, duration_s_override=duration_s_override)
+        dur_full = len(t_grid) * self.cfg.waveform_dt
         if N > chunk_size:
-            out = np.empty((N, len(self._t_grid)), dtype=np.float64)
+            out = np.empty((N, len(t_grid)), dtype=np.float64)
             for s in range(0, N, chunk_size):
                 e = min(N, s + chunk_size)
                 m_s = None if mag is None else mag[s:e]
                 r_s = None if r_hyp_km is None else r_hyp_km[s:e]
                 out[s:e], _ = self.synthesize_waveforms(
-                    sa_g[s:e], T1, z_gm[s:e], seed_offset=seed_offset, chunk_size=chunk_size,
+                    sa_g[s:e], T1, z_gm[s:e], seed_offset=seed_offset + s, chunk_size=chunk_size,
                     mag=m_s, r_hyp_km=r_s, band_calibrate=band_calibrate,
+                    stochastic_phases=stochastic_phases, duration_s_override=dur_full,
                 )
             return out, self.cfg.waveform_dt
 
@@ -645,18 +714,35 @@ class NeuralL2Generator(LatentL2Generator):
         onset_np = onset_shift.numpy().astype(np.float64)
         decay_np = decay_scale.numpy().astype(np.float64)
 
-        k = z_gm.shape[1]
-        idx_f = np.arange(len(freqs), dtype=np.float64)[None, :]
-        phase = (
-            1.73 * idx_f
-            + seed_offset * 0.618
-            + np.sum(z_gm[:, :, None] * np.sin((np.arange(1, k + 1)[:, None] * 0.91) * (idx_f + 1.0)), axis=1)
-        )
+        if stochastic_phases:
+            rng_ph = np.random.default_rng(int(seed_offset) + 104729)
+            phase = rng_ph.uniform(0.0, 2.0 * math.pi, size=(N, len(freqs)))
+        else:
+            k = z_gm.shape[1]
+            idx_f = np.arange(len(freqs), dtype=np.float64)[None, :]
+            phase = (
+                1.73 * idx_f
+                + seed_offset * 0.618
+                + np.sum(z_gm[:, :, None] * np.sin((np.arange(1, k + 1)[:, None] * 0.91) * (idx_f + 1.0)), axis=1)
+            )
 
         f_norm = np.clip(np.log(freqs / 0.20) / math.log(22.0 / 0.20), 0.0, 1.0)[None, :, None]
-        t_rel = np.maximum(self._t_grid[None, None, :] - (0.65 - 0.25 * f_norm + onset_np[:, None, None]), 0.0)
-        env_b = self._envelope_tf[None, :, :] * np.exp(-(decay_np[:, None, None] - 1.0) * 0.25 * t_rel)
-        wt = 2.0 * math.pi * freqs[:, None] * self._t_grid[None, :]
+        t_rel = np.maximum(t_grid[None, None, :] - (0.65 - 0.25 * f_norm + onset_np[:, None, None]), 0.0)
+        if d595_all is not None:
+            dur_scale = np.clip(6.0 / d595_all, 0.13, 2.5)[:, None, None]
+            decay_f = (0.42 + 0.36 * f_norm) * dur_scale * decay_np[:, None, None]
+            env_b = ((t_rel / (2.2 / dur_scale)) ** (1.6 + 0.3 * f_norm)) * np.exp(-decay_f * t_rel)
+            env_b = env_b / np.maximum(env_b.max(axis=2, keepdims=True), 1e-8)
+        else:
+            if len(t_grid) == len(self._t_grid):
+                base_env = self._envelope_tf[None, :, :]
+            else:
+                decay_base = 0.42 + 0.36 * f_norm
+                base_env = ((t_rel / 2.2) ** (1.6 + 0.3 * f_norm)) * np.exp(-decay_base * t_rel)
+                base_env = base_env / np.maximum(base_env.max(axis=2, keepdims=True), 1e-8)
+            env_b = base_env * np.exp(-(decay_np[:, None, None] - 1.0) * 0.25 * t_rel)
+
+        wt = 2.0 * math.pi * freqs[:, None] * t_grid[None, :]
         cos_wt = np.cos(wt)
         sin_wt = np.sin(wt)
 
@@ -666,7 +752,7 @@ class NeuralL2Generator(LatentL2Generator):
             - np.einsum("bf,bft,ft->bt", amps * np.sin(phase), env_b, sin_wt)
         ) * 9.81
 
-        # 3-step broadband spectral-matching refinement + A14 broadband calibration
+        # 3-step broadband spectral-matching refinement
         for _ in range(3):
             sa_real_f = self._batch_response_spectra_fft(accel, periods_f, zeta=0.05)
             ratio = np.clip(sa_interp / sa_real_f, 0.35, 2.85)
@@ -676,17 +762,18 @@ class NeuralL2Generator(LatentL2Generator):
                 - np.einsum("bf,bft,ft->bt", amps * np.sin(phase), env_b, sin_wt)
             ) * 9.81
 
+        target_sa_t1 = self._interp_target_sa_t1(sa_g, T1)
         if band_calibrate:
             band_mask = (periods_f >= max(0.05, 0.2 * T1)) & (periods_f <= min(4.0, 2.0 * T1))
             if not np.any(band_mask):
                 band_mask = np.ones(len(periods_f), dtype=bool)
             sa_real_b = self._batch_response_spectra_fft(accel, periods_f[band_mask], zeta=0.05)
             log_ratio = np.mean(np.log(np.maximum(sa_interp[:, band_mask], 1e-8) / sa_real_b), axis=1)
-            scale = np.exp(np.clip(log_ratio, -0.5, 0.5))
-            return accel * scale[:, None], self.cfg.waveform_dt
+            accel = accel * np.exp(np.clip(log_ratio, -0.5, 0.5))[:, None]
+            sa_t1_real = self._batch_response_spectra_fft(accel, np.array([max(float(T1), 0.04)]), zeta=0.05)[:, 0]
+            scale_t1 = np.clip(target_sa_t1 / np.maximum(sa_t1_real, 1e-8), 0.5, 2.0)
+            return accel * scale_t1[:, None], self.cfg.waveform_dt
 
-        j_t1 = int(np.argmin(np.abs(self.periods - T1)))
-        target_sa_t1 = sa_g[:, j_t1]
         from cvar_psha.eq_jepa.sdof import sdof_max_ductility
         sa_realized = sdof_max_ductility(
             accel, alpha=1.0, T1=T1, zeta=0.05, eta=1.0, dt=self.cfg.waveform_dt, elastic=True, mu_coll=1e6

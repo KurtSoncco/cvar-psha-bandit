@@ -58,7 +58,7 @@ class _RolloutBuffer:
 
 def run_jepa_cvar(
     env: ContinuousEpistemicEnv,
-    v95: float,
+    v95: float | None,
     budget: int,
     manager_lr: float = 0.02,
     worker_lr: float = 0.08,
@@ -66,7 +66,7 @@ def run_jepa_cvar(
     std_start: float = 0.9,
     std_end: float = 0.35,
     dual_lr: float = 0.05,
-    kl_coef_unused: float = 0.0,  # reserved; continuous trust-region kept implicit via std floor
+    kl_coef_unused: float = 0.0,  # reserved; trust-region enforced via natural-grad step clip
     cvar_tol: float = 0.15,
     target_ema: float = 0.05,
     jepa_batch: int = 16,
@@ -77,8 +77,11 @@ def run_jepa_cvar(
     seed: int = 0,
     lr_decay_horizon_frac: float = 0.5,
     tail_avg_frac: float = 0.3,
+    defensive_eps: float = 0.15,
+    trust_step_max: float = 0.20,
+    alpha: float = 0.99,
 ) -> MethodResult:
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
     theta_dim = env.theta_dim
     prior_scales = env.prior_scales
     jepa = LightweightJEPA(theta_dim=theta_dim, feat_dim=3, embed_dim=embed_dim, seed=seed, lr=0.08)
@@ -96,6 +99,7 @@ def run_jepa_cvar(
     target = true_cvar if true_cvar is not None else 0.0
     has_target = true_cvar is not None
     lo_b, hi_b = env.spec.prior_bounds
+    eps_d = float(np.clip(defensive_eps, 0.0, 0.99))
 
     mean_history = []
 
@@ -105,47 +109,34 @@ def run_jepa_cvar(
         frac = t / max(budget - 1, 1)
         std_frac = std_start + (std_end - std_start) * frac
         cov_diag = (std_frac * prior_scales) ** 2
-        # Robbins-Monro-style step-size decay: raw REINFORCE with a constant
-        # step size does not converge (confirmed empirically -- the mean
-        # reaches the right neighborhood quickly, then drifts indefinitely
-        # under gradient noise from the heavy-tailed reward). Decaying the
-        # step size lets the iterate settle instead of random-walking.
         lr_scale = 1.0 / (1.0 + t / lr_decay_horizon)
 
         z_c = jepa.encode_context(mu_m)[0]  # (embed_dim,)
         mean_total = mu_m + Ww @ z_c + bw
         mean_history.append(mean_total.copy())
 
-        # theta ~ N(mean_total, diag(std^2)) restricted to the prior support
-        # (exact truncated draw + truncated density + truncated score). The old
-        # code clipped the draw onto the bounds and used the untruncated pdf and
-        # score (audit V2). Once a step moved the mean outside the box, every
-        # clipped draw had (theta - mean) of one sign and growing with the
-        # distance, so any negative advantage pushed the mean further out:
-        # geometric divergence to +-inf and NaN (audit V16, rep 1 of
-        # config_continuous.yaml, from step ~83). The truncated score has
-        # E_q[score] = 0 and stays O(1/std) however far the mean is.
+        # Audit V2 + §6.6: exact Hesterberg defensive mixture of the truncated
+        # Gaussian proposal and the prior so w <= 1/defensive_eps and draws stay
+        # strictly on the prior support with exact density ratio p/q_mix.
         q_dist = GaussianProposal(mean_total, np.diag(cov_diag))
-        theta = q_dist.sample_truncated(env.rng, 1, lo_b, hi_b)[0]
+        if eps_d > 0.0 and env.rng.random() < eps_d:
+            theta = env.prior.sample(env.rng, n=1)[0]
+        else:
+            theta = q_dist.sample_truncated(env.rng, 1, lo_b, hi_b)[0]
 
         y = float(env.sample_y(theta[None, :])[0])
         prior_pdf = float(env.prior.pdf(theta[None, :])[0])
-        q_pdf = max(float(q_dist.pdf_truncated(theta[None, :], lo_b, hi_b)[0]), 1e-300)
+        q_trunc_pdf = float(q_dist.pdf_truncated(theta[None, :], lo_b, hi_b)[0])
+        q_pdf = max((1.0 - eps_d) * q_trunc_pdf + eps_d * prior_pdf, 1e-300)
         iw = importance_weight(prior_pdf, q_pdf)
         cvar_prev = tracker.current_cvar()
         tracker.update(y, iw)
 
-        r = tail_reward(y, iw, v95)
+        v_thr = tracker.current_threshold()
+        r = tail_reward(y, iw, v_thr) if np.isfinite(v_thr) else 0.0
         r_max = max(r_max, abs(r), 1e-8)
         r_scaled = r / r_max
 
-        # Dual CVaR-drift term (audit V3 / L4 F12). The target is the method's
-        # own running estimate (never the ground truth). The penalty applied to
-        # this action is the change in drift |c_hat - target| that this action's
-        # sample causes, measured against the pre-update target. The old
-        # penalty |c_hat_t - target| was dominated by history that the action
-        # cannot affect: zero expected policy gradient, only extra noise. Its
-        # action-dependent part is exactly this increment.
         cvar_hat = tracker.current_cvar()
         soft_penalty = 0.0
         if np.isfinite(cvar_hat):
@@ -162,11 +153,33 @@ def run_jepa_cvar(
         advantage = (r_scaled - lam * soft_penalty) - baseline
         baseline = (1 - baseline_alpha) * baseline + baseline_alpha * r_scaled
 
-        # Score of the truncated Gaussian w.r.t. mean_total.
-        score = q_dist.mean_score_truncated(theta[None, :], lo_b, hi_b)[0]  # (theta_dim,)
-        mu_m = mu_m + lr_scale * manager_lr * advantage * score
-        Ww = Ww + lr_scale * worker_lr * advantage * np.outer(score, z_c)
-        bw = bw + lr_scale * worker_lr * advantage * score
+        # Audit §6.6: natural-gradient / Fisher-scaled step with trust-region clip.
+        # Mixture score: d/dmu log q_mix = [(1-eps) q_trunc / q_mix] * score_trunc.
+        # Multiplying by cov_diag (inverse diagonal Fisher of N(mu, diag(cov_diag)))
+        # removes the 1/std^2 explosion as std anneals and makes the step scale-free.
+        mix_gate = (1.0 - eps_d) * q_trunc_pdf / q_pdf
+        score_trunc = q_dist.mean_score_truncated(theta[None, :], lo_b, hi_b)[0]
+        nat_grad = cov_diag * (mix_gate * score_trunc)  # (theta_dim,)
+        d_mu = lr_scale * manager_lr * advantage * nat_grad
+        d_bw = lr_scale * worker_lr * advantage * nat_grad
+        d_Ww = lr_scale * worker_lr * advantage * np.outer(nat_grad, z_c)
+        # Trust-region clip in whitened prior-scale coordinates
+        total_delta = d_mu + d_bw + d_Ww @ z_c
+        rel_norm = float(np.linalg.norm(total_delta / np.maximum(prior_scales, 1e-8)))
+        if rel_norm > trust_step_max and trust_step_max > 0.0:
+            shrink = trust_step_max / rel_norm
+            d_mu = d_mu * shrink
+            d_bw = d_bw * shrink
+            d_Ww = d_Ww * shrink
+        mu_m = mu_m + d_mu
+        Ww = Ww + d_Ww
+        bw = bw + d_bw
+
+        # Keep bounded mean coordinates inside a generous box around prior support
+        # so the truncated proposal retains non-negligible support mass.
+        for d_i in range(theta_dim):
+            if np.isfinite(lo_b[d_i]):
+                mu_m[d_i] = float(np.clip(mu_m[d_i], lo_b[d_i] - 2.0 * prior_scales[d_i], hi_b[d_i] + 2.0 * prior_scales[d_i]))
 
         # Online JEPA training from purely empirical rollout data.
         feat = build_target_features(y, r_scaled, iw)
@@ -276,7 +289,7 @@ def _exp_tilt_ratio(z: np.ndarray, mu: np.ndarray, delta: np.ndarray, sigma: np.
 
 def run_jepa_cvar_v2(
     env: ContinuousEpistemicEnv,
-    v95: float,
+    v95: float | None,
     budget: int,
     batch_size: int = 300,
     smoothing: float = 0.5,
@@ -295,6 +308,7 @@ def run_jepa_cvar_v2(
     eval_every: int = 200,
     seed: int = 0,
     log_samples: bool = False,
+    alpha: float = 0.99,
 ) -> MethodResult:
     """Stage A (+B +C) JEPA-CVaR: CE/PMC empirical-weight refit, optional
     joint (theta,y) tilt, optional two-level hierarchical JEPA. Never given
@@ -323,8 +337,8 @@ def run_jepa_cvar_v2(
 
     Y | theta is drawn from the environment's GR magnitude mixture, as in
     `env.sample_y` (audit F4); the joint tilt shifts ln Y | (theta, M)."""
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
-    tracker_raw = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
+    tracker_raw = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
     theta_dim = env.theta_dim
     prior = env.prior
     mean_theta = prior.mean.copy()
@@ -461,7 +475,10 @@ def run_jepa_cvar_v2(
             log_iws.append(iw.copy())
         n_done += m
 
-        r = np.where(y > v95, iw * y, 0.0)  # == tail_reward(y_i, iw_i, v95), vectorized, from smoothed iw
+        v_thr = tracker.current_threshold()
+        if not np.isfinite(v_thr):
+            v_thr = float(np.quantile(y, alpha))
+        r = np.where(y > v_thr, iw * y, 0.0)  # == tail_reward(y_i, iw_i, v_thr), vectorized, from smoothed iw
 
         # --- CE/PMC refit using the empirical weight r (no closed form) ---
         mean_theta, cov_theta = _weighted_moment_match(thetas, r, prior.cov, cov_inflation, cov_floor_scale)
@@ -487,7 +504,7 @@ def run_jepa_cvar_v2(
 
         if enable_hierarchical:
             coarse_feat = np.array(
-                [np.tanh(r_scaled.mean()), np.tanh((y > v95).mean() * 3.0), np.tanh(0.3 * np.log1p(y.mean()))],
+                [np.tanh(r_scaled.mean()), np.tanh((y > v_thr).mean() * 3.0), np.tanh(0.3 * np.log1p(y.mean()))],
                 dtype=float,
             )
             coarse_buf_ctx.append(mean_theta.copy())

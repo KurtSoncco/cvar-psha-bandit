@@ -189,10 +189,15 @@ class NeuralL2Generator(LatentL2Generator):
         z_gm: np.ndarray,
         epistemic_ln_scale: float = 0.0,
         vs30: float | None = None,
+        hypo_depth_km: float | np.ndarray | None = None,
     ) -> dict[str, np.ndarray]:
         v = float(self.cfg.vs30 if vs30 is None else vs30)
         med_scale = self.cfg.med_scale * math.exp(epistemic_ln_scale)
-        mu, sig, _, _ = ergodic_crustal_gmm(mag, r_hyp_km, self.periods, vs30=v, med_scale=med_scale)
+        from cvar_psha.eq_jepa.l2_generator import DEFAULT_HYPO_DEPTH_KM
+        z_h = DEFAULT_HYPO_DEPTH_KM if hypo_depth_km is None else hypo_depth_km
+        mu, sig, _, _ = ergodic_crustal_gmm(
+            mag, r_hyp_km, self.periods, vs30=v, med_scale=med_scale, hypo_depth_km=z_h
+        )
         mu_np = mu.T
         sig_np = sig.T
         rho = self.rho_avgsa[None, :]

@@ -57,50 +57,57 @@ def run_1node(cfg: dict, config_path: Path | None = None) -> dict:
         "CO-STC": [],
     }
 
+    alpha = float(gt.percentile)
+
     for rep in range(n_reps):
         rep_seed = seed + 1000 * (rep + 1)
         print(f"\nReplication {rep + 1}/{n_reps} (seed={rep_seed})")
 
         env = bandit_env_from_config(cfg, np.random.default_rng(rep_seed))
-        method_runs["Naive MC"].append(run_mc(env, gt.v95, budget, eval_every=eval_every))
+        method_runs["Naive MC"].append(run_mc(env, None, budget, eval_every=eval_every, alpha=alpha))
 
         env = bandit_env_from_config(cfg, np.random.default_rng(rep_seed + 10))
         method_runs["q* oracle"].append(
-            run_oracle(env, gt.v95, budget, gt.q_star, name="q* oracle", eval_every=eval_every)
+            run_oracle(env, gt.v95, budget, gt.q_star, name="q* oracle", eval_every=eval_every, alpha=alpha)
         )
 
         env = bandit_env_from_config(cfg, np.random.default_rng(rep_seed + 11))
         method_runs["Disagg-IS oracle"].append(
-            run_oracle(env, gt.v95, budget, gt.q_disagg, name="Disagg-IS oracle", eval_every=eval_every)
+            run_oracle(env, gt.v95, budget, gt.q_disagg, name="Disagg-IS oracle", eval_every=eval_every, alpha=alpha)
         )
 
+        # Audit §6.6: adaptive methods must not receive oracle gt.v95 during adaptation;
+        # each tracks VaR online from its own weighted samples via SNIS.
         env = bandit_env_from_config(cfg, np.random.default_rng(rep_seed + 1))
         method_runs["CEM-IS"].append(
             run_cem(
                 env,
-                gt.v95,
+                None,
                 budget,
                 batch_size=int(cem_cfg.get("batch_size", 500)),
                 elite_frac=float(cem_cfg.get("elite_frac", 0.05)),
                 smoothing=float(cem_cfg.get("smoothing", 0.7)),
+                defensive_eps=float(cem_cfg.get("defensive_eps", 0.15)),
                 eval_every=eval_every,
+                alpha=alpha,
             )
         )
 
         env = bandit_env_from_config(cfg, np.random.default_rng(rep_seed + 2))
         method_runs["Exp3"].append(
-            run_exp3(env, gt.v95, budget, gamma=float(exp3_cfg.get("gamma", 0.05)), eval_every=eval_every)
+            run_exp3(env, None, budget, gamma=float(exp3_cfg.get("gamma", 0.05)), eval_every=eval_every, alpha=alpha)
         )
 
         env = bandit_env_from_config(cfg, np.random.default_rng(rep_seed + 3))
         method_runs["REINFORCE"].append(
             run_reinforce(
                 env,
-                gt.v95,
+                None,
                 budget,
                 learning_rate=float(rf_cfg.get("learning_rate", 0.05)),
                 baseline_alpha=float(rf_cfg.get("baseline_alpha", 0.1)),
                 eval_every=eval_every,
+                alpha=alpha,
             )
         )
 
@@ -108,7 +115,7 @@ def run_1node(cfg: dict, config_path: Path | None = None) -> dict:
         method_runs["CO-STC"].append(
             run_sto_assign(
                 env,
-                gt.v95,
+                None,
                 budget,
                 fan_size=int(sto_cfg.get("fan_size", 128)),
                 group_size=int(sto_cfg.get("group_size", 8)),
@@ -122,13 +129,13 @@ def run_1node(cfg: dict, config_path: Path | None = None) -> dict:
                 entropy_coef=float(sto_cfg.get("entropy_coef", 0.02)),
                 kl_stop=float(sto_cfg.get("kl_stop", 0.05)),
                 eval_every=eval_every,
+                alpha=alpha,
             )
         )
 
     # Audit L4 F4/F5: report CVaR at a VaR estimated from each method's own
     # weighted sample (Hong 2014), not the tail mean at the oracle gt.v95; the
     # "variance" metric becomes the SNIS MCSE^2 of that estimate.
-    alpha = float(gt.percentile)
     for runs in method_runs.values():
         for r in runs:
             r.metrics = reestimate_at_level(r.metrics, alpha)

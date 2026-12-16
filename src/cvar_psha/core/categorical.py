@@ -85,12 +85,13 @@ class FlatPathProblem:
 
 def run_mc(
     problem: CategoricalISProblem,
-    v95: float,
+    v95: float | None,
     budget: int,
     eval_every: int = 200,
     name: str = "Naive MC",
+    alpha: float = 0.95,
 ) -> MethodResult:
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
     q = np.asarray(problem.prior_mass, dtype=float)
     q = q / q.sum()
     for _ in range(budget):
@@ -101,13 +102,14 @@ def run_mc(
 
 def run_oracle(
     problem: CategoricalISProblem,
-    v95: float,
+    v95: float | None,
     budget: int,
     q: np.ndarray,
     name: str = "q* oracle",
     eval_every: int = 200,
+    alpha: float = 0.95,
 ) -> MethodResult:
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
     q = np.asarray(q, dtype=float)
     q = q / q.sum()
     for _ in range(budget):
@@ -118,14 +120,15 @@ def run_oracle(
 
 def run_exp3(
     problem: CategoricalISProblem,
-    v95: float,
+    v95: float | None,
     budget: int,
     gamma: float = 0.05,
     eval_every: int = 200,
     name: str = "Exp3",
+    alpha: float = 0.95,
 ) -> MethodResult:
     k = problem.n_actions
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
     weights = np.ones(k, dtype=float)
     q_hist: list[np.ndarray] = []
     scaler = RewardScaler()
@@ -136,9 +139,11 @@ def run_exp3(
         q_hist.append(q.copy())
         idx, y, iw = problem.sample_from_q(q)
         tracker.update(y, iw)
-        r_hat = scaler.scale(tail_reward(y, iw, v95))
-        weights[idx] *= np.exp(gamma * (r_hat / q[idx]) / k)
-        weights /= weights.max()
+        v_thr = tracker.current_threshold()
+        if np.isfinite(v_thr):
+            r_hat = scaler.scale(tail_reward(y, iw, v_thr))
+            weights[idx] *= np.exp(gamma * (r_hat / q[idx]) / k)
+            weights /= weights.max()
 
     return MethodResult(
         name=name,
@@ -150,16 +155,17 @@ def run_exp3(
 
 def run_reinforce(
     problem: CategoricalISProblem,
-    v95: float,
+    v95: float | None,
     budget: int,
     learning_rate: float = 0.05,
     baseline_alpha: float = 0.1,
     eval_every: int = 200,
     q_init: np.ndarray | str | None = None,
     name: str = "REINFORCE",
+    alpha: float = 0.95,
 ) -> MethodResult:
     k = problem.n_actions
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
     if q_init is None:
         logits = np.zeros(k, dtype=float)
     elif isinstance(q_init, str) and q_init == "prior":
@@ -175,8 +181,10 @@ def run_reinforce(
         q_hist.append(q.copy())
         idx, y, iw = problem.sample_from_q(q)
         tracker.update(y, iw)
-        advantage = baseline.advantage(scaler.scale(tail_reward(y, iw, v95)))
-        logits += learning_rate * advantage * categorical_score(q, idx)
+        v_thr = tracker.current_threshold()
+        if np.isfinite(v_thr):
+            advantage = baseline.advantage(scaler.scale(tail_reward(y, iw, v_thr)))
+            logits += learning_rate * advantage * categorical_score(q, idx)
 
     return MethodResult(
         name=name,
@@ -188,7 +196,7 @@ def run_reinforce(
 
 def run_cem(
     problem: CategoricalISProblem,
-    v95: float,
+    v95: float | None,
     budget: int,
     batch_size: int = 500,
     elite_frac: float = 0.05,
@@ -196,32 +204,45 @@ def run_cem(
     eval_every: int = 200,
     q_init: np.ndarray | None = None,
     name: str = "CEM-IS",
+    defensive_eps: float = 0.15,
+    alpha: float = 0.95,
 ) -> MethodResult:
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
-    q = problem.prior_mass.copy() if q_init is None else np.asarray(q_init, dtype=float)
+    """Multilevel Cross-Entropy IS with Hesterberg (1995) defensive mixture (audit §6.2 & §6.6).
+
+    Draws each batch from ``q_mix = (1 - defensive_eps) * q + defensive_eps * prior`` so
+    importance weights stay bounded (``w <= 1 / defensive_eps``) and collapsed arms never
+    corrupt SNIS VaR/CVaR estimation, while the pure CE proposal ``q`` converges to
+    ``q_CE* propto p(i) P(Y > v | i)`` via Kurtz & Song (2013) Eqs. 7 & 17.
+    """
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
+    prior = np.asarray(problem.prior_mass, dtype=float)
+    prior = prior / prior.sum()
+    q = prior.copy() if q_init is None else np.asarray(q_init, dtype=float)
     q = q / q.sum()
+    eps_d = float(np.clip(defensive_eps, 0.0, 0.99))
     n_done = 0
     history = [q.copy()]
     clip_floor = 1e-8
+    q_mix = (1.0 - eps_d) * q + eps_d * prior
 
     while n_done < budget:
         m = min(batch_size, budget - n_done)
+        q_mix = (1.0 - eps_d) * q + eps_d * prior
+        q_mix = q_mix / q_mix.sum()
         ids = np.empty(m, dtype=int)
         ys = np.empty(m, dtype=float)
         ws = np.empty(m, dtype=float)
         for t in range(m):
-            ids[t], ys[t], ws[t] = problem.sample_from_q(q)
+            ids[t], ys[t], ws[t] = problem.sample_from_q(q_mix)
             tracker.update(ys[t], ws[t])
         n_done += m
-        # Multilevel cross-entropy IS update (Kurtz & Song 2013 Eq. 7 and 17,
-        # ".../2013 - Kurtz - Cross-entropy-based adaptive importance sampling
-        # using Gaussian mixture.md#L57-L61, #L107-L119"; level rule #L128):
-        #   gamma_t = min((1 - elite_frac) sample quantile of y, v)
-        #   q_{t+1}(i) ∝ sum_k 1{y_k >= gamma_t} W_k 1{i_k = i},  W_k = p(i_k)/q_t(i_k).
-        # The old update counted elites without W (converges to the argmax arm,
-        # not to q* ∝ p P(Y>v | i)) and never stopped raising the level above v.
+        # Multilevel cross-entropy IS update (Kurtz & Song 2013 Eq. 7 and 17):
+        #   gamma_t = min((1 - elite_frac) sample quantile of y, v_thr)
+        #   q_{t+1}(i) ∝ sum_k 1{y_k >= gamma_t} W_k 1{i_k = i},  W_k = p(i_k)/q_mix(i_k).
         k_elite = max(1, int(np.ceil(elite_frac * m)))
-        gamma = min(float(np.partition(ys, m - k_elite)[m - k_elite]), float(v95))
+        q_level = float(np.partition(ys, m - k_elite)[m - k_elite])
+        v_thr = tracker.current_threshold()
+        gamma = min(q_level, float(v_thr)) if np.isfinite(v_thr) else q_level
         elite = ys >= gamma
         counts = np.bincount(
             ids[elite], weights=ws[elite], minlength=problem.n_actions
@@ -237,13 +258,17 @@ def run_cem(
         name=name,
         metrics=tracker.finalize(),
         final_q=q,
-        extras={"q_history": np.asarray(history)},
+        extras={
+            "q_history": np.asarray(history),
+            "sampling_q": q_mix.copy(),
+            "defensive_eps": eps_d,
+        },
     )
 
 
 def run_cvar_cpo(
     problem: CategoricalISProblem,
-    v95: float,
+    v95: float | None,
     budget: int,
     learning_rate: float = 0.05,
     dual_lr: float = 0.05,
@@ -254,13 +279,14 @@ def run_cvar_cpo(
     eval_every: int = 200,
     true_cvar: float | None = None,
     name: str = "CVaR-CPO",
+    alpha: float = 0.95,
 ) -> MethodResult:
     """Flat softmax CPO: maximize tail IS reward with a dual CVaR-drift penalty.
 
     `true_cvar` is only for ablations: benchmarks must not pass the ground truth
     (audit V3). Without it the target is an EMA of the method's own estimate."""
     k = problem.n_actions
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
     prior = np.asarray(problem.prior_mass, dtype=float)
     prior = prior / prior.sum()
     logits = np.log(np.clip(prior, 1e-12, None))
@@ -277,12 +303,6 @@ def run_cvar_cpo(
         cvar_prev = tracker.current_cvar()
         tracker.update(y, iw)
 
-        # Dual CVaR-drift term (audit V3 / L4 F12). The target must be the
-        # method's own running estimate; drivers no longer pass the ground truth.
-        # The per-action cost is the change in drift |c_hat - target| caused by
-        # this action's sample (pre-update target). The old cost |c_hat_t - target|
-        # was mostly history the action cannot change, so
-        # E[cost * score] = E[increment * score]: same expected gradient, more noise.
         cvar_hat = tracker.current_cvar()
         soft_penalty = 0.0
         if np.isfinite(cvar_hat):
@@ -298,8 +318,10 @@ def run_cvar_cpo(
                 soft_penalty = (abs(cvar_hat - target_prev) - abs(cvar_prev - target_prev)) / max(
                     abs(target_prev), 1e-6
                 )
-
-        r_scaled = scaler.scale(tail_reward(y, iw, v95))
+        v_thr = tracker.current_threshold()
+        if not np.isfinite(v_thr):
+            continue
+        r_scaled = scaler.scale(tail_reward(y, iw, v_thr))
         advantage = r_scaled - lam * soft_penalty
         logits = logits + learning_rate * advantage * categorical_score(q_old, idx)
 

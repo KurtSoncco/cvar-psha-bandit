@@ -35,35 +35,37 @@ MU_COLL_MIN = 2.5
 MU_COLL_MAX = 30.0
 
 
-def collapse_ductility_from_alpha(alpha_eff):
+def collapse_ductility_from_alpha(alpha_eff, mu_cap: float | None = None, alpha_c: float | None = None):
     """Single definition of the collapse (dynamic-instability) ductility ``mu_c(alpha_eff)``.
 
     Physical basis: for the kinematic bilinear backbone used in ``sdof.py`` / the MDOF
     (``F/F_y = 1 + alpha (mu - 1)``), a negative post-yield slope is the Ibarra-Medina-Krawinkler
     softening branch ``K_c = alpha_c K_e`` starting at the cap ``delta_c/delta_y = 1``; the restoring
-    force reaches zero at ``mu_0 = 1 + 1/|alpha| = (1 - alpha)/|alpha|``
-    (Structural Engineering/Performance Based Earthquake Engineering/2005 - Ibarra - Hysteretic models
-    that incorporate strength and stiffness deterioration.md#L49; design note
-    docs/l0_l3/EQ-JEPA_sequential_definition.md#L128-L130).  ``mu_0`` increases monotonically in
-    ``alpha`` and diverges as ``alpha -> 0-``; for ``alpha >= 0`` this backbone has no zero crossing,
-    so the model itself cannot collapse.  ``MU_COLL_MAX`` is therefore the deformation limit beyond
-    which the non-capping bilinear model is not trusted (an IMK capping ductility the authors still
-    have to calibrate); it is applied as a ceiling *continuously*: ``mu_c = clip(mu_0, MU_COLL_MIN,
-    MU_COLL_MAX)`` for ``alpha < 0`` and ``MU_COLL_MAX`` for ``alpha >= 0``.  The result is continuous
-    and non-decreasing in ``alpha`` (a retrofit that raises ``alpha`` never lowers ``mu_c``).
-
-    Accepts a python/numpy scalar (returns ``float``) or a ``torch.Tensor`` (returns a tensor of the
-    same dtype/shape), so the numpy evaluation path and the torch fragility head share one formula.
+    force reaches zero at ``mu_0 = 1 + 1/|alpha| = (1 - alpha)/|alpha|``.
+    For hardening backbones (``alpha >= 0``), when IMK capping parameters ``(mu_cap, alpha_c)``
+    with ``mu_cap >= 1`` and ``alpha_c < 0`` are supplied (audit §6.6), the peak restoring ratio
+    is ``1 + alpha * (mu_cap - 1)`` and the post-capping branch crosses zero at
+    ``mu_0 = mu_cap + (1 + alpha * (mu_cap - 1)) / |alpha_c|`` clipped to ``[MU_COLL_MIN, MU_COLL_MAX]``.
+    Without IMK capping parameters, ``alpha >= 0`` returns ``MU_COLL_MAX`` continuously and
+    monotonically in ``alpha``.
     """
     if isinstance(alpha_eff, torch.Tensor):
         a = alpha_eff
         neg = a < 0.0
-        # Guard the division only; for |alpha| <= 1/29 the ceiling binds anyway.
         denom = torch.where(neg, (-a).clamp_min(1e-6), torch.ones_like(a))
         mu0 = torch.clamp((1.0 - a) / denom, min=MU_COLL_MIN, max=MU_COLL_MAX)
+        if mu_cap is not None and alpha_c is not None and float(alpha_c) < 0.0:
+            mc = max(float(mu_cap), 1.0)
+            ac_abs = max(-float(alpha_c), 1e-6)
+            mu_imk = torch.clamp(mc + (1.0 + a.clamp_min(0.0) * (mc - 1.0)) / ac_abs, min=MU_COLL_MIN, max=MU_COLL_MAX)
+            return torch.where(neg, mu0, mu_imk)
         return torch.where(neg, mu0, torch.full_like(a, MU_COLL_MAX))
     a = float(alpha_eff)
     if not a < 0.0:
+        if mu_cap is not None and alpha_c is not None and float(alpha_c) < 0.0:
+            mc = max(float(mu_cap), 1.0)
+            ac_abs = max(-float(alpha_c), 1e-6)
+            return float(min(MU_COLL_MAX, max(MU_COLL_MIN, mc + (1.0 + a * (mc - 1.0)) / ac_abs)))
         return MU_COLL_MAX
     return float(min(MU_COLL_MAX, max(MU_COLL_MIN, (1.0 - a) / max(-a, 1e-6))))
 
@@ -314,8 +316,13 @@ def mdof_3story_response(
             max_base_shear = np.where(active, np.maximum(max_base_shear, np.abs(fs_story[:, 0]) / total_weight), max_base_shear)
 
             ddrift = drift_next - drift
-            fh_new = np.clip(fh + (1.0 - alpha_eff) * k0[None, :] * ddrift, -fh_cap, fh_cap)
-            hyst_energy += np.where(active, np.maximum(np.sum(0.5 * (fh + fh_new) * ddrift, axis=1), 0.0), 0.0)
+            k_hyst = np.maximum((1.0 - alpha_eff) * k0[None, :], 1e-12)
+            fh_new = np.clip(fh + k_hyst * ddrift, -fh_cap, fh_cap)
+            # Audit L3 F9: separate plastic slip ddrift_p = ddrift - (fh_new - fh) / ((1 - alpha) k0)
+            # from recoverable elastic strain increment so E_H == 0 identically during elastic response!
+            ddrift_p = ddrift - (fh_new - fh) / k_hyst
+            hyst_inc = np.sum(0.5 * (fh + fh_new) * ddrift_p, axis=1)
+            hyst_energy += np.where(active, np.maximum(hyst_inc, 0.0), 0.0)
             fh = np.where(active[:, None], fh_new, fh)
 
             u_prev = np.where(active[:, None], u, u_prev)
@@ -369,11 +376,68 @@ class MultiFidelityL3:
         self._is_calibrated = False
         self.seisgno_model = None
         self.default_frame_graph = None
+        # Audit §2b / §6.6: optional frame pushover overstrength & participation calibration
+        # aligning fast F0/F1 fidelities to the actual frame collapse capacity.
+        self.frame_overstrength: float = 1.0
+        self.frame_gamma1: float = 1.0
 
     def attach_seisgno(self, model, frame_graph=None) -> None:
         """Attach a trained ``SeisGNO`` operator (and optional default ``FrameStructureGraph``)."""
         self.seisgno_model = model
         self.default_frame_graph = frame_graph
+
+    def calibrate_to_frame_capacity(self, frame_graph) -> dict[str, float]:
+        """Calibrate F0/F1 effective strength ratio to a frame's static pushover capacity (audit §6.6).
+
+        Solves a static first-mode pushover on ``frame_graph`` using the OpenSees-validated
+        ``_HingedFrame`` solver to measure exact frame overstrength ``Omega_0 = V_max / V_y_first``
+        and first-mode participation ``Gamma_1 = |phi_1^T M iota| * max|phi_1| / ...``, eliminating
+        the systematic mismatch between first-yield SDOF ``eta`` and full-frame collapse capacity.
+        """
+        from cvar_psha.eq_jepa.seisgno import _HingedFrame, G_ACCEL
+
+        hf = _HingedFrame(frame_graph, include_pdelta=True)
+        N, n = hf.N, hf.n
+        phi1 = frame_graph.phi[:, 0].copy()
+        if phi1[-1] < 0.0:
+            phi1 = -phi1
+        f_pat = np.zeros(n, dtype=np.float64)
+        f_pat[:N] = frame_graph.story_masses_kg * phi1
+        f_pat /= max(float(np.sum(f_pat[:N])), 1e-12)
+        total_w = float(np.sum(frame_graph.story_masses_kg)) * G_ACCEL
+        v_y_first = max(frame_graph.eta_eff * total_w, 1.0)
+
+        # Displacement-controlled-like incremental force pushover up to 3.5% roof drift
+        x = np.zeros((1, n), dtype=np.float64)
+        thp = np.zeros((1, hf.n_mem, 2), dtype=np.float64)
+        free = np.ones(n, dtype=bool)
+        v_max = v_y_first
+        load = 0.0
+        step_v = 0.08 * v_y_first
+        for _ in range(45):
+            load_try = load + step_v
+            f_ext = (load_try * f_pat)[None, :]
+            tol = hf.tolerances(max(load_try, v_y_first))
+            x_new, _, thp_new, ok = hf.static_solve(x.copy(), thp.copy(), f_ext, free, tol, max_iter=35)
+            if not np.all(ok) or float(np.max(np.abs(hf.drifts(x_new[:, :N])))) > 0.05:
+                step_v *= 0.5
+                if step_v < 0.01 * v_y_first:
+                    break
+                continue
+            x, thp, load = x_new, thp_new, load_try
+            v_max = max(v_max, load)
+
+        omega_0 = float(np.clip(v_max / v_y_first, 1.0, 3.0))
+        gamma_1 = float(abs(frame_graph.gamma_m[0]) * abs(phi1[-1]))
+        self.frame_overstrength = omega_0
+        self.frame_gamma1 = max(gamma_1, 0.5)
+        self.default_frame_graph = frame_graph
+        return {
+            "frame_overstrength": self.frame_overstrength,
+            "frame_gamma1": self.frame_gamma1,
+            "v_max_n": float(v_max),
+            "v_y_first_n": float(v_y_first),
+        }
 
     @staticmethod
     def _loss_with_exposure(
@@ -430,8 +494,8 @@ class MultiFidelityL3:
         ln_sa_over_eta = np.empty(n_calib, dtype=np.float32)
         x_shape = np.empty((n_calib, len(self.periods)), dtype=np.float32)
 
-        # Synthesize waveforms once at reference T1=0.60 s
-        accel_all, dt = l2_gen.synthesize_waveforms(sa_g, T1=0.60, z_gm=z_gm)
+        # Synthesize waveforms with actual (mag, r_hyp) duration scaling (audit L2 F2/F3)
+        accel_all, dt = l2_gen.synthesize_waveforms(sa_g, T1=0.60, z_gm=z_gm, mag=mags, r_hyp_km=r_hyp)
 
         # Vectorized batch evaluation of MF/HF reference runs (fits in L1/L2 cache!)
         for i in range(n_calib):
@@ -533,6 +597,8 @@ class MultiFidelityL3:
         l2_gen=None,
         z_gm: np.ndarray | None = None,
         period_stride: int = 1,
+        mag: np.ndarray | None = None,
+        r_hyp_km: np.ndarray | None = None,
     ) -> dict[str, np.ndarray]:
         """Compute full-period inelastic ductility spectrum ``mu_d(T)`` across ``self.periods``."""
         N, P = sa_g.shape
@@ -561,7 +627,7 @@ class MultiFidelityL3:
             return {"periods": periods_sub, "mu_spectrum": np.minimum(mu_spec, mu_coll)}
 
         assert l2_gen is not None and z_gm is not None, "Fidelity >= 1 requires l2_gen and z_gm"
-        accel, dt = l2_gen.synthesize_waveforms(sa_g, T1=theta_a.effective_params()[2], z_gm=z_gm)
+        accel, dt = l2_gen.synthesize_waveforms(sa_g, T1=theta_a.effective_params()[2], z_gm=z_gm, mag=mag, r_hyp_km=r_hyp_km)
         mu_spec = np.empty((N, len(p_idx)), dtype=np.float64)
         for k, j in enumerate(p_idx):
             mu_spec[:, k] = sdof_max_ductility(
@@ -578,10 +644,14 @@ class MultiFidelityL3:
         z_gm: np.ndarray | None = None,
         return_inelastic_spectrum: bool = False,
         frame_graph=None,
+        mag: np.ndarray | None = None,
+        r_hyp_km: np.ndarray | None = None,
     ) -> dict[str, np.ndarray]:
         """Evaluate structural ductility, EDPs (IDR, base shear, PFA), collapse, and loss ``Y``."""
         N = sa_g.shape[0]
-        eta_eff, alpha_eff, t1_eff = theta_a.effective_params()
+        eta_eff_raw, alpha_eff, t1_eff = theta_a.effective_params()
+        # Apply optional frame overstrength calibration to F0/F1 so fast fidelities align with frame capacity
+        eta_eff = eta_eff_raw * (self.frame_overstrength if fidelity in (0, 1) else 1.0)
         mu_coll = theta_a.collapse_ductility()
         h_story = max(float(theta_a.story_height_m), 1.0)
         ns_w = float(np.clip(theta_a.nonstructural_ratio, 0.0, 0.8))
@@ -663,7 +733,7 @@ class MultiFidelityL3:
             return out
 
         assert l2_gen is not None and z_gm is not None, "Fidelity >= 1 requires l2_gen and z_gm"
-        accel, dt = l2_gen.synthesize_waveforms(sa_g, T1=t1_eff, z_gm=z_gm)
+        accel, dt = l2_gen.synthesize_waveforms(sa_g, T1=t1_eff, z_gm=z_gm, mag=mag, r_hyp_km=r_hyp_km)
 
         if fidelity == 3:
             # SeisGNO Physics-Guided Graph Neural Operator surrogate (Jie Li 2026 + Amendments 1-4)

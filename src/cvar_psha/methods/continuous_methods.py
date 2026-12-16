@@ -12,12 +12,13 @@ from cvar_psha.core.result import MethodResult
 
 def run_continuous_mc(
     env: ContinuousEpistemicEnv,
-    v95: float,
+    v95: float | None,
     budget: int,
     eval_every: int = 200,
+    alpha: float = 0.95,
 ) -> MethodResult:
     """Sample theta directly from the nominal epistemic prior (iw == 1)."""
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
     for _ in range(budget):
         theta, y, iw = env.rollout_with_proposal(env.prior)
         tracker.update(y, iw)
@@ -31,16 +32,17 @@ def run_continuous_mc(
 
 def run_continuous_oracle(
     env: ContinuousEpistemicEnv,
-    v95: float,
+    v95: float | None,
     budget: int,
     proposal: GaussianProposal,
     name: str = "Disagg-IS oracle",
     eval_every: int = 200,
+    alpha: float = 0.95,
 ) -> MethodResult:
     """Sample theta from a fixed reference proposal (e.g. a Gaussian moment-
     matched to the closed-form q_disagg grid) -- a static, non-learning
     upper-baseline, analogous to the discrete-tree oracle runners."""
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
     for _ in range(budget):
         theta, y, iw = env.rollout_with_proposal(proposal)
         tracker.update(y, iw)

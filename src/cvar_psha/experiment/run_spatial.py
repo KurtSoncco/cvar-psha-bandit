@@ -57,27 +57,31 @@ def run_spatial(cfg: dict, config_path: Path | None = None) -> dict:
         "Hierarchical": [],
     }
 
+    alpha = float(gt.percentile)
+
     for rep in range(n_reps):
         rep_seed = seed + 1000 * (rep + 1)
         print(f"\nReplication {rep + 1}/{n_reps} (seed={rep_seed})")
 
         env = spatial_env_from_config(cfg, np.random.default_rng(rep_seed))
-        method_runs["Naive MC"].append(run_spatial_mc(env, gt.v95, budget, eval_every=eval_every))
+        method_runs["Naive MC"].append(run_spatial_mc(env, None, budget, eval_every=eval_every, alpha=alpha))
 
         env = spatial_env_from_config(cfg, np.random.default_rng(rep_seed + 10))
         method_runs["q* oracle"].append(
-            run_spatial_qstar(env, gt.v95, budget, gt.q_star, eval_every=eval_every)
+            run_spatial_qstar(env, gt.v95, budget, gt.q_star, eval_every=eval_every, alpha=alpha)
         )
 
+        # Audit §6.6: adaptive methods track VaR online (no oracle gt.v95 passed).
         env = spatial_env_from_config(cfg, np.random.default_rng(rep_seed + 1))
         method_runs["Flat REINFORCE"].append(
             run_spatial_flat_reinforce(
                 env,
-                gt.v95,
+                None,
                 budget,
                 learning_rate=float(rf_cfg.get("learning_rate", 0.03)),
                 baseline_alpha=float(rf_cfg.get("baseline_alpha", 0.1)),
                 eval_every=eval_every,
+                alpha=alpha,
             )
         )
 
@@ -85,7 +89,7 @@ def run_spatial(cfg: dict, config_path: Path | None = None) -> dict:
         method_runs["CVaR-CPO"].append(
             run_spatial_cvar_cpo(
                 env,
-                gt.v95,
+                None,
                 budget,
                 learning_rate=float(cpo_cfg.get("learning_rate", 0.03)),
                 dual_lr=float(cpo_cfg.get("dual_lr", 0.05)),
@@ -94,7 +98,8 @@ def run_spatial(cfg: dict, config_path: Path | None = None) -> dict:
                 cvar_tol=float(cpo_cfg.get("cvar_tol", 0.15)),
                 target_ema=float(cpo_cfg.get("target_ema", 0.05)),
                 eval_every=eval_every,
-                # No true_cvar: the method must not see the ground truth (audit V3).
+                alpha=alpha,
+                # No true_cvar or oracle v95: the method must not see ground truth (audit V3 / §6.6).
             )
         )
 
@@ -102,7 +107,7 @@ def run_spatial(cfg: dict, config_path: Path | None = None) -> dict:
         method_runs["Hierarchical"].append(
             run_spatial_hierarchical(
                 env,
-                gt.v95,
+                None,
                 budget,
                 learning_rate=float(hier_cfg.get("learning_rate", 0.04)),
                 baseline_alpha=float(hier_cfg.get("baseline_alpha", 0.1)),
@@ -120,12 +125,12 @@ def run_spatial(cfg: dict, config_path: Path | None = None) -> dict:
                 soft_mix_end=float(hier_cfg.get("soft_mix_end", 0.0)),
                 prior_mix=float(hier_cfg.get("prior_mix", 0.02)),
                 q_star=gt.q_star,
+                alpha=alpha,
             )
         )
 
     # Audit L4 F4/F5: CVaR at a VaR estimated from each method's weighted
     # sample (Hong 2014), not the tail mean at the oracle gt.v95.
-    alpha = float(gt.percentile)
     for runs in method_runs.values():
         for r in runs:
             r.metrics = reestimate_at_level(r.metrics, alpha)

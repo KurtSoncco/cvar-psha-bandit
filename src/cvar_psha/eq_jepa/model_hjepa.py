@@ -345,6 +345,8 @@ class MultiScaleCatalogDataset(Dataset):
         min_lon: float = -125.0,
         max_lon: float = -114.0,
         max_depth: float = 60.0,
+        parent_history_days: float = 365.0,
+        max_parents: int = 1024,
     ):
         filtered = [
             e for e in sorted(events, key=lambda ev: ev.time)
@@ -373,6 +375,8 @@ class MultiScaleCatalogDataset(Dataset):
         self.max_events = int(max_events)
         self.max_future_events = int(max_future_events)
         self.mag_min = float(mag_min)
+        self.parent_history_days = float(max(parent_history_days, history_days))
+        self.max_parents = int(max(max_parents, max_events))
 
     @classmethod
     def from_region(
@@ -435,6 +439,24 @@ class MultiScaleCatalogDataset(Dataset):
             tokens[:n_past, 3] = self.depths[past_idx]
             tokens[:n_past, 4] = self.mags[past_idx]
             mask[:n_past] = True
+
+        # Audit L0 F04 / §6.6: separate long-lookback parent buffer for Hawkes triggering sums
+        # so the compact neural token budget (max_events=96/256) never truncates 55-70% of
+        # triggered seismicity during large aftershock sequences.
+        p0 = int(np.searchsorted(self.t_days, t0 - self.parent_history_days, side="left"))
+        parent_idx = p0 + select_triggering_history(
+            t0 - self.t_days[p0:i1], self.mags[p0:i1], horizon, self.max_parents
+        )
+        n_par = parent_idx.size
+        parent_tokens = np.zeros((self.max_parents, 5), dtype=np.float32)
+        parent_mask = np.zeros(self.max_parents, dtype=bool)
+        if n_par > 0:
+            parent_tokens[:n_par, 0] = (t0 - self.t_days[parent_idx]).astype(np.float32)
+            parent_tokens[:n_par, 1] = self.lats[parent_idx]
+            parent_tokens[:n_par, 2] = self.lons[parent_idx]
+            parent_tokens[:n_par, 3] = self.depths[parent_idx]
+            parent_tokens[:n_par, 4] = self.mags[parent_idx]
+            parent_mask[:n_par] = True
 
         edges = t0 - 30.0 * np.arange(self.long_months, -1, -1, dtype=np.float64)
         idx_edges = np.searchsorted(self.t_days, edges, side="left")
@@ -503,6 +525,8 @@ class MultiScaleCatalogDataset(Dataset):
         return {
             "events": torch.from_numpy(tokens),
             "event_mask": torch.from_numpy(mask),
+            "parent_events": torch.from_numpy(parent_tokens),
+            "parent_mask": torch.from_numpy(parent_mask),
             "long_history": torch.from_numpy(long_hist),
             "excitation": torch.from_numpy(excitation),
             "future_events": torch.from_numpy(fut_tokens),
@@ -803,6 +827,11 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
         B, K = mu_lon.shape
         if events is None or event_mask is None or not bool(event_mask.any()):
             return mu_lon.new_zeros((B, K))
+        if event_mask.ndim == 2 and event_mask.shape[1] > 1:
+            m_act = max(1, int(event_mask.sum(dim=-1).max().item()))
+            if m_act < event_mask.shape[1]:
+                events = events[:, :m_act]
+                event_mask = event_mask[:, :m_act]
         dt = events[..., 0].clamp_min(0.0)                         # (B, E) days ago
         lat = events[..., 1]
         lon = events[..., 2]
@@ -852,6 +881,11 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
 
         # Past-event triggered counts (both full Volterra cascade and 1st-generation diagnostic)
         if events is not None and event_mask is not None and bool(event_mask.any()):
+            if event_mask.ndim == 2 and event_mask.shape[1] > 1:
+                m_act = max(1, int(event_mask.sum(dim=-1).max().item()))
+                if m_act < event_mask.shape[1]:
+                    events = events[:, :m_act]
+                    event_mask = event_mask[:, :m_act]
             ages = events[..., 0].clamp_min(0.0)
             mag = events[..., 4]
             dm_max = float((mmax_val.detach() - self.cfg.mag_min).clamp_min(0.5).item())
@@ -1327,6 +1361,11 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
 
             # Contribution of pre-window past events (exact age-aware Omori!)
             if past_events is not None and past_mask is not None and bool(past_mask.any()):
+                if past_mask.ndim == 2 and past_mask.shape[1] > 1:
+                    p_act = max(1, int(past_mask.sum(dim=-1).max().item()))
+                    if p_act < past_mask.shape[1]:
+                        past_events = past_events[:, :p_act]
+                        past_mask = past_mask[:, :p_act]
                 p_ages = past_events[..., 0].to(dtype).clamp_min(0.0)
                 p_mag = past_events[..., 4].to(dtype)
                 p_prod = k_eff[:, None] * (10.0 ** (alpha_etas * (p_mag - self.cfg.mag_min).clamp(0.0, dm_max))) * past_mask.to(dtype)
@@ -1477,11 +1516,13 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
         # Treat component K as the uniform background floor (weight c.bg_uniform_eps)
         w_comp_prior = np.append((1.0 - c.bg_uniform_eps) * w_fg, c.bg_uniform_eps)
 
-        # A6.1: Deterministic Gauss-Legendre quadrature for p_in_disc[k] (zero MC plug-in bias in target p!)
+        # Audit V10 in sample_scenarios (§6.6): compute exact in-disc component probability
+        # masses via conditional-normal 1D integration along latitude over (domain ∩ disc),
+        # divided by the exact domain normalizer par["norm_k"] from _rotated_cell_masses.
+        # Replaces coarse 3x3 Gauss-Legendre nodes which erred on narrow fault lineaments.
         qx_np = self.quad_x.detach().cpu().numpy().astype(np.float64)
         qy_np = self.quad_y.detach().cpu().numpy().astype(np.float64)
         qa_np = self.quad_area.detach().cpu().numpy().astype(np.float64)
-        # Recompute rotated kernel weights on the exact same quadrature nodes as log_space_depth
         dx_q = qx_np[:, None] - mu_lon[None, :]
         dy_q = qy_np[:, None] - mu_lat[None, :]
         ct_q = np.cos(theta)[None, :]
@@ -1490,19 +1531,96 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
         u_perp_q = -dx_q * st_q + dy_q * ct_q
         quad_arg = 0.5 * ((u_par_q / s_maj[None, :]) ** 2 + (u_perp_q / s_min[None, :]) ** 2)
         log_norm_q = math.log(2.0 * math.pi) + np.log(s_maj)[None, :] + np.log(s_min)[None, :]
-        wk_q = np.exp(-np.clip(quad_arg + log_norm_q, -60.0, 60.0)) * qa_np[:, None]  # (Q, K)
-        norm_k_q = np.maximum(wk_q.sum(axis=0), 1e-12)                                 # (K,)
+        wk_q = np.exp(-np.clip(quad_arg + log_norm_q, -60.0, 60.0)) * qa_np[:, None]  # fallback only
 
         if site_lat is not None and site_lon is not None and local_radius_km is not None:
             cos_lat = math.cos(math.radians(site_lat))
             r_km_q = np.hypot((qx_np - site_lon) * 111.32 * cos_lat, (qy_np - site_lat) * 110.57)
             in_disc_q = r_km_q <= local_radius_km
+
+            if "norm_k" in par:
+                norm_k_exact = par["norm_k"][b].detach().cpu().numpy().astype(np.float64)
+            else:
+                # Caller passed a manually constructed par dict without precomputed norm_k:
+                # compute exact domain normalizer via conditional-normal cell quadrature.
+                cell_m = self._rotated_cell_masses(
+                    par["mu_lon"][b],
+                    par["mu_lat"][b],
+                    par["ls_maj"][b],
+                    par["ls_min"][b],
+                    par["theta"][b],
+                )
+                norm_k_exact = cell_m.sum(dim=0).detach().cpu().numpy().astype(np.float64)
+            norm_k_exact = np.maximum(norm_k_exact, 1e-12)
             p_in_disc = np.zeros(K + 1, dtype=np.float64)
-            p_in_disc[:K] = wk_q[in_disc_q].sum(axis=0) / norm_k_q
-            # Background component K uses the exact same bg_cell_probs / quadrature grid
-            bg_cell_np = self.bg_cell_probs.detach().cpu().numpy().astype(np.float64)
-            cell_q = np.repeat(bg_cell_np / (c.quad_order * c.quad_order), c.quad_order * c.quad_order)
-            p_in_disc[K] = float(cell_q[in_disc_q].sum())
+
+            gl_x, gl_w = np.polynomial.legendre.leggauss(64)
+            lat_disc_lo = max(c.min_lat, site_lat - local_radius_km / 110.57)
+            lat_disc_hi = min(c.max_lat, site_lat + local_radius_km / 110.57)
+
+            if lat_disc_hi > lat_disc_lo + 1e-12:
+                ct_k = np.cos(theta)
+                st_k = np.sin(theta)
+                sxx = (s_maj * ct_k) ** 2 + (s_min * st_k) ** 2
+                syy = (s_maj * st_k) ** 2 + (s_min * ct_k) ** 2
+                sxy = (s_maj ** 2 - s_min ** 2) * ct_k * st_k
+                sy = np.sqrt(np.maximum(syy, 1e-12))
+                sx_cond = np.sqrt(np.maximum(sxx - (sxy ** 2) / np.maximum(syy, 1e-12), 1e-12))
+                inv_rt2 = 1.0 / math.sqrt(2.0)
+
+                for k_i in range(K):
+                    y_lo_k = max(lat_disc_lo, float(mu_lat[k_i] - 7.0 * sy[k_i]))
+                    y_hi_k = min(lat_disc_hi, float(mu_lat[k_i] + 7.0 * sy[k_i]))
+                    if y_hi_k <= y_lo_k + 1e-12:
+                        p_in_disc[k_i] = 0.0
+                        continue
+                    y_pts = 0.5 * (y_hi_k - y_lo_k) * gl_x + 0.5 * (y_hi_k + y_lo_k)
+                    wy = 0.5 * (y_hi_k - y_lo_k) * gl_w
+                    dy_km = (y_pts - site_lat) * 110.57
+                    rem_km = np.sqrt(np.maximum(local_radius_km ** 2 - dy_km ** 2, 0.0))
+                    dx_deg = rem_km / max(111.32 * cos_lat, 1e-6)
+                    x_lo = np.maximum(c.min_lon, site_lon - dx_deg)
+                    x_hi = np.minimum(c.max_lon, site_lon + dx_deg)
+                    valid_y = x_hi > x_lo + 1e-12
+                    if not np.any(valid_y):
+                        p_in_disc[k_i] = 0.0
+                        continue
+                    y_v = y_pts[valid_y]
+                    wy_v = wy[valid_y]
+                    mu_xc = mu_lon[k_i] + (sxy[k_i] / max(syy[k_i], 1e-12)) * (y_v - mu_lat[k_i])
+                    p_x = 0.5 * (
+                        scipy_erf_np((x_hi[valid_y] - mu_xc) / (sx_cond[k_i] * math.sqrt(2.0)))
+                        - scipy_erf_np((x_lo[valid_y] - mu_xc) / (sx_cond[k_i] * math.sqrt(2.0)))
+                    )
+                    phi_y = np.exp(-0.5 * ((y_v - mu_lat[k_i]) / sy[k_i]) ** 2) / (math.sqrt(2.0 * math.pi) * sy[k_i])
+                    mass_in_disc = float(np.sum(wy_v * phi_y * np.maximum(p_x, 0.0)))
+                    p_in_disc[k_i] = float(np.clip(mass_in_disc / norm_k_exact[k_i], 0.0, 1.0))
+
+                # Exact cell-disc intersection fraction for background component K
+                lon_edges_bg = np.linspace(c.min_lon, c.max_lon, c.n_grid_lon + 1)
+                lat_edges_bg = np.linspace(c.min_lat, c.max_lat, c.n_grid_lat + 1)
+                dlon_b = (c.max_lon - c.min_lon) / c.n_grid_lon
+                dlat_b = (c.max_lat - c.min_lat) / c.n_grid_lat
+                cell_area_b = dlon_b * dlat_b
+                bg_cell_np = self.bg_cell_probs.detach().cpu().numpy().astype(np.float64)
+                gl16_x, gl16_w = np.polynomial.legendre.leggauss(16)
+                bg_disc_mass = 0.0
+                for idx_c in range(bg_cell_np.size):
+                    i_la, i_lo = divmod(idx_c, c.n_grid_lon)
+                    cy0 = max(lat_edges_bg[i_la], lat_disc_lo)
+                    cy1 = min(lat_edges_bg[i_la + 1], lat_disc_hi)
+                    if cy1 <= cy0 + 1e-12:
+                        continue
+                    ys_c = 0.5 * (cy1 - cy0) * gl16_x + 0.5 * (cy1 + cy0)
+                    wy_c = 0.5 * (cy1 - cy0) * gl16_w
+                    rem_c = np.sqrt(np.maximum(local_radius_km ** 2 - ((ys_c - site_lat) * 110.57) ** 2, 0.0))
+                    dx_c = rem_c / max(111.32 * cos_lat, 1e-6)
+                    cx0 = np.maximum(lon_edges_bg[i_lo], site_lon - dx_c)
+                    cx1 = np.minimum(lon_edges_bg[i_lo + 1], site_lon + dx_c)
+                    area_inter = float(np.sum(wy_c * np.maximum(cx1 - cx0, 0.0)))
+                    bg_disc_mass += bg_cell_np[idx_c] * (area_inter / max(cell_area_b, 1e-15))
+                p_in_disc[K] = float(np.clip(bg_disc_mass, 0.0, 1.0))
+
             # A6.2: Zero negligible components (< 1e-6) deterministically so no draw ever needs fallback!
             p_in_disc = np.where(p_in_disc < 1e-6, 0.0, p_in_disc)
 
@@ -1707,7 +1825,12 @@ def erfinv_np(x: np.ndarray) -> np.ndarray:
 
 
 def vicreg_anti_collapse_loss(z: torch.Tensor, target_std: float = 1.0) -> torch.Tensor:
-    """Explicit variance-hinge + off-diagonal covariance decorrelation on backbone z."""
+    """Explicit variance-hinge + off-diagonal covariance decorrelation on backbone z.
+
+    Audit JEPA F10: when batch size ``n <= d`` (rank-deficient empirical covariance),
+    applies shrinkage scaling ``min(1, (n - 1) / d)`` to the off-diagonal covariance
+    penalty so sampling noise from small batches cannot spuriously collapse valid modes.
+    """
     n, d = z.shape
     if n < 4:
         return z.new_zeros(())
@@ -1716,7 +1839,8 @@ def vicreg_anti_collapse_loss(z: torch.Tensor, target_std: float = 1.0) -> torch
     var_loss = F.relu(target_std - std).mean()
     cov = (zc.T @ zc) / (n - 1)
     off_diag = cov - torch.diag(torch.diag(cov))
-    cov_loss = (off_diag.pow(2).sum()) / d
+    shrink = min(1.0, float(n - 1) / max(float(d), 1.0))
+    cov_loss = shrink * (off_diag.pow(2).sum()) / d
     return var_loss + 0.25 * cov_loss
 
 
@@ -1912,12 +2036,15 @@ class TwoScaleHJEPA(nn.Module):
             batch["events"], batch["event_mask"], batch["long_history"], batch.get("excitation")
         )
         h = batch["horizon_days"] if horizon_days is None else horizon_days
+        # Audit L0 F04: use long-lookback parent buffer for Hawkes triggering when present.
+        p_ev = batch.get("parent_events", batch["events"])
+        p_mk = batch.get("parent_mask", batch["event_mask"])
         par = self.pp_head(
             z_slow,
             z_fast,
             h,
-            events=batch["events"],
-            event_mask=batch["event_mask"],
+            events=p_ev,
+            event_mask=p_mk,
             n_volterra_grid=n_volterra_grid,
             t_max_override=t_max_override,
         )
@@ -1956,7 +2083,9 @@ class TwoScaleHJEPA(nn.Module):
             z_fast, tgt_fast, h
         )
 
-        par = self.pp_head(z_slow, z_fast, h, events=batch["events"], event_mask=batch["event_mask"])
+        p_ev = batch.get("parent_events", batch["events"])
+        p_mk = batch.get("parent_mask", batch["event_mask"])
+        par = self.pp_head(z_slow, z_fast, h, events=p_ev, event_mask=p_mk)
         fut = batch["future_events"]
         ll = self.pp_head.log_likelihood(
             par,
@@ -1969,8 +2098,8 @@ class TwoScaleHJEPA(nn.Module):
             future_count=batch.get("future_count"),
             ht_scale=batch.get("ht_scale"),
             fut_dt=fut[..., 0],
-            past_events=batch["events"],
-            past_mask=batch["event_mask"],
+            past_events=p_ev,
+            past_mask=p_mk,
             teacher_forced_hawkes=True,
         )
         loss_pp = -ll.mean() / 12.0
@@ -2026,11 +2155,17 @@ class TwoScaleHJEPA(nn.Module):
         oof_epochs: int = 16,
         l2_reg: float = 0.80,
         seed: int = 0,
+        mono_weight: float = 0.0,
+        fit_scalar: bool = False,
     ) -> dict[str, float]:
-        """Calibrate ``disp_r`` (``r(z_t) = softplus(W_r z_t)``) via strictly pre-test OOF NB MLE.
+        """Calibrate ``disp_r`` (``r(z_t) = softplus(W_r z_t)``) via pre-test OOF NB MLE.
 
-        Avoids in-sample count-memorization bias by generating out-of-fold rate predictions
-        ``mu_oof`` strictly inside ``train_indices`` before fitting ``W_r`` against ``z_t``.
+        Audit L0 F06 / JEPA F9: out-of-fold rate predictions ``mu_oof`` come from time-blocked
+        fold models (avoiding in-sample rate overfitting), while the covariate latents ``z_tr``
+        are extracted from THIS main model's own frozen encoder so ``W_r`` lives strictly in
+        the main model's latent coordinate system (fixing cross-fold latent rotation mismatch).
+        The ad-hoc correlation prior is disabled by default (``mono_weight=0.0``), and
+        ``fit_scalar=True`` fits a single constant NB dispersion parameter.
         """
         from torch.utils.data import DataLoader
 
@@ -2040,9 +2175,6 @@ class TwoScaleHJEPA(nn.Module):
             tr_idx = np.asarray(train_indices, dtype=int)
             n_tr = len(tr_idx)
             oof_mu = np.zeros(n_tr, dtype=np.float32)
-            # A7: Store strictly out-of-fold covariates z_oof & exc_oof inside the fold loop!
-            oof_z = np.zeros((n_tr, self.cfg.dim_slow + self.cfg.dim_fast), dtype=np.float32)
-            oof_exc = np.zeros(n_tr, dtype=np.float32)
             oof_y = np.array([float(cached_items[int(i)]["future_count"]) for i in tr_idx], dtype=np.float32)
 
             folds = np.array_split(np.arange(n_tr), max(2, int(n_folds)))
@@ -2069,21 +2201,24 @@ class TwoScaleHJEPA(nn.Module):
                         fold_model.update_target_ema()
 
                 fold_model.eval()
-                preds_val, z_val_list, exc_val_list = [], [], []
+                preds_val = []
                 with torch.no_grad():
                     for batch_v in DataLoader([cached_items[i] for i in val_sub_idx], batch_size=64, shuffle=False):
                         par_v = fold_model.decode_intensity(batch_v)
                         preds_val.extend(par_v["total"].cpu().numpy().tolist())
-                        z_val_list.append(torch.cat([par_v["z_slow"], par_v["z_fast"]], dim=-1).cpu().numpy())
-                        exc_val_list.append(par_v["exc_k"].sum(dim=-1).cpu().numpy())
                 oof_mu[val_pos] = np.asarray(preds_val, dtype=np.float32)
-                oof_z[val_pos] = np.concatenate(z_val_list, axis=0)
-                oof_exc[val_pos] = np.concatenate(exc_val_list, axis=0)
 
             was_training = self.training
             self.eval()
-            z_tr = torch.from_numpy(oof_z)
-            exc_tr = torch.from_numpy(oof_exc)
+            # Extract latents from THIS main model's frozen encoder (aligned latent space!)
+            z_main_list, exc_main_list = [], []
+            with torch.no_grad():
+                for batch_m in DataLoader([cached_items[int(i)] for i in tr_idx], batch_size=64, shuffle=False):
+                    par_m = self.decode_intensity(batch_m)
+                    z_main_list.append(torch.cat([par_m["z_slow"], par_m["z_fast"]], dim=-1).cpu().numpy())
+                    exc_main_list.append(par_m["exc_k"].sum(dim=-1).cpu().numpy())
+            z_tr = torch.from_numpy(np.concatenate(z_main_list, axis=0).astype(np.float32))
+            exc_tr = torch.from_numpy(np.concatenate(exc_main_list, axis=0).astype(np.float32))
             mu_t = torch.from_numpy(oof_mu)
             y_t = torch.from_numpy(oof_y)
 
@@ -2093,14 +2228,16 @@ class TwoScaleHJEPA(nn.Module):
                 self.pp_head.disp_r.weight.zero_()
                 self.pp_head.disp_r.bias.fill_(2.5)
 
-            opt_r = torch.optim.AdamW(self.pp_head.disp_r.parameters(), lr=0.03, weight_decay=0.0)
+            params_r = [self.pp_head.disp_r.bias] if fit_scalar else list(self.pp_head.disp_r.parameters())
+            opt_r = torch.optim.AdamW(params_r, lr=0.03, weight_decay=0.0)
             for _ in range(300):
                 lin_r = self.pp_head.disp_r(z_tr).squeeze(-1)
                 r_pred = F.softplus(lin_r).clamp(0.15, 250.0)
                 nll_nb = -self.pp_head.nb_count_log_pmf(y_t, mu_t, r_pred).mean()
-                corr_cov = (lin_r - lin_r.mean()) * exc_norm
-                mono_pen = F.relu(corr_cov.mean() + 0.35)
-                reg = l2_reg * self.pp_head.disp_r.weight.pow(2).sum() + 0.15 * mono_pen
+                reg = l2_reg * self.pp_head.disp_r.weight.pow(2).sum()
+                if mono_weight > 0.0:
+                    corr_cov = (lin_r - lin_r.mean()) * exc_norm
+                    reg = reg + mono_weight * F.relu(corr_cov.mean() + 0.35)
                 loss_r = nll_nb + reg
                 opt_r.zero_grad()
                 loss_r.backward()
@@ -2265,6 +2402,20 @@ class ParametricExcitationBaseline:
         return ll, mu
 
 
+def _zechar_poisson_s_stat(cell_counts: np.ndarray, lam_cell: np.ndarray) -> np.ndarray:
+    """Exact Zechar et al. (2010, Eqs. 12, 20-21) Poisson S-test joint log-likelihood.
+
+    L(omega | lambda) = sum_c [-lambda_c + omega_c log(lambda_c) - log(omega_c!)].
+    Audit L0 F09: retains the ``-sum_c log(omega_c!)`` combinatorial penalty so clustered
+    cell counts are scored identically to pyCSEP.
+    """
+    from scipy.special import gammaln
+
+    counts = np.asarray(cell_counts, dtype=np.float64)
+    lam = np.maximum(np.asarray(lam_cell, dtype=np.float64), 1e-15)
+    return np.sum(-lam + counts * np.log(lam) - gammaln(counts + 1.0), axis=-1)
+
+
 def csep_iid_s_quantiles(
     expected_cell_probs: np.ndarray,
     future_events_list: list[np.ndarray],
@@ -2272,8 +2423,14 @@ def csep_iid_s_quantiles(
     n_sim: int = 250,
     seed: int = 0,
 ) -> np.ndarray:
-    """Conditionally i.i.d. multinomial CSEP S-test quantile baseline (Zechar et al. 2010)."""
+    """Conditionally i.i.d. multinomial CSEP S-test quantile baseline (Zechar et al. 2010).
+
+    Audit L0 F09: uses the exact Zechar (2010) Poisson log-likelihood statistic including
+    ``-sum_c log(omega_c!)`` with ``lambda_c = N_obs * p_c`` and simulated catalogs drawn
+    directly from the forecast spatial distribution ``p_c``.
+    """
     rng = np.random.default_rng(seed)
+    n_cells_cfg = cfg.n_grid_lat * cfg.n_grid_lon
     quantiles = []
     for w_idx, evs in enumerate(future_events_list):
         n_obs = len(evs)
@@ -2281,15 +2438,36 @@ def csep_iid_s_quantiles(
             continue
         p_cell = np.maximum(expected_cell_probs[w_idx].ravel(), 1e-12)
         p_cell = p_cell / p_cell.sum()
+        lam_cell = n_obs * p_cell
         lats, lons = evs[:, 1], evs[:, 2]
         i_lat = np.clip(((lats - cfg.min_lat) / (cfg.max_lat - cfg.min_lat) * cfg.n_grid_lat).astype(int), 0, cfg.n_grid_lat - 1)
         i_lon = np.clip(((lons - cfg.min_lon) / (cfg.max_lon - cfg.min_lon) * cfg.n_grid_lon).astype(int), 0, cfg.n_grid_lon - 1)
         obs_cells = i_lat * cfg.n_grid_lon + i_lon
-        obs_ll = float(np.sum(np.log(p_cell[obs_cells])))
-        sim_draws = rng.choice(len(p_cell), size=(n_sim, n_obs), p=p_cell)
-        sim_lls = np.sum(np.log(p_cell[sim_draws]), axis=1)
+        obs_counts = np.bincount(obs_cells, minlength=n_cells_cfg)
+        obs_ll = float(_zechar_poisson_s_stat(obs_counts, lam_cell))
+        sim_counts = rng.multinomial(n_obs, p_cell, size=n_sim)
+        sim_lls = _zechar_poisson_s_stat(sim_counts, lam_cell[None, :])
         quantiles.append(float(np.mean(sim_lls <= obs_ll + 1e-9)))
     return np.asarray(quantiles, dtype=np.float64)
+
+
+def csep_forecast_s_quantiles(
+    pp_head: AnisotropicPointProcessHead,
+    par_list: list[dict[str, torch.Tensor]],
+    future_events_list: list[np.ndarray],
+    horizons_days: float | list[float] = 7.0,
+    n_sim: int = 250,
+    seed: int = 0,
+) -> np.ndarray:
+    """Forecast-consistent CSEP S-test (audit L0 F01 / F09): simulates null catalogs directly
+    from the forecast model's own spatial distribution ``spatial_cell_probs(par)`` and scores
+    with the exact Zechar (2010) Poisson log-likelihood statistic ``L(omega | N_obs * p_cell)``.
+    """
+    probs = np.stack(
+        [pp_head.spatial_cell_probs(par)[0].detach().cpu().numpy().astype(np.float64) for par in par_list],
+        axis=0,
+    )
+    return csep_iid_s_quantiles(probs, future_events_list, pp_head.cfg, n_sim=n_sim, seed=seed)
 
 
 def csep_clustered_etas_s_quantiles(
@@ -2305,14 +2483,14 @@ def csep_clustered_etas_s_quantiles(
 ) -> np.ndarray:
     """Clustered Hawkes/ETAS daughter-swarm CSEP S-test rollout quantiles (Savran et al. 2020).
 
-    Replaces conditionally i.i.d. multinomial draws with parent immigrant seeds sampled
-    from ``p_cell`` followed by magnitude-scaled ETAS productivity cascades and
-    Wells-Coppersmith / Utsu-Seki anisotropic rupture-zone daughter dispersal so sharp
-    fault-aligned priors are not falsely rejected when conjugate cross-fault swarms
-    concentrate inside 1-2 grid cells.
+    Uses the exact Zechar (2010) Poisson log-likelihood statistic (audit L0 F09) while
+    modeling within-window spatial clustering around parent seeds drawn from ``p_cell``.
+    Note (audit L0 F01): for strict forecast-consistent CSEP testing against the model's
+    own spatial density without external clustering assumptions, use ``csep_forecast_s_quantiles``.
     """
     rng = np.random.default_rng(seed)
     n_lat, n_lon = cfg.n_grid_lat, cfg.n_grid_lon
+    n_cells = n_lat * n_lon
     dlon = (cfg.max_lon - cfg.min_lon) / n_lon
     dlat = (cfg.max_lat - cfg.min_lat) / n_lat
     beta = b_val * LN10
@@ -2326,13 +2504,14 @@ def csep_clustered_etas_s_quantiles(
             continue
         p_cell = np.maximum(expected_cell_probs[w_idx].ravel(), 1e-12)
         p_cell = p_cell / p_cell.sum()
-        log_p_cell = np.log(p_cell)
+        lam_cell = n_obs * p_cell
 
         lats, lons = evs[:, 1], evs[:, 2]
         i_lat = np.clip(((lats - cfg.min_lat) / (cfg.max_lat - cfg.min_lat) * n_lat).astype(int), 0, n_lat - 1)
         i_lon = np.clip(((lons - cfg.min_lon) / (cfg.max_lon - cfg.min_lon) * n_lon).astype(int), 0, n_lon - 1)
         obs_cells = i_lat * n_lon + i_lon
-        obs_ll = float(np.sum(log_p_cell[obs_cells]))
+        obs_counts = np.bincount(obs_cells, minlength=n_cells)
+        obs_ll = float(_zechar_poisson_s_stat(obs_counts, lam_cell))
 
         sim_lls = np.empty(n_sim, dtype=np.float64)
         for s in range(n_sim):
@@ -2371,7 +2550,8 @@ def csep_clustered_etas_s_quantiles(
             sim_lat = np.clip(plat[ev_par] + dlat_ev, cfg.min_lat + 1e-5, cfg.max_lat - 1e-5)
             si_lat = np.clip(((sim_lat - cfg.min_lat) / (cfg.max_lat - cfg.min_lat) * n_lat).astype(int), 0, n_lat - 1)
             si_lon = np.clip(((sim_lon - cfg.min_lon) / (cfg.max_lon - cfg.min_lon) * n_lon).astype(int), 0, n_lon - 1)
-            sim_lls[s] = float(np.sum(log_p_cell[si_lat * n_lon + si_lon]))
+            sim_counts = np.bincount(si_lat * n_lon + si_lon, minlength=n_cells)
+            sim_lls[s] = float(_zechar_poisson_s_stat(sim_counts, lam_cell))
 
         quantiles.append(float(np.mean(sim_lls <= obs_ll + 1e-9)))
     return np.asarray(quantiles, dtype=np.float64)

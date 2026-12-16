@@ -129,17 +129,17 @@ def composite_im_for_state(
 
 
 def calibrated_park_ang_im_proxy(im_eff: float, eta_eff: float) -> tuple[float, float]:
-    """Calibrated Hill-law IM-to-Park-Ang damage increment ``(mean, std)`` matched to 3-story MDOF truth (T1-3)."""
+    """Calibrated Hill-law IM-to-Park-Ang damage increment ``(mean, std)`` matched to audited 3-story MDOF truth (T1-3)."""
     if im_eff <= 0.02:
         return 0.0, 0.0
     mu = max(im_eff / max(eta_eff, 0.05), 0.0)
-    # Fitted to mdof_3story_response Park-Ang increments across eta in [0.18, 0.32], Sa in [0.05g, 1.5g]
-    a_sat = 0.4486
-    m0 = 2.0678
-    k_pow = 3.3074
+    # Fitted to audited BSSA14 + exact-Sa(T1) + plastic-only-E_H mdof_3story_response Park-Ang increments
+    a_sat = 0.4272
+    m0 = 3.1668
+    k_pow = 4.9405
     mk = mu ** k_pow
     d_mean = float(a_sat * mk / (mk + m0 ** k_pow))
-    d_std = float(min(0.095, 0.006 + 0.35 * d_mean))
+    d_std = float(min(0.120, 0.006 + 0.55 * d_mean))
     return d_mean, d_std
 
 

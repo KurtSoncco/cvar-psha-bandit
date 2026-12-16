@@ -77,23 +77,26 @@ def run_continuous(cfg: dict, config_path: Path | None = None) -> dict:
         "QR-SRM AIS": [],
     }
 
+    alpha = 1.0 - gt.target_rate / env_gt.spec.nu
+
     for rep in range(n_reps):
         rep_seed = seed + 1000 * (rep + 1)
         print(f"\nReplication {rep + 1}/{n_reps} (seed={rep_seed})")
 
         env = continuous_env_from_config(cfg, np.random.default_rng(rep_seed))
-        method_runs["Naive MC"].append(run_continuous_mc(env, gt.v95, budget, eval_every=eval_every))
+        method_runs["Naive MC"].append(run_continuous_mc(env, None, budget, eval_every=eval_every, alpha=alpha))
 
         env = continuous_env_from_config(cfg, np.random.default_rng(rep_seed + 10))
         method_runs["Disagg-IS oracle"].append(
-            run_continuous_oracle(env, gt.v95, budget, oracle_proposal, eval_every=eval_every)
+            run_continuous_oracle(env, gt.v95, budget, oracle_proposal, eval_every=eval_every, alpha=alpha)
         )
 
+        # Audit §6.6: adaptive methods track VaR online via SNIS (no oracle gt.v95 passed).
         env = continuous_env_from_config(cfg, np.random.default_rng(rep_seed + 1))
         method_runs["G-PMC AIS"].append(
             run_gpmc_ais(
                 env,
-                gt.v95,
+                None,
                 budget,
                 batch_size=int(gpmc_cfg.get("batch_size", 300)),
                 smoothing=float(gpmc_cfg.get("smoothing", 0.5)),
@@ -101,6 +104,7 @@ def run_continuous(cfg: dict, config_path: Path | None = None) -> dict:
                 defensive_eps=float(gpmc_cfg.get("defensive_eps", 0.1)),
                 target=str(gpmc_cfg.get("target", "disagg")),
                 eval_every=eval_every,
+                alpha=alpha,
             )
         )
 
@@ -108,16 +112,17 @@ def run_continuous(cfg: dict, config_path: Path | None = None) -> dict:
         method_runs["Hierarchical JEPA-CVaR"].append(
             run_jepa_cvar(
                 env,
-                gt.v95,
+                None,
                 budget,
                 manager_lr=float(jepa_cfg.get("manager_lr", 0.02)),
                 worker_lr=float(jepa_cfg.get("worker_lr", 0.08)),
                 std_start=float(jepa_cfg.get("std_start", 0.9)),
                 std_end=float(jepa_cfg.get("std_end", 0.35)),
                 jepa_train_every=int(jepa_cfg.get("jepa_train_every", 16)),
-                # No true_cvar: the method must not see the ground truth (audit V3).
+                # No true_cvar or oracle v95: the method must not see ground truth (audit V3 / §6.6).
                 eval_every=eval_every,
                 seed=rep,
+                alpha=alpha,
             )
         )
 
@@ -125,7 +130,7 @@ def run_continuous(cfg: dict, config_path: Path | None = None) -> dict:
         method_runs["Hierarchical JEPA-CVaR v2"].append(
             run_jepa_cvar_v2(
                 env,
-                gt.v95,
+                None,
                 budget,
                 batch_size=int(jepa_cfg.get("v2_batch_size", 300)),
                 smoothing=float(jepa_cfg.get("v2_smoothing", 0.5)),
@@ -139,6 +144,7 @@ def run_continuous(cfg: dict, config_path: Path | None = None) -> dict:
                 tilt_cap=jepa_cfg.get("v2_tilt_cap", 1.0),
                 eval_every=eval_every,
                 seed=rep,
+                alpha=alpha,
             )
         )
 
@@ -146,7 +152,7 @@ def run_continuous(cfg: dict, config_path: Path | None = None) -> dict:
         method_runs["CVaR-BF AIS"].append(
             run_cvar_bf_ais(
                 env,
-                gt.v95,
+                None,
                 budget,
                 learning_rate=float(cvar_bf_cfg.get("learning_rate", 0.05)),
                 beta_lr=float(cvar_bf_cfg.get("beta_lr", 0.03)),
@@ -161,15 +167,16 @@ def run_continuous(cfg: dict, config_path: Path | None = None) -> dict:
                 delta_max=float(cvar_bf_cfg.get("delta_max", 0.5)),
                 defensive_eps=float(cvar_bf_cfg.get("defensive_eps", 0.1)),
                 eval_every=eval_every,
+                alpha=alpha,
             )
         )
 
         env = continuous_env_from_config(cfg, np.random.default_rng(rep_seed + 5))
-        tail_alpha = 1.0 - float(cfg.get("percentile", 0.95))
+        tail_alpha = 1.0 - alpha
         method_runs["QR-SRM AIS"].append(
             run_qr_srm_ais(
                 env,
-                gt.v95,
+                None,
                 budget,
                 batch_size=int(qr_srm_cfg.get("batch_size", 300)),
                 smoothing=float(qr_srm_cfg.get("smoothing", 0.5)),
@@ -187,7 +194,6 @@ def run_continuous(cfg: dict, config_path: Path | None = None) -> dict:
     # Audit L4 F4/F5: CVaR at a VaR estimated from each method's weighted sample
     # (Hong 2014), not the tail mean at the oracle gt.v95. The level is the one
     # that defines gt.v95: nu * P(Y > v) = target_rate.
-    alpha = 1.0 - gt.target_rate / env_gt.spec.nu
     for runs in method_runs.values():
         for r in runs:
             r.metrics = reestimate_at_level(r.metrics, alpha)

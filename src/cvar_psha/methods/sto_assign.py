@@ -338,7 +338,7 @@ def _run_categorical_sto(
     mus: np.ndarray,
     sigmas: np.ndarray,
     sample_y,
-    v95: float,
+    v95: float | None,
     budget: int,
     fan_size: int,
     group_size: int,
@@ -354,6 +354,7 @@ def _run_categorical_sto(
     eval_every: int,
     name: str,
     reward_fn,
+    alpha: float = 0.95,
 ) -> MethodResult:
     if identity_bias <= 0.0:
         # Keep ~99% probability on the native leaf at init so q_hat is a
@@ -361,7 +362,7 @@ def _run_categorical_sto(
         # tree onto a mid-μ pessimistic GMM.
         identity_bias = math.log(max(n_leaves - 1, 1) * 99.0)
 
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
     q = prior.copy()
     q = q / q.sum()
     net = _AssignmentNet(n_leaves, hidden, rng)
@@ -380,10 +381,13 @@ def _run_categorical_sto(
         mu_s = mus[idx]
         sig_s = sigmas[idx]
         prior_s = prior[idx]
+        v_thr = tracker.current_threshold()
+        if not np.isfinite(v_thr):
+            v_thr = float(np.quantile(ys, alpha))
         assigned, buf = _assign_fan(
-            net, idx, mu_s, sig_s, prior_s, ys, v95, group_size, identity_bias, rng
+            net, idx, mu_s, sig_s, prior_s, ys, v_thr, group_size, identity_bias, rng
         )
-        q_hat = _leaf_masses(assigned, iw, ys, v95, n_leaves)
+        q_hat = _leaf_masses(assigned, iw, ys, v_thr, n_leaves)
         if q_hat is not None:
             q_hat = (1.0 - defensive_eps) * q_hat + defensive_eps * prior
             q_hat = np.clip(q_hat, 1e-8, None)
@@ -394,7 +398,7 @@ def _run_categorical_sto(
             n_effective.append(int((q_hat > (1.0 / max(n_leaves, 1) * 0.25)).sum()))
         history.append(q.copy())
 
-        rewards = np.array([reward_fn(float(y_i), float(w_i), v95) for y_i, w_i in zip(ys, iw)])
+        rewards = np.array([reward_fn(float(y_i), float(w_i), v_thr) for y_i, w_i in zip(ys, iw)])
         r_max = max(float(np.max(np.abs(rewards))), 1e-8)
         r_scaled = rewards / r_max
         g_ret = float(r_scaled.mean())
@@ -432,7 +436,7 @@ def _run_categorical_sto(
 
 def run_sto_assign(
     env: LogicTreeEnv,
-    v95: float,
+    v95: float | None,
     budget: int,
     fan_size: int = 128,
     group_size: int = 4,
@@ -446,6 +450,7 @@ def run_sto_assign(
     entropy_coef: float = 0.02,
     kl_stop: float = 0.05,
     eval_every: int = 200,
+    alpha: float = 0.95,
 ) -> MethodResult:
     """1-node CO-STC: assign a fan of GMM-arm samples onto K leaves."""
     return _run_categorical_sto(
@@ -471,12 +476,13 @@ def run_sto_assign(
         eval_every=eval_every,
         name="CO-STC",
         reward_fn=tail_reward,
+        alpha=alpha,
     )
 
 
 def run_tree_sto_assign(
     env: TreeLogicEnv,
-    v95: float,
+    v95: float | None,
     budget: int,
     fan_size: int = 128,
     group_size: int = 4,
@@ -490,6 +496,7 @@ def run_tree_sto_assign(
     entropy_coef: float = 0.02,
     kl_stop: float = 0.05,
     eval_every: int = 200,
+    alpha: float = 0.95,
 ) -> MethodResult:
     """3-node CO-STC: assign a fan of complete paths onto the 12 tree leaves."""
     mus = np.array([env.leaf_params(p)[0] for p in env.paths], dtype=float)
@@ -521,4 +528,5 @@ def run_tree_sto_assign(
         eval_every=eval_every,
         name="CO-STC",
         reward_fn=path_tail_reward,
+        alpha=alpha,
     )

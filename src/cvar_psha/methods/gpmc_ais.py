@@ -17,7 +17,7 @@ from cvar_psha.core.result import MethodResult
 
 def run_gpmc_ais(
     env: ContinuousEpistemicEnv,
-    v95: float,
+    v95: float | None,
     budget: int,
     batch_size: int = 300,
     smoothing: float = 0.5,
@@ -27,12 +27,13 @@ def run_gpmc_ais(
     target: str = "disagg",
     eval_every: int = 200,
     log_samples: bool = False,
+    alpha: float = 0.99,
 ) -> MethodResult:
     """`log_samples=True` additionally stores every (theta, y, iw) drawn
     across the whole run in extras -- needed to reconstruct hazard curves
     (mean and fractile, at any threshold) post-hoc from a single run
     instead of re-running per threshold; see hazard_curve.py."""
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
     prior = env.prior
     dim = env.theta_dim
     mean = env.spec.prior_means.copy()
@@ -78,10 +79,13 @@ def run_gpmc_ais(
             log_iws.append(iw.copy())
         n_done += m
 
+        v_thr = tracker.current_threshold()
+        if not np.isfinite(v_thr):
+            v_thr = float(np.quantile(ys, alpha))
         if target == "cvar":
-            relevance = env.tail_mean(thetas, v95)
+            relevance = env.tail_mean(thetas, v_thr)
         else:
-            relevance = env.exceedance_prob(thetas, v95)
+            relevance = env.exceedance_prob(thetas, v_thr)
         target_unnorm = prior_pdf * relevance
         pmc_w = target_unnorm / np.clip(q_mix_pdf, 1e-300, None)
         moments = weighted_gaussian_moments(

@@ -122,7 +122,7 @@ def _project_chance_qp(
 
 def run_cvar_bf_ais(
     env: ContinuousEpistemicEnv,
-    v95: float,
+    v95: float | None,
     budget: int,
     learning_rate: float = 0.05,
     beta_lr: float = 0.03,
@@ -138,6 +138,7 @@ def run_cvar_bf_ais(
     eval_every: int = 200,
     lr_decay_horizon_frac: float = 0.5,
     tail_avg_frac: float = 0.3,
+    alpha: float = 0.99,
 ) -> MethodResult:
     """RL actor + CVaR-BF chance-constraint projection over continuous θ.
 
@@ -147,7 +148,7 @@ def run_cvar_bf_ais(
     by REINFORCE on the scalar tail reward. Gradients through an *active*
     projection also flow into β and Δ (the filter is the applied policy).
     """
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
     theta_dim = env.theta_dim
     spec = env.spec
     mu0_eff = float(sadigh_ln_pga_median(6.5, spec.distance_km))
@@ -179,15 +180,19 @@ def run_cvar_bf_ais(
         beta = beta_min + span_b * _sigmoid(logit_beta)
         delta = delta_max * _sigmoid(logit_delta)
 
+        v_thr = tracker.current_threshold()
         _, sigma_at_nom = env.leaf_params(mu_nom[None, :])
-        mu_star, active, floor = _project_chance_qp(
-            mu_nom,
-            float(sigma_at_nom[0]),
-            mu0_eff,
-            v95,
-            beta,
-            delta,
-        )
+        if np.isfinite(v_thr) and v_thr > 0.0:
+            mu_star, active, floor = _project_chance_qp(
+                mu_nom,
+                float(sigma_at_nom[0]),
+                mu0_eff,
+                v_thr,
+                beta,
+                delta,
+            )
+        else:
+            mu_star, active, floor = mu_nom.copy(), False, -np.inf
         if active:
             n_active += 1
         mean_history.append(mu_star.copy())
@@ -209,7 +214,10 @@ def run_cvar_bf_ais(
         iw = importance_weight(prior_pdf, max(q_pdf, 1e-300))
         tracker.update(y, iw)
 
-        r = tail_reward(y, iw, v95)
+        v_thr_post = tracker.current_threshold()
+        if not np.isfinite(v_thr_post):
+            continue
+        r = tail_reward(y, iw, v_thr_post)
         r_max = max(r_max, abs(r), 1e-8)
         r_scaled = r / r_max
         advantage = r_scaled - baseline

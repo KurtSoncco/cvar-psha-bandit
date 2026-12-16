@@ -3,24 +3,25 @@
 Implements LeCun's hierarchical latent Model Predictive Control over the
 factorized state ``(z_eq, b(theta_a))``:
 
-1. **Compound-Poisson Window Risk Propagator**: Maps single-event importance-sampled
-   loss realizations ``{(y_i, w_i)}`` and L0's predicted window event count
-   ``Lambda(z_eq, Delta)`` to the exact window-maximum loss distribution
-   ``F_W(y) = exp(-Lambda * P(Y_cond > y))``, integrating over particle belief
-   uncertainty ``b(theta_a)``.
+1. **Compound-Poisson / Negative-Binomial Window Risk Propagator**: Maps single-event
+   importance-sampled loss realizations ``{(y_i, w_i)}``, L0's predicted window event
+   count ``Lambda(z_eq, Delta)``, and endogenous dispersion ``r(z_eq)`` to the exact
+   posterior-predictive window-maximum loss survival curve
+   ``1 - F_W(y) = E_{theta ~ b}[1 - F_W(y | theta)]``, discretized window-PMF
+   Fissler-Ziegel score (D10), and comonotone-marks lower bracket (A29-A30).
 2. **Macro Strategic Planner (Annual / Multi-Year)**: Uses slow tectonic latent
    ``z_slow`` to decide capital ``seismic_retrofit`` vs. ``minor_repair`` vs. ``noop``
    and sets the operational tail-risk subgoal ``r_bar_op`` passed top-down to the
    Meso controller.
-3. **Meso Operational Controller (1-7 Day Sequence Mode)**: Uses fast undeclustered
-   sequence latent ``z_fast`` to compute the **two-stage Value of Information (VoI)**
-   of ``inspect_shm_ndt`` / ``inspect_visual`` (inspect first, then conditionally
-   close/repair if posterior belief reveals severe damage) vs. immediate
-   ``temporary_closure``, ``minor_repair``, or ``noop`` under the hard constraint
-   ``CVaR_alpha[W_{t:t+Delta} | b_t, a] <= r_bar_op``.
-4. **Decentralized Multi-Site Portfolio Coordinator (``DDMAC`` Lagrangian Dual)**:
-   Allocates a finite emergency inspection/closure budget across the 10-site
-   California portfolio during mainshock-aftershock crises.
+3. **Meso Operational Controller & Multi-Step EO-JEPA Rollout (1-7 Day Sequence Mode)**:
+   Uses fast undeclustered sequence latent rollouts ``{z_fast,t+k}`` to compute
+   exact 17-pt truncated-mixture two-stage Value of Information (VoI, A33-A34) and
+   receding-horizon belief rollouts respecting construction lead-time fatigue ordering
+   (D12) and unified Park-Ang damage transitions (A35, F7).
+4. **Portfolio Coordinator (Exact MCKP DP + Common-Shock Rockafellar-Uryasev)**:
+   Combines Exact Multiple-Choice Knapsack Dynamic Programming (A36) with spatially
+   correlated common-shock portfolio spectra and Rockafellar-Uryasev tail subgradient
+   refinement (D13).
 """
 from __future__ import annotations
 
@@ -33,13 +34,14 @@ import numpy as np
 
 _CACHE_UID_COUNTER = itertools.count(1)
 
-from cvar_psha.core.scoring import fissler_ziegel_score
+from cvar_psha.core.scoring import fissler_ziegel_score, weighted_quantile
 from cvar_psha.envs.asset_pomdp import (
     ACTION_NAME_TO_ID,
     ACTIONS,
     ParticleBeliefState,
     PortfolioSiteSpec,
     apply_physical_action,
+    park_ang_damage_increment,
 )
 from cvar_psha.eq_jepa.l2_generator import (
     LatentL2Generator,
@@ -52,16 +54,88 @@ from cvar_psha.eq_jepa.l3_multifidelity import AssetCapacityState, MultiFidelity
 @dataclass
 class HJEPAMPCConfig:
     alpha: float = 0.99
-    macro_cvar_cap: float = 0.28       # Annual acceptable CVaR_0.99 cap
-    meso_cvar_cap: float = 0.08        # 7-day operational acceptable CVaR_0.99 cap
-    dual_penalty_lambda: float = 6.0   # Augmented-Lagrangian safety violation weight
+    macro_cvar_cap: float = 0.28            # Annual acceptable CVaR_0.99 cap
+    meso_cvar_cap: float = 0.08             # 7-day operational acceptable CVaR_0.99 cap
+    dual_penalty_lambda: float = 6.0        # Augmented-Lagrangian safety violation weight
     n_scenario_samples: int = 320
-    n_belief_quad: int = 5             # Quantile particles from b(theta_a) for belief expectation
-    n_voi_quad: int = 5                # Gauss-Hermite observation nodes for two-stage VoI
-    rollout_horizon: int = 3           # Multi-step belief-space planning horizon H
-    discount_gamma: float = 0.96       # Step discount factor for receding-horizon rollouts
-    aging_rate_yr: float = 0.015       # Expected annual aging drift during belief rollouts
-    retrofit_lead_steps: int = 0       # Capital retrofit construction lead-time (0=instant, 1=completes next step)
+    n_belief_quad: int = 5                  # Quantile particles when n_particles > 64
+    n_voi_quad: int = 5                     # Rollout VoI nodes (single-step compute_inspection_voi uses >=17-pt A34 grid)
+    rollout_horizon: int = 3                # Multi-step belief-space planning horizon H
+    discount_gamma: float = 0.96            # Step discount factor for receding-horizon rollouts
+    aging_rate_yr: float = 0.015            # Expected annual aging drift during belief rollouts
+    retrofit_lead_steps: int = 0            # Capital retrofit construction lead-time L (D12)
+    use_pijepa_damage_step: bool = False    # Use L3 PI-JEPA / SeisGNO EDPs in Park-Ang belief rollouts
+    rollout_uncertainty_beta: float = 0.0   # Conservative CVaR margin for multi-step latent innovation variance
+    mpc_low_fidelity_level: int = 0         # 0 = fast calibrated LF/PI-JEPA; 3 = SeisGNO when attached
+
+
+def _window_stats_from_survival(
+    grid: np.ndarray,
+    surv_w: np.ndarray,
+    surv_como: np.ndarray,
+    p_coll_w: float,
+    p_zero_w: float,
+    lam_p_pos: float,
+    alpha: float,
+) -> dict[str, float]:
+    """Compute window ``(mean_loss, var_alpha, cvar_alpha, fz_score, A29/A30 diagnostics)`` from ``S_W(g)``."""
+    n_grid = grid.size
+    surv_c = np.clip(surv_w, 0.0, 1.0)
+    cdf_w = 1.0 - surv_c
+    mean_w = float(np.trapezoid(surv_c, grid))
+
+    idx_var = int(np.searchsorted(cdf_w, alpha, side="left"))
+    if idx_var >= n_grid:
+        var_w = 1.0
+        cvar_w = 1.0
+    else:
+        var_w = float(grid[idx_var])
+        tail_integral = float(np.trapezoid(surv_c[idx_var:], grid[idx_var:]))
+        cvar_w = float(min(1.0, var_w + tail_integral / max(1.0 - alpha, 1e-12)))
+
+    # D10 fix: Exact Fissler-Ziegel score integrated against discretized window PMF on grid!
+    pmf_w = np.empty(n_grid, dtype=np.float64)
+    pmf_w[0] = max(float(cdf_w[0]), 0.0)
+    pmf_w[1:] = np.maximum(np.diff(cdf_w), 0.0)
+    pmf_w_sum = float(pmf_w.sum())
+    if pmf_w_sum < 1.0 - 1e-12:
+        pmf_w[-1] += 1.0 - pmf_w_sum
+    elif pmf_w_sum > 1.0 + 1e-12:
+        pmf_w /= pmf_w_sum
+    fz_exact = float(fissler_ziegel_score(var_w, cvar_w, grid, alpha=alpha, weights=pmf_w))
+
+    # A30: Comonotone-marks lower bracket
+    cdf_como = 1.0 - np.clip(surv_como, 0.0, 1.0)
+    idx_c = int(np.searchsorted(cdf_como, alpha, side="left"))
+    if idx_c >= n_grid:
+        cvar_como = 1.0
+    else:
+        v_c = float(grid[idx_c])
+        cvar_como = float(min(1.0, v_c + float(np.trapezoid(surv_como[idx_c:], grid[idx_c:])) / max(1.0 - alpha, 1e-12)))
+
+    return {
+        "mean_loss": mean_w,
+        "var_alpha": var_w,
+        "cvar_alpha": cvar_w,
+        "prob_collapse": float(np.clip(p_coll_w, 0.0, 1.0)),
+        "fz_score": fz_exact,
+        "lam_p_pos": float(lam_p_pos),
+        "p_zero": float(np.clip(p_zero_w, 0.0, 1.0)),
+        "p_exceed_var": float(surv_c[min(idx_var, n_grid - 1)]),
+        "cvar_saturated": float(cvar_w >= 0.999),
+        "cvar_comonotone": cvar_como,
+    }
+
+
+def _single_event_exceedance_on_grid(y: np.ndarray, w_norm: np.ndarray, grid: np.ndarray) -> np.ndarray:
+    """Fast ``O(N log N + G log N)`` exceedance ``P(Y > g)`` on ``grid``."""
+    order = np.argsort(y, kind="mergesort")
+    y_s = y[order]
+    cum_w = np.empty(y_s.size + 1, dtype=np.float64)
+    cum_w[0] = 0.0
+    np.cumsum(w_norm[order], out=cum_w[1:])
+    k_idx = np.searchsorted(y_s, grid, side="right")
+    return np.clip(1.0 - cum_w[k_idx], 0.0, 1.0)
 
 
 def compound_poisson_window_cvar(
@@ -72,7 +146,7 @@ def compound_poisson_window_cvar(
     n_grid: int = 1001,
     r_disp: float | None = None,
 ) -> dict[str, float]:
-    """Exact VaR & CVaR of window peak loss ``W = max_{j=1..N} Y_j``.
+    """Exact VaR & CVaR of window peak loss ``W = max_{j=1..N} Y_j`` (D10 + A29/A30).
 
     Supports both Poisson ``N ~ Poisson(Lambda)`` (``r_disp=None`` or ``r -> inf``,
     ``F_W(y) = exp(-Lambda * P(Y > y))``) and endogenous Negative-Binomial /
@@ -80,53 +154,55 @@ def compound_poisson_window_cvar(
     latent Gamma intensity yields ``F_W(y) = (1 + Lambda * P(Y > y) / r)^(-r)``.
     """
     lam = max(float(expected_window_events), 0.0)
+    zero_ret = {
+        "mean_loss": 0.0,
+        "var_alpha": 0.0,
+        "cvar_alpha": 0.0,
+        "prob_collapse": 0.0,
+        "fz_score": 0.0,
+        "lam_p_pos": 0.0,
+        "p_zero": 1.0,
+        "p_exceed_var": 0.0,
+        "cvar_saturated": 0.0,
+        "cvar_comonotone": 0.0,
+    }
     if lam <= 1e-12 or event_losses.size == 0:
-        return {"mean_loss": 0.0, "var_alpha": 0.0, "cvar_alpha": 0.0, "prob_collapse": 0.0}
+        return zero_ret
 
     y = np.asarray(event_losses, dtype=np.float64)
     w = np.maximum(np.asarray(event_weights, dtype=np.float64), 0.0)
     w_sum = float(w.sum())
     if w_sum <= 0.0:
-        return {"mean_loss": 0.0, "var_alpha": 0.0, "cvar_alpha": 0.0, "prob_collapse": 0.0}
+        return zero_ret
+    w_norm = w / w_sum
 
     grid = np.linspace(0.0, 1.0, n_grid)
-    # P(Y_single > g) for each grid point g
-    p_exc_single = np.sum(w[:, None] * (y[:, None] > grid[None, :]), axis=0) / w_sum
+    p_exc_single = _single_event_exceedance_on_grid(y, w_norm, grid)
+    p_coll_single = float(np.sum(w_norm * (y >= 0.999)))
+    p_pos_single = float(np.sum(w_norm * (y > 1e-9)))
+
     if r_disp is not None and r_disp > 0.0:
-        r_val = float(r_disp)
-        surv_w = 1.0 - np.power(1.0 + (lam * p_exc_single) / r_val, -r_val)
+        r_f = float(r_disp)
+        surv_w = 1.0 - np.power(1.0 + (lam * p_exc_single) / r_f, -r_f)
+        p_coll_w = 1.0 - math.pow(1.0 + (lam * p_coll_single) / r_f, -r_f)
+        p_zero_w = math.pow(1.0 + (lam * p_pos_single) / r_f, -r_f)
+        p_any_ev = 1.0 - math.pow(1.0 + lam / r_f, -r_f)
     else:
-        surv_w = 1.0 - np.exp(-lam * p_exc_single)  # P(W > g)
-    cdf_w = 1.0 - surv_w
-
-    # Mean of W in [0, 1] is int_0^1 P(W > g) dg
-    dg = 1.0 / (n_grid - 1)
-    mean_w = float(np.trapezoid(surv_w, grid))
-
-    # VaR_alpha: inf { g : F_W(g) >= alpha } <=> P(W > g) <= 1 - alpha
-    idx_var = int(np.searchsorted(cdf_w, alpha, side="left"))
-    if idx_var >= n_grid:
-        var_w = 1.0
-        cvar_w = 1.0
-    else:
-        var_w = float(grid[idx_var])
-        # Rockafellar-Uryasev identity: CVaR_alpha(W) = var_w + (1/(1-alpha)) * int_{var_w}^1 P(W > g) dg
-        tail_integral = float(np.trapezoid(surv_w[idx_var:], grid[idx_var:]))
-        cvar_w = float(min(1.0, var_w + tail_integral / (1.0 - alpha)))
-
-    p_coll_single = float(np.sum(w * (y >= 0.999)) / w_sum)
-    if r_disp is not None and r_disp > 0.0:
-        p_coll_w = 1.0 - math.pow(1.0 + (lam * p_coll_single) / float(r_disp), -float(r_disp))
-    else:
+        surv_w = 1.0 - np.exp(-lam * p_exc_single)
         p_coll_w = 1.0 - math.exp(-lam * p_coll_single)
+        p_zero_w = math.exp(-lam * p_pos_single)
+        p_any_ev = 1.0 - math.exp(-lam)
 
-    return {
-        "mean_loss": mean_w,
-        "var_alpha": var_w,
-        "cvar_alpha": cvar_w,
-        "prob_collapse": p_coll_w,
-        "fz_score": fissler_ziegel_score(var_w, cvar_w, np.array([mean_w]), alpha=alpha),
-    }
+    surv_como = p_any_ev * p_exc_single
+    return _window_stats_from_survival(
+        grid=grid,
+        surv_w=surv_w,
+        surv_como=surv_como,
+        p_coll_w=p_coll_w,
+        p_zero_w=p_zero_w,
+        lam_p_pos=lam * p_pos_single,
+        alpha=alpha,
+    )
 
 
 def _fast_window_cvar(
@@ -137,7 +213,7 @@ def _fast_window_cvar(
     n_grid: int = 201,
     r_disp: float | None = None,
 ) -> tuple[float, float]:
-    """Fast O(N log N + G log N) inner-loop ``(mean_loss, cvar_alpha)`` for rollout lookahead."""
+    """Fast ``O(N log N + G log N)`` inner-loop ``(mean_loss, cvar_alpha)`` for rollout lookahead."""
     lam = max(float(expected_window_events), 0.0)
     if lam <= 1e-12 or event_losses.size == 0:
         return 0.0, 0.0
@@ -147,16 +223,8 @@ def _fast_window_cvar(
     if w_sum <= 0.0:
         return 0.0, 0.0
 
-    order = np.argsort(y, kind="mergesort")
-    y_s = y[order]
-    cum_w = np.empty(y_s.size + 1, dtype=np.float64)
-    cum_w[0] = 0.0
-    np.cumsum(w[order] / w_sum, out=cum_w[1:])
-
     grid = np.linspace(0.0, 1.0, n_grid)
-    k_idx = np.searchsorted(y_s, grid, side="right")
-    p_exc_single = np.maximum(0.0, 1.0 - cum_w[k_idx])
-
+    p_exc_single = _single_event_exceedance_on_grid(y, w / w_sum, grid)
     if r_disp is not None and r_disp > 0.0:
         r_val = float(r_disp)
         surv_w = 1.0 - np.power(1.0 + (lam * p_exc_single) / r_val, -r_val)
@@ -193,6 +261,8 @@ class HazardScenarioCache:
         r_disp: float | None = None,
         mag: np.ndarray | None = None,
         r_rup_km: np.ndarray | None = None,
+        z_dur: np.ndarray | None = None,
+        latent_epistemic_var: float = 0.0,
     ):
         self.sa_g = sa_g
         self.z_gm = z_gm
@@ -201,6 +271,8 @@ class HazardScenarioCache:
         self.r_disp = r_disp
         self.mag = mag
         self.r_rup_km = r_rup_km
+        self.z_dur = z_dur
+        self.latent_epistemic_var = float(latent_epistemic_var)
         self._cache_uid = next(_CACHE_UID_COUNTER)
 
     @classmethod
@@ -213,7 +285,7 @@ class HazardScenarioCache:
         site_lon: float,
         n_draws: int = 320,
         seed: int = 0,
-        use_nb_window: bool = False,
+        use_nb_window: bool = True,
         vs30: float | None = None,
         use_finite_fault: bool = True,
     ) -> "HazardScenarioCache":
@@ -231,15 +303,26 @@ class HazardScenarioCache:
             spatial_temp=0.85,
         )
 
-        # Defensive-mixture epsilon + waveform shape tilt
+        # D11 fix: Defensive-mixture joint Girsanov tilt across (eps, z_gm[:, 0], z_dur)
         def_eps = 0.15
         is_def = rng.random(n_draws) < def_eps
-        d_eps = 1.15
+        d_eps = 1.10
+        d_z0 = 0.30
+        d_dur = 0.25
+
         eps = rng.standard_normal(n_draws) + np.where(is_def, 0.0, d_eps)
-        q_over_p = (1.0 - def_eps) * np.exp(d_eps * (eps - 0.5 * d_eps)) + def_eps
+        z_gm = rng.standard_normal((n_draws, l2_gen.cfg.k_gm))
+        z_gm[:, 0] += np.where(is_def, 0.0, d_z0)
+        z_dur = rng.standard_normal(n_draws) + np.where(is_def, 0.0, d_dur)
+
+        log_tilt = (
+            d_eps * (eps - 0.5 * d_eps)
+            + d_z0 * (z_gm[:, 0] - 0.5 * d_z0)
+            + d_dur * (z_dur - 0.5 * d_dur)
+        )
+        q_over_p = (1.0 - def_eps) * np.exp(np.clip(log_tilt, -40.0, 40.0)) + def_eps
         iw = scen["iw_scenario"] / np.maximum(q_over_p, 1e-30)
 
-        z_gm = rng.standard_normal((n_draws, l2_gen.cfg.k_gm))
         if use_finite_fault:
             ff = finite_fault_distances(
                 site_lat,
@@ -268,7 +351,13 @@ class HazardScenarioCache:
         else:
             _, r_eff = hypocentral_distance_km(site_lat, site_lon, scen["lat"], scen["lon"], scen["depth_km"])
             spec = l2_gen.generate_spectra(scen["mag"], r_eff, eps, z_gm, vs30=vs30)
+
         r_val = float(pp_params["r_disp"][0].detach().cpu()) if (use_nb_window and "r_disp" in pp_params) else None
+        lat_var = (
+            float(pp_params["latent_epistemic_var"][0].detach().cpu())
+            if "latent_epistemic_var" in pp_params
+            else 0.0
+        )
         return cls(
             sa_g=spec["sa_g"],
             z_gm=z_gm,
@@ -277,7 +366,58 @@ class HazardScenarioCache:
             r_disp=r_val,
             mag=scen["mag"],
             r_rup_km=r_eff,
+            z_dur=z_dur,
+            latent_epistemic_var=lat_var,
         )
+
+    @classmethod
+    def sequence_from_l0_rollout(
+        cls,
+        l0_model,
+        batch: dict,
+        l2_gen: LatentL2Generator,
+        site_lat: float,
+        site_lon: float,
+        step_horizons_days: Sequence[float] = (7.0, 7.0, 7.0, 7.0),
+        exogenous_u_seq: list | None = None,
+        n_draws: int = 320,
+        seed: int = 0,
+        use_nb_window: bool = True,
+        vs30: float | None = None,
+        use_finite_fault: bool = True,
+        common_random_numbers: bool = True,
+    ) -> list["HazardScenarioCache"]:
+        """Construct a dynamic multi-step ``HazardScenarioCache`` sequence from EO-JEPA L0 latent rollout.
+
+        Replaces static cache repetition in ``plan_meso_rollout`` with L0's distributional
+        multi-step latent trajectory ``{z_eq,t+k}``, propagating Omori decay, exogenous
+        forcing ``u_k``, and cumulative latent innovation variance into ``r_disp`` while
+        enforcing Invariant I1 (asset actions never enter ``sequence_from_l0_rollout``).
+        """
+        rollout_pars = l0_model.rollout_latent_horizons(
+            batch,
+            list(step_horizons_days),
+            exogenous_u_seq=exogenous_u_seq,
+            propagate_variance=True,
+        )
+        caches: list[HazardScenarioCache] = []
+        for k_idx, par_k in enumerate(rollout_pars):
+            step_seed = int(seed) if common_random_numbers else (int(seed) + 37 * k_idx)
+            caches.append(
+                cls.from_l0_l2(
+                    l0_model.pp_head,
+                    par_k,
+                    l2_gen,
+                    site_lat=site_lat,
+                    site_lon=site_lon,
+                    n_draws=n_draws,
+                    seed=step_seed,
+                    use_nb_window=use_nb_window,
+                    vs30=vs30,
+                    use_finite_fault=use_finite_fault,
+                )
+            )
+        return caches
 
     @classmethod
     def from_catastrophic_rupture(
@@ -301,13 +441,22 @@ class HazardScenarioCache:
         def_eps = 0.15
         is_def = rng.random(n_draws) < def_eps
         d_eps = 0.85
+        d_z0 = 0.25
+        d_dur = 0.20
         eps = rng.standard_normal(n_draws) + np.where(is_def, 0.0, d_eps)
-        q_over_p = (1.0 - def_eps) * np.exp(d_eps * (eps - 0.5 * d_eps)) + def_eps
+        z_gm = rng.standard_normal((n_draws, l2_gen.cfg.k_gm))
+        z_gm[:, 0] += np.where(is_def, 0.0, d_z0)
+        z_dur = rng.standard_normal(n_draws) + np.where(is_def, 0.0, d_dur)
+
+        log_tilt = (
+            d_eps * (eps - 0.5 * d_eps)
+            + d_z0 * (z_gm[:, 0] - 0.5 * d_z0)
+            + d_dur * (z_dur - 0.5 * d_dur)
+        )
+        q_over_p = (1.0 - def_eps) * np.exp(np.clip(log_tilt, -40.0, 40.0)) + def_eps
         iw = 1.0 / np.maximum(q_over_p, 1e-30)
 
-        z_gm = rng.standard_normal((n_draws, l2_gen.cfg.k_gm))
         if use_finite_fault:
-            # Wells & Coppersmith (1994) down-dip width -> finite-fault Z_tor, R_JB, and R_rup
             width_km = np.clip(10.0 ** (-1.01 + 0.32 * mags), 2.0, 22.0)
             z_tor_km = np.clip(depth_km - 0.5 * width_km * math.sin(math.radians(78.0)), 0.0, 14.0)
             r_jb_km = r_epi
@@ -335,7 +484,57 @@ class HazardScenarioCache:
             r_disp=None,
             mag=mags,
             r_rup_km=r_eff,
+            z_dur=z_dur,
         )
+
+
+def _solve_exact_mckp_dp(
+    site_gains: list[list[tuple[int, float, float, float]]],
+    max_budget: float,
+    unit: float = 1e-4,
+) -> tuple[list[int], float, float]:
+    """A36: Globally optimal Exact Multiple-Choice Knapsack DP on discretized budget grid.
+
+    Returns ``(chosen_action_ids, dual_shadow_price_lambda, optimal_total_gain)``.
+    Uses ceiling cost discretization ``ceil(cost / unit)`` so fractional expected follow-up
+    inspection costs remain 100% budget-feasible without greedy post-projection oscillation.
+    """
+    n_s = len(site_gains)
+    if n_s == 0:
+        return [], 0.0, 0.0
+    B_units = max(0, int(math.floor(max_budget / unit + 1e-9)))
+    NEG_INF = -1e18
+    dp = np.full((n_s + 1, B_units + 1), NEG_INF, dtype=np.float64)
+    choice_dp = np.zeros((n_s, B_units + 1), dtype=int)
+    dp[0, :] = 0.0
+
+    for s_i, gains in enumerate(site_gains):
+        for act_id, cost, net_gain, _ in gains:
+            c_u = max(0, int(math.ceil(cost / unit - 1e-9)))
+            if c_u > B_units:
+                continue
+            cand = dp[s_i, : B_units + 1 - c_u] + net_gain
+            target_slice = dp[s_i + 1, c_u:]
+            better = cand > target_slice
+            dp[s_i + 1, c_u:] = np.where(better, cand, target_slice)
+            choice_dp[s_i, c_u:] = np.where(better, act_id, choice_dp[s_i, c_u:])
+
+    best_b = int(np.argmax(dp[n_s]))
+    opt_gain = float(dp[n_s, best_b])
+    chosen = [0] * n_s
+    rem_b = best_b
+    for s_i in range(n_s - 1, -1, -1):
+        a_opt = int(choice_dp[s_i, rem_b])
+        chosen[s_i] = a_opt
+        c_opt = next(c for a, c, _, _ in site_gains[s_i] if a == a_opt)
+        rem_b = max(0, rem_b - max(0, int(math.ceil(c_opt / unit - 1e-9))))
+
+    delta_u = min(B_units, max(2, int(round(0.002 / unit))))
+    if B_units >= delta_u:
+        lam_dual = float(max(0.0, (dp[n_s, B_units] - dp[n_s, B_units - delta_u]) / (delta_u * unit)))
+    else:
+        lam_dual = 0.0
+    return chosen, lam_dual, opt_gain
 
 
 class TwoTimescaleHJEPAMPC:
@@ -347,9 +546,20 @@ class TwoTimescaleHJEPAMPC:
         self.cfg = cfg or HJEPAMPCConfig()
         self._lf_loss_memo: dict[tuple, np.ndarray] = {}
 
-    def _cached_lf_loss(self, hazard_cache: HazardScenarioCache, st_post: AssetCapacityState) -> np.ndarray:
+    def _cached_lf_loss(
+        self,
+        hazard_cache: HazardScenarioCache,
+        st_post: AssetCapacityState,
+        frame_graph: object | None = None,
+    ) -> np.ndarray:
+        fid = int(self.cfg.mpc_low_fidelity_level)
+        if fid == 3 and self.l3_eval.seisgno_model is None:
+            fid = 0
+        fg_key = getattr(frame_graph, "name", None) if fid == 3 else None
         memo_key = (
             hazard_cache._cache_uid,
+            fid,
+            fg_key,
             round(st_post.eta, 3),
             round(st_post.alpha_pv, 3),
             round(st_post.damage, 2),
@@ -362,9 +572,13 @@ class TwoTimescaleHJEPAMPC:
             cached_loss = self.l3_eval.evaluate(
                 hazard_cache.sa_g,
                 st_post,
-                fidelity=0,
+                fidelity=fid,
+                l2_gen=self.l2_gen if fid == 3 else None,
+                z_gm=hazard_cache.z_gm if fid == 3 else None,
                 mag=hazard_cache.mag,
                 r_hyp_km=hazard_cache.r_rup_km,
+                z_dur=hazard_cache.z_dur,
+                frame_graph=frame_graph if fid == 3 else None,
             )["loss"]
             self._lf_loss_memo[memo_key] = cached_loss
         return cached_loss
@@ -374,33 +588,131 @@ class TwoTimescaleHJEPAMPC:
         belief: ParticleBeliefState,
         action_id: int,
         hazard_cache: HazardScenarioCache,
+        frame_graph: object | None = None,
     ) -> dict[str, float]:
-        """Integrate single-event losses across belief quantiles of ``b(theta_a)`` after ``action_id``."""
-        w_p = belief.weights / belief.weights.sum()
-        damages = np.array([p.damage for p in belief.particles])
-        order = np.argsort(damages)
+        """Integrate single-event losses across ``b(theta_a)`` after ``action_id`` (A32 + D11 fix).
 
-        # Stratified quantile representatives of the particle belief
-        q_pts = np.linspace(0.1, 0.9, self.cfg.n_belief_quad)
-        cdf = np.cumsum(w_p[order])
-        rep_indices = [int(order[min(np.searchsorted(cdf, q), len(order) - 1)]) for q in q_pts]
-
-        losses_all = []
-        weights_all = []
-        q_weight = 1.0 / len(rep_indices)
-        for r_idx in rep_indices:
-            st_post = apply_physical_action(belief.particles[r_idx], action_id)
-            losses_all.append(self._cached_lf_loss(hazard_cache, st_post))
-            weights_all.append(hazard_cache.weights * q_weight)
-
-        y_comb = np.concatenate(losses_all)
-        w_comb = np.concatenate(weights_all)
-        risk = compound_poisson_window_cvar(
-            y_comb, w_comb, hazard_cache.expected_count, alpha=self.cfg.alpha, r_disp=hazard_cache.r_disp
-        )
+        1. Uses exact particle weights across all particles when ``n_particles <= 64`` (avoiding
+           damage-only 5-pt stratification bias in ``mu_coll(alpha_pv)``; A32).
+        2. Evaluates the exact posterior-predictive window survival curve
+           ``1 - F_W(y) = E_{theta ~ b}[1 - F_W(y | theta)]`` *outside* the nonlinear Poisson/NB
+           survival transform (fixing the ``exp(-Lambda * E_b[p])`` Jensen distortion in A5.1/D11),
+           while also reporting ``expected_particle_cvar`` and ``cvar_jensen_gap``.
+        """
+        lam = max(float(hazard_cache.expected_count), 0.0)
+        w_sc = np.maximum(np.asarray(hazard_cache.weights, dtype=np.float64), 0.0)
+        w_sc_sum = float(w_sc.sum())
         direct_cost = ACTIONS[action_id].direct_cost
+        if lam <= 1e-12 or hazard_cache.sa_g.shape[0] == 0 or w_sc_sum <= 0.0:
+            risk = compound_poisson_window_cvar(np.zeros(0), np.zeros(0), 0.0, alpha=self.cfg.alpha)
+            risk["direct_cost"] = direct_cost
+            risk["expected_total_cost"] = direct_cost
+            risk["expected_particle_cvar"] = 0.0
+            risk["cvar_jensen_gap"] = 0.0
+            return risk
+
+        w_sc_norm = w_sc / w_sc_sum
+        w_p = belief.weights / max(float(belief.weights.sum()), 1e-12)
+        n_p = len(belief.particles)
+
+        if n_p <= 64:
+            rep_indices = list(range(n_p))
+            rep_weights = w_p
+        else:
+            risk_key = np.array([p.effective_params()[0] * p.collapse_ductility() for p in belief.particles])
+            order = np.argsort(risk_key)
+            q_pts = np.linspace(0.1, 0.9, self.cfg.n_belief_quad)
+            cdf = np.cumsum(w_p[order])
+            rep_indices = [int(order[min(np.searchsorted(cdf, q), n_p - 1)]) for q in q_pts]
+            rep_weights = np.full(len(rep_indices), 1.0 / len(rep_indices), dtype=np.float64)
+
+        # Group particles sharing the same memoized post-action capacity state to avoid redundant work
+        grouped: dict[tuple, list[float | np.ndarray]] = {}
+        for r_idx, pw in zip(rep_indices, rep_weights):
+            pw_f = float(pw)
+            if pw_f <= 1e-12:
+                continue
+            st_post = apply_physical_action(belief.particles[r_idx], action_id)
+            g_key = (round(st_post.eta, 2), round(st_post.alpha_pv, 2), round(st_post.damage * 50.0) / 50.0, bool(st_post.closed))
+            entry = grouped.get(g_key)
+            if entry is None:
+                grouped[g_key] = [pw_f, self._cached_lf_loss(hazard_cache, st_post, frame_graph=frame_graph)]
+            else:
+                entry[0] = float(entry[0]) + pw_f
+
+        n_grid = 1001
+        grid = np.linspace(0.0, 1.0, n_grid)
+        surv_w_mix = np.zeros(n_grid, dtype=np.float64)
+        p_exc_mix = np.zeros(n_grid, dtype=np.float64)
+        p_coll_w_mix = 0.0
+        p_zero_w_mix = 0.0
+        p_pos_mix = 0.0
+        exp_particle_cvar = 0.0
+
+        r_disp = hazard_cache.r_disp
+        use_nb = (r_disp is not None) and (float(r_disp) > 0.0)
+        r_f = float(r_disp) if use_nb else 0.0
+        p_any_ev = (1.0 - math.pow(1.0 + lam / r_f, -r_f)) if use_nb else (1.0 - math.exp(-lam))
+
+        for pw_obj, y_part_obj in grouped.values():
+            pw_f = float(pw_obj)
+            y_part = np.asarray(y_part_obj, dtype=np.float64)
+            p_exc_r = _single_event_exceedance_on_grid(y_part, w_sc_norm, grid)
+            p_coll_r = float(np.sum(w_sc_norm * (y_part >= 0.999)))
+            p_pos_r = float(np.sum(w_sc_norm * (y_part > 1e-9)))
+            if use_nb:
+                surv_r = 1.0 - np.power(1.0 + (lam * p_exc_r) / r_f, -r_f)
+                p_coll_wr = 1.0 - math.pow(1.0 + (lam * p_coll_r) / r_f, -r_f)
+                p_zero_wr = math.pow(1.0 + (lam * p_pos_r) / r_f, -r_f)
+            else:
+                surv_r = 1.0 - np.exp(-lam * p_exc_r)
+                p_coll_wr = 1.0 - math.exp(-lam * p_coll_r)
+                p_zero_wr = math.exp(-lam * p_pos_r)
+
+            surv_w_mix += pw_f * surv_r
+            p_exc_mix += pw_f * p_exc_r
+            p_coll_w_mix += pw_f * p_coll_wr
+            p_zero_w_mix += pw_f * p_zero_wr
+            p_pos_mix += pw_f * p_pos_r
+
+            # Particle-conditional CVaR for E_b[CVaR_alpha(W | theta)]
+            cdf_r = 1.0 - surv_r
+            idx_vr = int(np.searchsorted(cdf_r, self.cfg.alpha, side="left"))
+            if idx_vr >= n_grid:
+                cvar_r = 1.0
+            else:
+                v_r = float(grid[idx_vr])
+                cvar_r = min(1.0, v_r + float(np.trapezoid(surv_r[idx_vr:], grid[idx_vr:])) / (1.0 - self.cfg.alpha))
+            exp_particle_cvar += pw_f * cvar_r
+
+        surv_como = p_any_ev * p_exc_mix
+        risk = _window_stats_from_survival(
+            grid=grid,
+            surv_w=surv_w_mix,
+            surv_como=surv_como,
+            p_coll_w=p_coll_w_mix,
+            p_zero_w=p_zero_w_mix,
+            lam_p_pos=lam * p_pos_mix,
+            alpha=self.cfg.alpha,
+        )
+
+        # Also compute the legacy pooled-inside-exp approximation to record the Jensen gap diagnostic
+        surv_pooled = (
+            (1.0 - np.power(1.0 + (lam * p_exc_mix) / r_f, -r_f))
+            if use_nb
+            else (1.0 - np.exp(-lam * p_exc_mix))
+        )
+        idx_pool = int(np.searchsorted(1.0 - surv_pooled, self.cfg.alpha, side="left"))
+        if idx_pool >= n_grid:
+            cvar_pooled = 1.0
+        else:
+            vp = float(grid[idx_pool])
+            cvar_pooled = min(1.0, vp + float(np.trapezoid(surv_pooled[idx_pool:], grid[idx_pool:])) / (1.0 - self.cfg.alpha))
+
         risk["direct_cost"] = direct_cost
         risk["expected_total_cost"] = direct_cost + risk["mean_loss"]
+        risk["expected_particle_cvar"] = float(exp_particle_cvar)
+        risk["cvar_jensen_gap"] = float(cvar_pooled - risk["cvar_alpha"])
         return risk
 
     def _penalized_objective(self, expected_total_cost: float, cvar_val: float, cvar_cap: float) -> float:
@@ -444,6 +756,35 @@ class TwoTimescaleHJEPAMPC:
             "evaluations": evals,
         }
 
+    def _build_truncated_mixture_obs_quadrature(
+        self,
+        belief: ParticleBeliefState,
+        obs_sigma: float,
+        n_quad_override: int | None = None,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """A34: Exact truncated Gaussian-mixture quadrature ``p(o) = sum_i w_i N(o; D_i, obs_sigma^2)``."""
+        d_parts = np.array([p.damage for p in belief.particles], dtype=np.float64)
+        w_parts = belief.weights / max(float(belief.weights.sum()), 1e-12)
+        lo_o = max(0.0, float(np.min(d_parts)) - 3.5 * obs_sigma)
+        hi_o = min(0.98, float(np.max(d_parts)) + 3.5 * obs_sigma)
+        n_quad = (
+            max(5, int(n_quad_override))
+            if n_quad_override is not None
+            else max(17, int(self.cfg.n_voi_quad) * 2 + 7)
+        )
+        obs_nodes = np.linspace(lo_o, max(hi_o, lo_o + 1e-3), n_quad)
+        pdf_mat = np.exp(-0.5 * ((obs_nodes[:, None] - d_parts[None, :]) / max(obs_sigma, 1e-4)) ** 2) / (
+            math.sqrt(2.0 * math.pi) * max(obs_sigma, 1e-4)
+        )
+        p_obs = pdf_mat @ w_parts
+        trap_w = np.ones(n_quad, dtype=np.float64)
+        trap_w[0] = 0.5
+        trap_w[-1] = 0.5
+        q_w = p_obs * trap_w
+        q_sum = float(q_w.sum())
+        q_w = (q_w / q_sum) if q_sum > 1e-15 else np.full(n_quad, 1.0 / n_quad)
+        return obs_nodes, q_w
+
     def compute_inspection_voi(
         self,
         belief: ParticleBeliefState,
@@ -452,13 +793,16 @@ class TwoTimescaleHJEPAMPC:
         cvar_cap: float,
         max_total_cost: float | None = None,
         ignore_retrofit_lead: bool = True,
+        frame_graph: object | None = None,
     ) -> dict[str, float]:
-        """Compute exact preposterior two-stage Value of Information (VoI) of an inspection.
+        """Compute preposterior two-stage Value of Information (VoI) on 17-pt mixture quadrature (A33-A34).
 
-        Compares:
-          - Prior best non-inspection action ``min_{a in {noop, close, repair, retrofit}} J(b, a)``
-          - Preposterior expected objective ``c_insp + E_o[ min_{a'} J(b_post(o), a') ]``
-            integrated over Gauss-Hermite quadrature of ``o ~ p(o | b)``.
+        Reports both:
+          - ``gross_voi >= 0``: Blackwell-nonnegative decision-switching gain on the matched
+            preposterior quadrature functional ``min_a E_o[J(b_post(o), a)] - E_o[min_a J(b_post(o), a)]``;
+          - ``signed_gross_voi`` / ``negative_gross_voi`` (A33): signed preposterior difference
+            ``min_a J(b_prior, a) - E_o[min_a J(b_post(o), a)]``, capturing risk-sensitive
+            convex CVaR belief-splitting effects without masking negative preposterior shifts.
         """
         insp_cost = ACTIONS[inspect_action_id].direct_cost
         all_follow = [
@@ -481,30 +825,27 @@ class TwoTimescaleHJEPAMPC:
                 if (not ignore_retrofit_lead and self.cfg.retrofit_lead_steps > 0 and a == ACTION_NAME_TO_ID["seismic_retrofit"])
                 else a
             )
-            r = dict(self.evaluate_belief_risk(belief, eff_a, hazard_cache))
+            r = dict(self.evaluate_belief_risk(belief, eff_a, hazard_cache, frame_graph=frame_graph))
             if eff_a != a:
                 r["direct_cost"] = ACTIONS[a].direct_cost
                 r["expected_total_cost"] = ACTIONS[a].direct_cost + r["mean_loss"]
             prior_objs[a] = self._penalized_objective(r["expected_total_cost"], r["cvar_alpha"], cvar_cap)
         best_prior_obj = min(prior_objs.values())
+        best_prior_a = min(prior_objs, key=prior_objs.get)
 
         obs_sigma = ACTIONS[inspect_action_id].obs_sigma
         assert obs_sigma is not None
-        mu_d, sd_d = belief.damage_mean_and_std()
-        pred_obs_sd = math.hypot(sd_d, obs_sigma)
-
-        gh_x, gh_w = np.polynomial.hermite.hermgauss(self.cfg.n_voi_quad)
-        gh_w = gh_w / math.sqrt(math.pi)
-        obs_nodes = np.clip(mu_d + math.sqrt(2.0) * pred_obs_sd * gh_x, 0.0, 0.96)
+        obs_nodes, gh_w = self._build_truncated_mixture_obs_quadrature(belief, obs_sigma)
 
         exp_post_obj = 0.0
         exp_post_cvar = 0.0
         exp_followup_cost = 0.0
         switch_prob = 0.0
         prior_node_objs = {a: 0.0 for a in follow_actions}
-        best_prior_a = min(prior_objs, key=prior_objs.get)
 
         for o_val, w_node in zip(obs_nodes, gh_w):
+            if w_node <= 1e-12:
+                continue
             b_post = belief.copy()
             b_post.assimilate_inspection(float(o_val), obs_sigma)
             node_best_obj = float("inf")
@@ -516,7 +857,7 @@ class TwoTimescaleHJEPAMPC:
                     if (not ignore_retrofit_lead and self.cfg.retrofit_lead_steps > 0 and a == ACTION_NAME_TO_ID["seismic_retrofit"])
                     else a
                 )
-                r_post = dict(self.evaluate_belief_risk(b_post, eff_a, hazard_cache))
+                r_post = dict(self.evaluate_belief_risk(b_post, eff_a, hazard_cache, frame_graph=frame_graph))
                 if eff_a != a:
                     r_post["direct_cost"] = ACTIONS[a].direct_cost
                     r_post["expected_total_cost"] = ACTIONS[a].direct_cost + r_post["mean_loss"]
@@ -534,13 +875,18 @@ class TwoTimescaleHJEPAMPC:
 
         matched_prior_best = min(prior_node_objs.values())
         gross_voi = float(max(0.0, matched_prior_best - exp_post_obj))
-        net_voi = float(gross_voi - insp_cost)  # > 0 means inspection strictly improves expected objective!
+        signed_gross_voi = float(best_prior_obj - exp_post_obj)
+        net_voi = float(gross_voi - insp_cost)
+        signed_net_voi = float(signed_gross_voi - insp_cost)
         total_with_insp = float(best_prior_obj - net_voi)
 
         return {
-            "gross_voi": float(max(0.0, gross_voi)),
-            "net_voi": float(net_voi),
-            "expected_objective_with_inspection": float(total_with_insp),
+            "gross_voi": gross_voi,
+            "signed_gross_voi": signed_gross_voi,
+            "negative_gross_voi": bool(signed_gross_voi < -1e-9),
+            "net_voi": net_voi,
+            "signed_net_voi": signed_net_voi,
+            "expected_objective_with_inspection": total_with_insp,
             "expected_post_cvar": float(exp_post_cvar),
             "expected_followup_cost": float(exp_followup_cost),
             "expected_direct_cost": float(insp_cost + exp_followup_cost),
@@ -555,6 +901,7 @@ class TwoTimescaleHJEPAMPC:
         cvar_cap: float | None = None,
         max_total_cost: float | None = None,
         ignore_retrofit_lead: bool = False,
+        frame_graph: object | None = None,
     ) -> dict:
         """Lower-level 1-7 day H-JEPA Operational MPC (closures, VoI inspections, repairs)."""
         cap = self.cfg.meso_cvar_cap if cvar_cap is None else float(cvar_cap)
@@ -575,7 +922,7 @@ class TwoTimescaleHJEPAMPC:
                 if (not ignore_retrofit_lead and self.cfg.retrofit_lead_steps > 0 and a == ACTION_NAME_TO_ID["seismic_retrofit"])
                 else a
             )
-            r = dict(self.evaluate_belief_risk(belief, eff_a, meso_hazard_cache))
+            r = dict(self.evaluate_belief_risk(belief, eff_a, meso_hazard_cache, frame_graph=frame_graph))
             if eff_a != a:
                 r["direct_cost"] = ACTIONS[a].direct_cost
                 r["expected_total_cost"] = ACTIONS[a].direct_cost + r["mean_loss"]
@@ -597,6 +944,7 @@ class TwoTimescaleHJEPAMPC:
                 cap,
                 max_total_cost=max_total_cost,
                 ignore_retrofit_lead=ignore_retrofit_lead,
+                frame_graph=frame_graph,
             )
             name = ACTIONS[insp_id].name
             table[name] = {
@@ -606,6 +954,8 @@ class TwoTimescaleHJEPAMPC:
                 "cvar_alpha": voi_res["expected_post_cvar"],
                 "objective": voi_res["expected_objective_with_inspection"],
                 "gross_voi": voi_res["gross_voi"],
+                "signed_gross_voi": voi_res["signed_gross_voi"],
+                "negative_gross_voi": voi_res["negative_gross_voi"],
                 "net_voi": voi_res["net_voi"],
                 "decision_switch_prob": voi_res["decision_switch_prob"],
             }
@@ -630,40 +980,52 @@ class TwoTimescaleHJEPAMPC:
         action_id: int,
         hazard_cache: HazardScenarioCache,
         n_quad: int,
+        frame_graph: object | None = None,
     ) -> dict[str, float]:
-        """Evaluate belief risk with lightweight ``_fast_window_cvar`` for rollout/VoI nodes."""
+        """Evaluate belief risk with lightweight exact particle survival mixture for rollout/VoI nodes."""
+        lam = max(float(hazard_cache.expected_count), 0.0)
+        direct_cost = ACTIONS[action_id].direct_cost
+        w_sc = np.maximum(np.asarray(hazard_cache.weights, dtype=np.float64), 0.0)
+        w_sc_sum = float(w_sc.sum())
+        if lam <= 1e-12 or hazard_cache.sa_g.shape[0] == 0 or w_sc_sum <= 0.0:
+            return {"mean_loss": 0.0, "cvar_alpha": 0.0, "direct_cost": direct_cost, "expected_total_cost": direct_cost}
+
+        w_sc_norm = w_sc / w_sc_sum
         n_q = max(1, int(n_quad))
         if n_q == 1:
             st_post = apply_physical_action(belief.mean_state(), action_id)
-            y_comb = self._cached_lf_loss(hazard_cache, st_post)
-            w_comb = hazard_cache.weights
+            y_comb = self._cached_lf_loss(hazard_cache, st_post, frame_graph=frame_graph)
+            mean_loss, cvar_alpha = _fast_window_cvar(
+                y_comb, w_sc, lam, alpha=self.cfg.alpha, n_grid=201, r_disp=hazard_cache.r_disp
+            )
         else:
-            w_p = belief.weights / belief.weights.sum()
-            damages = np.array([p.damage for p in belief.particles])
-            order = np.argsort(damages)
+            w_p = belief.weights / max(float(belief.weights.sum()), 1e-12)
+            risk_key = np.array([p.effective_params()[0] * p.collapse_ductility() for p in belief.particles])
+            order = np.argsort(risk_key)
             q_pts = np.linspace(0.15, 0.85, n_q)
             cdf = np.cumsum(w_p[order])
             rep_indices = [int(order[min(np.searchsorted(cdf, q), len(order) - 1)]) for q in q_pts]
-
-            losses_all = []
-            weights_all = []
+            grid = np.linspace(0.0, 1.0, 201)
+            surv_mix = np.zeros(201, dtype=np.float64)
             q_weight = 1.0 / len(rep_indices)
+            use_nb = (hazard_cache.r_disp is not None) and (float(hazard_cache.r_disp) > 0.0)
+            r_f = float(hazard_cache.r_disp) if use_nb else 0.0
             for r_idx in rep_indices:
                 st_post = apply_physical_action(belief.particles[r_idx], action_id)
-                losses_all.append(self._cached_lf_loss(hazard_cache, st_post))
-                weights_all.append(hazard_cache.weights * q_weight)
-            y_comb = np.concatenate(losses_all)
-            w_comb = np.concatenate(weights_all)
+                y_p = self._cached_lf_loss(hazard_cache, st_post, frame_graph=frame_graph)
+                p_exc = _single_event_exceedance_on_grid(y_p, w_sc_norm, grid)
+                if use_nb:
+                    surv_mix += q_weight * (1.0 - np.power(1.0 + (lam * p_exc) / r_f, -r_f))
+                else:
+                    surv_mix += q_weight * (1.0 - np.exp(-lam * p_exc))
+            mean_loss = float(np.trapezoid(surv_mix, grid))
+            idx_v = int(np.searchsorted(1.0 - surv_mix, self.cfg.alpha, side="left"))
+            if idx_v >= 201:
+                cvar_alpha = 1.0
+            else:
+                v_w = float(grid[idx_v])
+                cvar_alpha = float(min(1.0, v_w + float(np.trapezoid(surv_mix[idx_v:], grid[idx_v:])) / (1.0 - self.cfg.alpha)))
 
-        mean_loss, cvar_alpha = _fast_window_cvar(
-            y_comb,
-            w_comb,
-            hazard_cache.expected_count,
-            alpha=self.cfg.alpha,
-            n_grid=201,
-            r_disp=hazard_cache.r_disp,
-        )
-        direct_cost = ACTIONS[action_id].direct_cost
         return {
             "mean_loss": mean_loss,
             "cvar_alpha": cvar_alpha,
@@ -677,8 +1039,18 @@ class TwoTimescaleHJEPAMPC:
         action_id: int,
         hazard_cache: HazardScenarioCache,
         dt_days: float,
+        *,
+        delayed_retrofit_mobilization: bool = False,
+        complete_retrofit_end_of_step: bool = False,
     ) -> ParticleBeliefState:
-        """Propagate particle belief forward one planning step (action + aging + expected fatigue)."""
+        """Propagate particle belief forward one planning step (A35 + F7 Park-Ang + D12 lead-time fix).
+
+        When ``delayed_retrofit_mobilization=True`` (capital retrofit still under construction
+        during step ``t``), particles undergo step-``t`` aging + seismic shaking at un-upgraded
+        ``noop`` capacity first; if ``complete_retrofit_end_of_step=True`` (final mobilization
+        step completes), the retrofit capacity upgrade is applied *after* shaking while retaining
+        50% of any mobilization-window earthquake damage ``d_eq`` (matching ``SeismicAssetPOMDP``).
+        """
         nxt = belief.copy()
         d_age = self.cfg.aging_rate_yr * (max(float(dt_days), 0.0) / 365.25)
         t1 = belief.particles[0].T1
@@ -686,19 +1058,63 @@ class TwoTimescaleHJEPAMPC:
         w_sum = float(hazard_cache.weights.sum())
         if w_sum > 0.0 and hazard_cache.expected_count > 1e-9:
             w_n = hazard_cache.weights / w_sum
-            p_event = 1.0 - math.exp(-max(float(hazard_cache.expected_count), 0.0))
+            lam = max(float(hazard_cache.expected_count), 0.0)
+            if hazard_cache.r_disp is not None and hazard_cache.r_disp > 0.0:
+                r_f = float(hazard_cache.r_disp)
+                p_event = 1.0 - math.pow(1.0 + lam / r_f, -r_f)
+            else:
+                p_event = 1.0 - math.exp(-lam)
             exp_sa = p_event * float(np.sum(w_n * hazard_cache.sa_g[:, j_t1]))
         else:
+            w_n = None
+            p_event = 0.0
             exp_sa = 0.0
 
+        act_during_shaking = (
+            ACTION_NAME_TO_ID["noop"]
+            if (delayed_retrofit_mobilization and action_id == ACTION_NAME_TO_ID["seismic_retrofit"])
+            else action_id
+        )
+
+        edp_memo: dict[tuple[float, float, float], tuple[float, float]] = {}
         updated = []
         for p in nxt.particles:
-            p_act = apply_physical_action(p, action_id)
-            eta_eff, _, _ = p_act.effective_params()
-            mu_approx = exp_sa / max(eta_eff, 0.05) if exp_sa > 0.02 else 0.0
-            d_eq = 0.045 * max(mu_approx - 0.9, 0.0) ** 1.25
+            p_act = apply_physical_action(p, act_during_shaking)
+            eta_eff, _, t1_eff = p_act.effective_params()
+            if self.cfg.use_pijepa_damage_step and w_n is not None and p_event > 1e-6:
+                cap_key = (round(p_act.eta, 3), round(p_act.alpha_pv, 3), round(p_act.damage, 2))
+                if cap_key not in edp_memo:
+                    lf_ev = self.l3_eval.evaluate(
+                        hazard_cache.sa_g,
+                        p_act,
+                        fidelity=0,
+                        mag=hazard_cache.mag,
+                        r_hyp_km=hazard_cache.r_rup_km,
+                        z_dur=hazard_cache.z_dur,
+                    )
+                    eh_arr = lf_ev["hysteretic_energy_ratio"]
+                    idr_arr = lf_ev["max_idr"]
+                    edp_memo[cap_key] = (
+                        p_event * float(np.sum(w_n * idr_arr)),
+                        p_event * float(np.sum(w_n * eh_arr)),
+                    )
+                exp_idr, exp_eh = edp_memo[cap_key]
+                d_eq = park_ang_damage_increment(
+                    im_sa_g=exp_sa,
+                    eta_eff=eta_eff,
+                    max_idr=exp_idr,
+                    hysteretic_energy_ratio=exp_eh,
+                    t1_eff=t1_eff,
+                )
+            else:
+                d_eq = park_ang_damage_increment(im_sa_g=exp_sa, eta_eff=eta_eff, t1_eff=t1_eff)
+
             d_new = float(np.clip(p_act.damage + d_age + d_eq, 0.0, 0.95))
-            updated.append(replace(p_act, damage=d_new, closed=False))
+            p_post = replace(p_act, damage=d_new, closed=False)
+            if complete_retrofit_end_of_step:
+                p_up = apply_physical_action(p_post, ACTION_NAME_TO_ID["seismic_retrofit"])
+                p_post = replace(p_up, damage=float(np.clip(p_up.damage + 0.50 * d_eq, 0.0, 0.95)), closed=False)
+            updated.append(p_post)
         nxt.particles = updated
         return nxt
 
@@ -706,10 +1122,49 @@ class TwoTimescaleHJEPAMPC:
         """Construct a 1-particle deterministic belief proxy for fast continuation table lookup."""
         bel = ParticleBeliefState.__new__(ParticleBeliefState)
         bel.n_particles = 1
+        bel._seed = 0
+        bel._copy_counter = 0
         bel.rng = np.random.default_rng(0)
         bel.particles = [replace(base_state, damage=float(np.clip(damage, 0.0, 0.95)), closed=False)]
         bel.weights = np.ones(1, dtype=np.float64)
         return bel
+
+    def _step_belief_with_lead_time(
+        self,
+        belief: ParticleBeliefState,
+        c_act: int,
+        cache: HazardScenarioCache,
+        dt_days: float,
+        pending_lead: int = 0,
+    ) -> tuple[ParticleBeliefState, int]:
+        """Advance belief & ``pending_lead`` counter by 1 rollout step respecting ``retrofit_lead_steps`` (D12)."""
+        retro_id = ACTION_NAME_TO_ID["seismic_retrofit"]
+        lead_cfg = max(0, int(self.cfg.retrofit_lead_steps))
+        if pending_lead > 0:
+            rem = pending_lead - 1
+            b_nxt = self._deterministic_belief_step(
+                belief,
+                c_act,
+                cache,
+                dt_days,
+                delayed_retrofit_mobilization=(c_act == retro_id),
+                complete_retrofit_end_of_step=(rem == 0),
+            )
+            return b_nxt, rem
+
+        if c_act == retro_id and lead_cfg > 0:
+            rem = lead_cfg - 1
+            b_nxt = self._deterministic_belief_step(
+                belief,
+                retro_id,
+                cache,
+                dt_days,
+                delayed_retrofit_mobilization=True,
+                complete_retrofit_end_of_step=(rem == 0),
+            )
+            return b_nxt, rem
+
+        return self._deterministic_belief_step(belief, c_act, cache, dt_days), 0
 
     def _continuation_rollout_value(
         self,
@@ -718,50 +1173,62 @@ class TwoTimescaleHJEPAMPC:
         step_idx: int,
         cap: float,
         dt_days: float,
+        pending_lead: int = 0,
+        frame_graph: object | None = None,
     ) -> float:
-        """Recursive receding-horizon continuation value sharing ``noop``/``temporary_closure`` subtrees."""
+        """Recursive receding-horizon continuation value respecting ``pending_lead`` mobilization (D12)."""
         if step_idx >= len(caches):
             return 0.0
         cache = caches[step_idx]
-        follow_actions = (
-            ACTION_NAME_TO_ID["noop"],
-            ACTION_NAME_TO_ID["temporary_closure"],
-            ACTION_NAME_TO_ID["minor_repair"],
-            ACTION_NAME_TO_ID["seismic_retrofit"],
-        )
+        retro_id = ACTION_NAME_TO_ID["seismic_retrofit"]
+        if pending_lead > 0:
+            # Retrofit mobilization already paid & underway; cannot pay for a second simultaneous retrofit
+            follow_actions = (
+                ACTION_NAME_TO_ID["noop"],
+                ACTION_NAME_TO_ID["temporary_closure"],
+                ACTION_NAME_TO_ID["minor_repair"],
+            )
+            trans_classes = (ACTION_NAME_TO_ID["noop"], ACTION_NAME_TO_ID["minor_repair"])
+        else:
+            follow_actions = (
+                ACTION_NAME_TO_ID["noop"],
+                ACTION_NAME_TO_ID["temporary_closure"],
+                ACTION_NAME_TO_ID["minor_repair"],
+                retro_id,
+            )
+            trans_classes = (ACTION_NAME_TO_ID["noop"], ACTION_NAME_TO_ID["minor_repair"], retro_id)
+
         cont_by_class: dict[int, float] = {}
         if step_idx + 1 < len(caches):
-            for c_act in (
-                ACTION_NAME_TO_ID["noop"],
-                ACTION_NAME_TO_ID["minor_repair"],
-                ACTION_NAME_TO_ID["seismic_retrofit"],
-            ):
-                b_nxt = self._deterministic_belief_step(belief, c_act, cache, dt_days)
+            for c_act in trans_classes:
+                b_nxt, nxt_lead = self._step_belief_with_lead_time(belief, c_act, cache, dt_days, pending_lead=pending_lead)
                 cont_by_class[c_act] = self.cfg.discount_gamma * self._continuation_rollout_value(
-                    b_nxt, caches, step_idx + 1, cap, dt_days
+                    b_nxt, caches, step_idx + 1, cap, dt_days, pending_lead=nxt_lead, frame_graph=frame_graph
                 )
         else:
-            for c_act in (
-                ACTION_NAME_TO_ID["noop"],
-                ACTION_NAME_TO_ID["minor_repair"],
-                ACTION_NAME_TO_ID["seismic_retrofit"],
-            ):
+            for c_act in trans_classes:
                 cont_by_class[c_act] = 0.0
 
         best_val = float("inf")
         for a in follow_actions:
             eff_a = (
                 ACTION_NAME_TO_ID["noop"]
-                if (self.cfg.retrofit_lead_steps > 0 and a == ACTION_NAME_TO_ID["seismic_retrofit"])
+                if (self.cfg.retrofit_lead_steps > 0 and a == retro_id)
                 else a
             )
-            r = self._evaluate_belief_risk_quad(belief, eff_a, cache, n_quad=1)
+            r = self._evaluate_belief_risk_quad(belief, eff_a, cache, n_quad=1, frame_graph=frame_graph)
             if eff_a != a:
                 r = dict(r)
                 r["direct_cost"] = ACTIONS[a].direct_cost
                 r["expected_total_cost"] = ACTIONS[a].direct_cost + r["mean_loss"]
+            cvar_step = r["cvar_alpha"]
+            if self.cfg.rollout_uncertainty_beta > 0.0 and cache.latent_epistemic_var > 0.0:
+                cvar_step = min(
+                    1.0,
+                    cvar_step + self.cfg.rollout_uncertainty_beta * math.sqrt(max(cache.latent_epistemic_var, 0.0)),
+                )
             j_step = (
-                self._penalized_objective(r["expected_total_cost"], r["cvar_alpha"], cap)
+                self._penalized_objective(r["expected_total_cost"], cvar_step, cap)
                 + cont_by_class[_transition_class(a)]
             )
             if j_step < best_val:
@@ -777,13 +1244,9 @@ class TwoTimescaleHJEPAMPC:
         dt_days: float = 30.0,
         include_inspections: bool = True,
         max_total_cost: float | None = None,
+        frame_graph: object | None = None,
     ) -> dict:
-        """Multi-step receding-horizon belief-space MPC with multi-step preposterior VoI.
-
-        Captures multi-period capital benefits of ``minor_repair`` and ``seismic_retrofit``
-        across upcoming quiet/swarm hazard windows rather than myopically repeating
-        single-step ``temporary_closure`` or ``noop``.
-        """
+        """Multi-step receding-horizon belief-space MPC with multi-step preposterior VoI (D12 fixed)."""
         cap = self.cfg.meso_cvar_cap if cvar_cap is None else float(cvar_cap)
         if isinstance(hazard_caches, HazardScenarioCache):
             h_steps = max(1, int(self.cfg.rollout_horizon if horizon is None else horizon))
@@ -808,7 +1271,7 @@ class TwoTimescaleHJEPAMPC:
         if h_steps == 1:
             if include_inspections:
                 res_1 = self.plan_meso_operational(
-                    belief, caches[0], cvar_cap=cap, max_total_cost=max_total_cost
+                    belief, caches[0], cvar_cap=cap, max_total_cost=max_total_cost, frame_graph=frame_graph
                 )
                 res_1["rollout_horizon"] = 1
                 return res_1
@@ -822,7 +1285,7 @@ class TwoTimescaleHJEPAMPC:
                     if (self.cfg.retrofit_lead_steps > 0 and a == ACTION_NAME_TO_ID["seismic_retrofit"])
                     else a
                 )
-                r = dict(self.evaluate_belief_risk(belief, eff_a, caches[0]))
+                r = dict(self.evaluate_belief_risk(belief, eff_a, caches[0], frame_graph=frame_graph))
                 if eff_a != a:
                     r["direct_cost"] = ACTIONS[a].direct_cost
                     r["expected_total_cost"] = ACTIONS[a].direct_cost + r["mean_loss"]
@@ -843,16 +1306,16 @@ class TwoTimescaleHJEPAMPC:
                 "candidates": table_1,
             }
 
-        # Exact continuation sharing between noop and temporary_closure (only 3 distinct next-step beliefs)
+        # D12 fix: Propagate belief & pending_lead through step 0 properly when retrofit_lead_steps > 0!
         cont_0: dict[int, float] = {}
         for c_act in (
             ACTION_NAME_TO_ID["noop"],
             ACTION_NAME_TO_ID["minor_repair"],
             ACTION_NAME_TO_ID["seismic_retrofit"],
         ):
-            b1 = self._deterministic_belief_step(belief, c_act, caches[0], dt_days)
+            b1, nxt_lead = self._step_belief_with_lead_time(belief, c_act, caches[0], dt_days, pending_lead=0)
             cont_0[c_act] = self.cfg.discount_gamma * self._continuation_rollout_value(
-                b1, caches, 1, cap, dt_days
+                b1, caches, 1, cap, dt_days, pending_lead=nxt_lead, frame_graph=frame_graph
             )
 
         table: dict[str, dict] = {}
@@ -866,7 +1329,7 @@ class TwoTimescaleHJEPAMPC:
                 if (self.cfg.retrofit_lead_steps > 0 and a == ACTION_NAME_TO_ID["seismic_retrofit"])
                 else a
             )
-            r0 = dict(self.evaluate_belief_risk(belief, eff_a, caches[0]))
+            r0 = dict(self.evaluate_belief_risk(belief, eff_a, caches[0], frame_graph=frame_graph))
             if eff_a != a:
                 r0["direct_cost"] = ACTIONS[a].direct_cost
                 r0["expected_total_cost"] = ACTIONS[a].direct_cost + r0["mean_loss"]
@@ -896,25 +1359,29 @@ class TwoTimescaleHJEPAMPC:
         best_prior_a = best_action_id
         best_prior_obj = best_obj
 
-        # Precompute 5-point posterior-damage continuation table shared across both inspection modes
+        # Precompute 5-point posterior-damage continuation table across all 3 transition classes (including delayed retrofit!)
         mu_d, sd_d = belief.damage_mean_and_std()
         mean_st = belief.mean_state()
         spread = max(sd_d, 0.04)
         d_grid = np.linspace(max(0.0, mu_d - 2.5 * spread), min(0.92, mu_d + 2.5 * spread), 5)
         v1_grid: dict[int, np.ndarray] = {}
-        for c_act in (ACTION_NAME_TO_ID["noop"], ACTION_NAME_TO_ID["minor_repair"]):
+        retro_cls = ACTION_NAME_TO_ID["seismic_retrofit"]
+        grid_classes = (
+            (ACTION_NAME_TO_ID["noop"], ACTION_NAME_TO_ID["minor_repair"], retro_cls)
+            if self.cfg.retrofit_lead_steps > 0
+            else (ACTION_NAME_TO_ID["noop"], ACTION_NAME_TO_ID["minor_repair"])
+        )
+        for c_act in grid_classes:
             vals = np.empty(d_grid.size, dtype=np.float64)
             for idx_g, d_val in enumerate(d_grid):
                 b_proxy = self._single_state_belief(mean_st, float(d_val))
-                b_p1 = self._deterministic_belief_step(b_proxy, c_act, caches[0], dt_days)
+                b_p1, nxt_lead_p = self._step_belief_with_lead_time(b_proxy, c_act, caches[0], dt_days, pending_lead=0)
                 vals[idx_g] = self.cfg.discount_gamma * self._continuation_rollout_value(
-                    b_p1, caches, 1, cap, dt_days
+                    b_p1, caches, 1, cap, dt_days, pending_lead=nxt_lead_p, frame_graph=frame_graph
                 )
             v1_grid[c_act] = vals
-        retrofit_cont = cont_0[ACTION_NAME_TO_ID["seismic_retrofit"]]
-
-        gh_x, gh_w = np.polynomial.hermite.hermgauss(self.cfg.n_voi_quad)
-        gh_w = gh_w / math.sqrt(math.pi)
+        if retro_cls not in v1_grid:
+            v1_grid[retro_cls] = np.full(d_grid.size, cont_0[retro_cls], dtype=np.float64)
 
         for insp_id in (ACTION_NAME_TO_ID["inspect_visual"], ACTION_NAME_TO_ID["inspect_shm_ndt"]):
             insp_cost = ACTIONS[insp_id].direct_cost
@@ -926,8 +1393,9 @@ class TwoTimescaleHJEPAMPC:
                 follow_cands = direct_candidates
             obs_sigma = ACTIONS[insp_id].obs_sigma
             assert obs_sigma is not None
-            pred_obs_sd = math.hypot(sd_d, obs_sigma)
-            obs_nodes = np.clip(mu_d + math.sqrt(2.0) * pred_obs_sd * gh_x, 0.0, 0.96)
+            obs_nodes, gh_w = self._build_truncated_mixture_obs_quadrature(
+                belief, obs_sigma, n_quad_override=max(5, int(self.cfg.n_voi_quad))
+            )
 
             exp_post_obj = 0.0
             exp_post_cvar = 0.0
@@ -935,6 +1403,8 @@ class TwoTimescaleHJEPAMPC:
             switch_prob = 0.0
             prior_node_objs = {a: 0.0 for a in follow_cands}
             for o_val, w_node in zip(obs_nodes, gh_w):
+                if w_node <= 1e-12:
+                    continue
                 b_post = belief.copy()
                 b_post.assimilate_inspection(float(o_val), obs_sigma)
                 mu_post, _ = b_post.damage_mean_and_std()
@@ -947,16 +1417,13 @@ class TwoTimescaleHJEPAMPC:
                         if (self.cfg.retrofit_lead_steps > 0 and a == ACTION_NAME_TO_ID["seismic_retrofit"])
                         else a
                     )
-                    r_p = dict(self._evaluate_belief_risk_quad(b_post, eff_a, caches[0], n_quad=3))
+                    r_p = dict(self._evaluate_belief_risk_quad(b_post, eff_a, caches[0], n_quad=3, frame_graph=frame_graph))
                     if eff_a != a:
                         r_p["direct_cost"] = ACTIONS[a].direct_cost
                         r_p["expected_total_cost"] = ACTIONS[a].direct_cost + r_p["mean_loss"]
                     j_p0 = self._penalized_objective(r_p["expected_total_cost"], r_p["cvar_alpha"], cap)
                     c_cls = _transition_class(a)
-                    if c_cls == ACTION_NAME_TO_ID["seismic_retrofit"]:
-                        cont_p = retrofit_cont
-                    else:
-                        cont_p = float(np.interp(mu_post, d_grid, v1_grid[c_cls]))
+                    cont_p = float(np.interp(mu_post, d_grid, v1_grid[c_cls]))
                     j_tot = j_p0 + cont_p
                     prior_node_objs[a] += float(w_node) * j_tot
                     if j_tot < node_best_obj:
@@ -969,9 +1436,9 @@ class TwoTimescaleHJEPAMPC:
                 if node_best_a != best_prior_a:
                     switch_prob += float(w_node)
 
-            # Blackwell-consistent gross VoI on the matched quadrature evaluation functional
             matched_prior_best = min(prior_node_objs.values())
             gross_voi_matched = float(max(0.0, matched_prior_best - exp_post_obj))
+            signed_gross_voi = float(best_prior_obj - exp_post_obj)
             net_voi = float(gross_voi_matched - insp_cost)
             total_with_insp = float(best_prior_obj - net_voi)
             exp_dir_cost = float(insp_cost + exp_followup_cost)
@@ -983,6 +1450,8 @@ class TwoTimescaleHJEPAMPC:
                 "cvar_alpha": float(exp_post_cvar),
                 "objective": float(total_with_insp),
                 "gross_voi": gross_voi_matched,
+                "signed_gross_voi": signed_gross_voi,
+                "negative_gross_voi": bool(signed_gross_voi < -1e-9),
                 "net_voi": float(net_voi),
                 "decision_switch_prob": float(switch_prob),
             }
@@ -1025,6 +1494,7 @@ class TwoTimescaleHJEPAMPC:
                 fidelity=0,
                 mag=hazard_cache.mag,
                 r_hyp_km=hazard_cache.r_rup_km,
+                z_dur=hazard_cache.z_dur,
             )
             row["mean_max_idr"] = float(np.sum(w_n * edp["max_idr"]))
             row["mean_base_shear_ratio"] = float(np.sum(w_n * edp["base_shear_ratio"]))
@@ -1045,10 +1515,23 @@ class TwoTimescaleHJEPAMPC:
         use_rollout: bool = False,
         upcoming_pp_params: Sequence[dict] | None = None,
         use_finite_fault: bool = True,
+        joint_portfolio_cvar_cap: float | None = None,
+        evaluate_correlated_portfolio: bool = True,
     ) -> dict:
-        """Decentralized portfolio action allocation via Lagrangian dual coordination (DDMAC pattern)."""
+        """Portfolio action allocation via Exact MCKP DP (A36) + Common-Shock Rockafellar-Uryasev (D13).
+
+        1. Solves the exact Multiple-Choice Knapsack DP on a ``1e-4`` budget grid (globally
+           optimal for separable site objectives + per-site CVaR cap penalties).
+        2. Evaluates spatially correlated common-shock ground-motion fields across all sites
+           simultaneously via ``sample_portfolio_spectra(..., return_full_spectra=True)`` to
+           compute the true joint portfolio window ``CVaR_alpha(sum_s omega_s Y_s(a_s))`` and,
+           when ``joint_portfolio_cvar_cap`` is active, runs Rockafellar-Uryasev tail-subgradient
+           MCKP iterations to tighten joint portfolio tail risk without violating ``max_emergency_budget``.
+        """
+        n_s = len(sites)
         site_plans = []
         for idx, (site, bel) in enumerate(zip(sites, site_beliefs)):
+            fg = site.get_frame_graph() if hasattr(site, "get_frame_graph") else getattr(site, "frame_graph", None)
             cache = HazardScenarioCache.from_l0_l2(
                 pp_head,
                 pp_params,
@@ -1079,16 +1562,16 @@ class TwoTimescaleHJEPAMPC:
                 else:
                     seq_caches = [cache] * max(2, self.cfg.rollout_horizon)
                 plan = self.plan_meso_rollout(
-                    bel, seq_caches, cvar_cap=cvar_cap_per_site, max_total_cost=max_emergency_budget
+                    bel, seq_caches, cvar_cap=cvar_cap_per_site, max_total_cost=max_emergency_budget, frame_graph=fg
                 )
             else:
                 plan = self.plan_meso_operational(
-                    bel, cache, cvar_cap=cvar_cap_per_site, max_total_cost=max_emergency_budget
+                    bel, cache, cvar_cap=cvar_cap_per_site, max_total_cost=max_emergency_budget, frame_graph=fg
                 )
             noop_cvar = float(plan["candidates"]["noop"]["cvar_alpha"])
             noop_cap_pen = 45.0 * max(0.0, noop_cvar - cvar_cap_per_site)
             noop_obj = (plan["candidates"]["noop"]["objective"] + noop_cap_pen) * site.importance_weight
-            gains = []
+            gains: list[tuple[int, float, float, float]] = []
             for act_id, spec in ACTIONS.items():
                 cand = plan["candidates"][spec.name]
                 eff_cost = float(cand.get("expected_direct_cost", spec.direct_cost))
@@ -1098,58 +1581,184 @@ class TwoTimescaleHJEPAMPC:
                 cand_cap_pen = 45.0 * max(0.0, cand_cvar - cvar_cap_per_site)
                 cand_obj = (cand["objective"] + cand_cap_pen) * site.importance_weight
                 gains.append((act_id, eff_cost, noop_obj - cand_obj, cand_cvar))
-            site_plans.append({"site": site.name, "gains": gains, "noop_cvar": noop_cvar})
+            site_plans.append({"site": site.name, "gains": gains, "noop_cvar": noop_cvar, "noop_obj": noop_obj})
+
+        # Step 1: A36 Exact Multiple-Choice Knapsack Dynamic Programming
+        base_gains = [sp["gains"] for sp in site_plans]
+        chosen, lam_dual, total_gain = _solve_exact_mckp_dp(base_gains, max_emergency_budget, unit=1e-4)
+
+        # Step 2: D13 Common-shock spatially correlated portfolio tail-risk evaluation & RU-MCKP refinement
+        corr_cvar_noop = float("nan")
+        corr_cvar_post = float("nan")
+        indep_cvar_post = float("nan")
+        solver_name = "exact_mckp_dp"
+
+        if evaluate_correlated_portfolio and n_s > 0:
+            rng_c = np.random.default_rng(seed + 7919)
+            n_common = 200
+            c_lat = float(np.mean([s.lat for s in sites]))
+            c_lon = float(np.mean([s.lon for s in sites]))
+            scen_c = pp_head.sample_scenarios(
+                pp_params,
+                batch_idx=0,
+                n_draws=n_common,
+                rng=rng_c,
+                mag_tilt=0.80,
+                min_engineering_mag=4.5,
+                site_lat=c_lat,
+                site_lon=c_lon,
+                local_radius_km=280.0,
+                spatial_temp=0.90,
+            )
+            iw_c = np.maximum(np.asarray(scen_c["iw_scenario"], dtype=np.float64), 0.0)
+            iw_c_norm = iw_c / max(float(iw_c.sum()), 1e-30)
+            lam_c = max(float(scen_c["expected_count"]), 0.0)
+            r_c = float(pp_params["r_disp"][0].detach().cpu()) if ("r_disp" in pp_params) else None
+
+            coords = np.array([[s.lat, s.lon] for s in sites], dtype=np.float64)
+            vs30_arr = np.array([s.vs30_mps for s in sites], dtype=np.float64)
+            port_sp = self.l2_gen.sample_portfolio_spectra(
+                scen_c["mag"],
+                coords,
+                scen_c["lat"],
+                scen_c["lon"],
+                scen_c["depth_km"],
+                0.60,
+                rng_c,
+                vs30_sites=vs30_arr,
+                three_component_partition=True,
+                use_finite_fault=use_finite_fault,
+                return_full_spectra=True,
+            )
+            sa_port = port_sp["full_sa_sites_g"]  # (n_common, n_s, P)
+
+            imp_w = np.array([max(float(s.importance_weight), 1e-6) for s in sites], dtype=np.float64)
+            imp_w /= float(imp_w.sum())
+
+            # Precompute common-shock single-event loss matrix L_{s, a, j} across feasible site actions
+            site_act_losses: list[dict[int, np.ndarray]] = []
+            for s_i, (site, bel) in enumerate(zip(sites, site_beliefs)):
+                mean_st = bel.mean_state()
+                _, r_hyp_s = hypocentral_distance_km(
+                    site.lat, site.lon, scen_c["lat"], scen_c["lon"], scen_c["depth_km"]
+                )
+                act_map: dict[int, np.ndarray] = {}
+                for act_id, _, _, _ in site_plans[s_i]["gains"]:
+                    if act_id in (ACTION_NAME_TO_ID["inspect_visual"], ACTION_NAME_TO_ID["inspect_shm_ndt"]):
+                        # Expected post-inspection physical loss combines noop & temporary_closure by switch_prob
+                        st_a = apply_physical_action(mean_st, ACTION_NAME_TO_ID["temporary_closure"])
+                        y_cl = self.l3_eval.evaluate(
+                            sa_port[:, s_i, :], st_a, fidelity=0, mag=scen_c["mag"], r_hyp_km=r_hyp_s
+                        )["loss"]
+                        y_0 = act_map.get(0)
+                        if y_0 is None:
+                            y_0 = self.l3_eval.evaluate(
+                                sa_port[:, s_i, :],
+                                apply_physical_action(mean_st, 0),
+                                fidelity=0,
+                                mag=scen_c["mag"],
+                                r_hyp_km=r_hyp_s,
+                            )["loss"]
+                            act_map[0] = y_0
+                        act_map[act_id] = 0.5 * y_0 + 0.5 * y_cl
+                    else:
+                        eff_a = (
+                            ACTION_NAME_TO_ID["noop"]
+                            if (self.cfg.retrofit_lead_steps > 0 and act_id == ACTION_NAME_TO_ID["seismic_retrofit"])
+                            else act_id
+                        )
+                        if eff_a in act_map:
+                            act_map[act_id] = act_map[eff_a]
+                        else:
+                            st_a = apply_physical_action(mean_st, eff_a)
+                            act_map[act_id] = self.l3_eval.evaluate(
+                                sa_port[:, s_i, :], st_a, fidelity=0, mag=scen_c["mag"], r_hyp_km=r_hyp_s
+                            )["loss"]
+                site_act_losses.append(act_map)
+
+            def _joint_port_loss(alloc_ids: Sequence[int]) -> np.ndarray:
+                y_tot = np.zeros(n_common, dtype=np.float64)
+                for s_idx, a_id in enumerate(alloc_ids):
+                    y_tot += imp_w[s_idx] * site_act_losses[s_idx][a_id]
+                return np.clip(y_tot, 0.0, 1.0)
+
+            y_noop_port = _joint_port_loss([0] * n_s)
+            corr_cvar_noop = compound_poisson_window_cvar(
+                y_noop_port, iw_c, lam_c, alpha=self.cfg.alpha, r_disp=r_c
+            )["cvar_alpha"]
+
+            y_post_port = _joint_port_loss(chosen)
+            corr_cvar_post = compound_poisson_window_cvar(
+                y_post_port, iw_c, lam_c, alpha=self.cfg.alpha, r_disp=r_c
+            )["cvar_alpha"]
+
+            # Independent-site comparison (shuffling common-shock indices independently per site)
+            rng_ind = np.random.default_rng(seed + 8888)
+            y_ind_port = np.zeros(n_common, dtype=np.float64)
+            for s_idx, a_id in enumerate(chosen):
+                perm_j = rng_ind.choice(n_common, size=n_common, replace=True, p=iw_c_norm)
+                y_ind_port += imp_w[s_idx] * site_act_losses[s_idx][a_id][perm_j]
+            indep_cvar_post = compound_poisson_window_cvar(
+                np.clip(y_ind_port, 0.0, 1.0),
+                np.ones(n_common, dtype=np.float64),
+                lam_c,
+                alpha=self.cfg.alpha,
+                r_disp=r_c,
+            )["cvar_alpha"]
+
+            # Optional Rockafellar-Uryasev common-shock subgradient MCKP refinement when joint cap is exceeded
+            if joint_portfolio_cvar_cap is not None and corr_cvar_post > float(joint_portfolio_cvar_cap) + 1e-6:
+                j_cap = float(joint_portfolio_cvar_cap)
+                mu_joint = 12.0
+                best_alloc = list(chosen)
+                best_joint_obj = -total_gain + mu_joint * max(0.0, corr_cvar_post - j_cap)
+                cur_alloc = list(chosen)
+                for _ in range(5):
+                    y_cur = _joint_port_loss(cur_alloc)
+                    v_q = weighted_quantile(y_cur, iw_c_norm, max(0.80, self.cfg.alpha - 0.04))
+                    tail_ind = (y_cur >= v_q).astype(np.float64)
+                    tail_mass = max(float(np.sum(iw_c_norm * tail_ind)), 1.0 - self.cfg.alpha)
+                    aug_gains: list[list[tuple[int, float, float, float]]] = []
+                    for s_idx, sp in enumerate(site_plans):
+                        y_s0 = site_act_losses[s_idx][0]
+                        t_0 = float(np.sum(iw_c_norm * tail_ind * y_s0)) / tail_mass
+                        g_list: list[tuple[int, float, float, float]] = []
+                        for act_id, cost, g_base, cv_s in sp["gains"]:
+                            t_a = float(np.sum(iw_c_norm * tail_ind * site_act_losses[s_idx][act_id])) / tail_mass
+                            joint_red = mu_joint * imp_w[s_idx] * (t_0 - t_a)
+                            g_list.append((act_id, cost, g_base + joint_red, cv_s))
+                        aug_gains.append(g_list)
+                    cand_alloc, cand_lam, _ = _solve_exact_mckp_dp(aug_gains, max_emergency_budget, unit=1e-4)
+                    cand_base_gain = sum(
+                        next(g for a, _, g, _ in site_plans[s_idx]["gains"] if a == cand_alloc[s_idx])
+                        for s_idx in range(n_s)
+                    )
+                    cand_corr_cvar = compound_poisson_window_cvar(
+                        _joint_port_loss(cand_alloc), iw_c, lam_c, alpha=self.cfg.alpha, r_disp=r_c
+                    )["cvar_alpha"]
+                    cand_joint_obj = -cand_base_gain + mu_joint * max(0.0, cand_corr_cvar - j_cap)
+                    if cand_joint_obj < best_joint_obj - 1e-9:
+                        best_joint_obj = cand_joint_obj
+                        best_alloc = list(cand_alloc)
+                        corr_cvar_post = cand_corr_cvar
+                        total_gain = float(cand_base_gain)
+                        lam_dual = cand_lam
+                        solver_name = "exact_mckp_dp+ru_common_shock"
+                    cur_alloc = cand_alloc
+                chosen = best_alloc
 
         def _cost_of(s_idx: int, a_id: int) -> float:
             return next(c for a, c, _, _ in site_plans[s_idx]["gains"] if a == a_id)
 
-        # Dual ascent on shared budget constraint sum_s expected_direct_cost(a_s) <= max_emergency_budget
-        lam_dual = 0.0
-        lr_dual = 5.0
-        chosen = [0] * len(sites)
-        for _ in range(80):
-            total_spend = 0.0
-            for s_i, sp in enumerate(site_plans):
-                best_a = 0
-                best_val = -1e18
-                for act_id, cost, net_gain, _ in sp["gains"]:
-                    val = net_gain - lam_dual * cost
-                    if val > best_val:
-                        best_val = val
-                        best_a = act_id
-                chosen[s_i] = best_a
-                total_spend += _cost_of(s_i, best_a)
-            if total_spend <= max_emergency_budget + 1e-9 and lam_dual == 0.0:
-                break
-            lam_dual = max(0.0, lam_dual + lr_dual * (total_spend - max_emergency_budget))
-
-        # Hard feasibility projection if discrete action costs still exceed budget
-        total_spend = sum(_cost_of(s_i, a) for s_i, a in enumerate(chosen))
-        while total_spend > max_emergency_budget + 1e-9:
-            best_step = None
-            best_ratio = float("inf")
-            for s_i, a_cur in enumerate(chosen):
-                c_cur = _cost_of(s_i, a_cur)
-                if c_cur <= 0.0:
-                    continue
-                g_cur = next(g for a, _, g, _ in site_plans[s_i]["gains"] if a == a_cur)
-                for a_alt, c_alt, g_alt, _ in site_plans[s_i]["gains"]:
-                    if c_alt < c_cur - 1e-9:
-                        ratio = max(0.0, g_cur - g_alt) / (c_cur - c_alt)
-                        if ratio < best_ratio:
-                            best_ratio = ratio
-                            best_step = (s_i, a_alt)
-            if best_step is None:
-                break
-            chosen[best_step[0]] = best_step[1]
-            total_spend = sum(_cost_of(s_i, a) for s_i, a in enumerate(chosen))
-
         allocations = []
         spend = 0.0
+        recomputed_gain = 0.0
         for s_i, (site, act_id) in enumerate(zip(sites, chosen)):
             c_after = next(cv for a, _, _, cv in site_plans[s_i]["gains"] if a == act_id)
+            g_after = next(g for a, _, g, _ in site_plans[s_i]["gains"] if a == act_id)
             eff_c = _cost_of(s_i, act_id)
             spend += eff_c
+            recomputed_gain += g_after
             allocations.append(
                 {
                     "site": site.name,
@@ -1165,5 +1774,10 @@ class TwoTimescaleHJEPAMPC:
             "cvar_cap_per_site": cvar_cap_per_site,
             "total_spend": spend,
             "dual_multiplier": lam_dual,
+            "optimal_total_gain": float(recomputed_gain),
+            "solver": solver_name,
+            "correlated_portfolio_cvar_noop": corr_cvar_noop,
+            "correlated_portfolio_cvar_post": corr_cvar_post,
+            "independent_portfolio_cvar_post": indep_cvar_post,
             "allocations": allocations,
         }

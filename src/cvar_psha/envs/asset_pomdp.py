@@ -11,13 +11,14 @@ never altering the exogenous seismicity intensity ``lambda`` from L0.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 import math
 
 import numpy as np
 from scipy.special import erf
 
 from cvar_psha.eq_jepa.l3_multifidelity import AssetCapacityState
+from cvar_psha.eq_jepa.seisgno import FrameStructureGraph, build_rc_frame_graph
 
 
 @dataclass(frozen=True)
@@ -91,6 +92,55 @@ ACTIONS: dict[int, ActionSpec] = {
 ACTION_NAME_TO_ID = {spec.name: k for k, spec in ACTIONS.items()}
 
 
+def park_ang_damage_increment(
+    im_sa_g: float = 0.0,
+    eta_eff: float = 0.22,
+    max_idr: float | None = None,
+    hysteretic_energy_ratio: float | None = None,
+    t1_eff: float = 0.60,
+) -> float:
+    """Unified calibrated Park-Ang (1985) seismic fatigue increment (A35 + F7 fix).
+
+    Shared across:
+      1. ``SeismicAssetPOMDP.step_physical`` (true hidden asset transition),
+      2. ``ParticleBeliefState.assimilate_post_event_shaking`` (Bayesian particle filter),
+      3. ``TwoTimescaleHJEPAMPC._deterministic_belief_step`` (receding-horizon MPC model).
+
+    When structural EDPs ``(max_idr, hysteretic_energy_ratio)`` are available (from MDOF,
+    SeisGNO, or calibrated PI-JEPA), computes the direct Park-Ang combination:
+      ``D_inc = 0.35 * max(max_idr / idr_u - 0.08, 0) + beta_pa * 0.12 * min(E_H_ratio, 10)``.
+    When only ShakeMap ``Sa(T1)`` is observed, maps ``mu_approx = Sa(T1) / eta_eff`` to
+      implied ``(max_idr_proxy, E_H_proxy)`` so the IM-only transition is consistent with
+      the EDP-driven Park-Ang law without double-counting or rectified-noise drift.
+    """
+    idr_u = 0.06
+    beta_pa = 0.15
+    has_edp = (max_idr is not None) or (hysteretic_energy_ratio is not None)
+    if has_edp:
+        idr_v = float(max_idr) if (max_idr is not None and math.isfinite(float(max_idr))) else 0.0
+        eh_v = (
+            float(hysteretic_energy_ratio)
+            if (hysteretic_energy_ratio is not None and math.isfinite(float(hysteretic_energy_ratio)))
+            else 0.0
+        )
+        if idr_v <= 0.0 and im_sa_g > 0.02:
+            # Infer IDR component from ductility ratio when only E_H was predicted
+            mu_p = float(im_sa_g) / max(float(eta_eff), 0.05)
+            u_y = max(float(eta_eff), 0.05) * 9.80665 * ((max(float(t1_eff), 0.10) / (2.0 * math.pi)) ** 2)
+            idr_v = 1.35 * mu_p * u_y / 10.8
+        d_drift = 0.35 * max(idr_v / idr_u - 0.08, 0.0)
+        d_hyst = beta_pa * 0.12 * min(max(eh_v, 0.0), 10.0)
+        return float(max(0.0, d_drift + d_hyst))
+
+    if im_sa_g <= 0.02:
+        return 0.0
+    mu_approx = float(im_sa_g) / max(float(eta_eff), 0.05)
+    if mu_approx <= 0.90:
+        return 0.0
+    # Calibrated IM-to-Park-Ang curve aligned with (idr_u=0.06, beta_pa=0.15) across mu in [1, 8]
+    return float(0.045 * (max(mu_approx - 0.90, 0.0) ** 1.25))
+
+
 def apply_physical_action(state: AssetCapacityState, action_id: int) -> AssetCapacityState:
     """Deterministic post-action capacity transition (prior to stochastic aging/shaking)."""
     spec = ACTIONS[action_id]
@@ -134,6 +184,8 @@ class ParticleBeliefState:
         seed: int = 0,
     ):
         self.n_particles = int(n_particles)
+        self._seed = int(seed)
+        self._copy_counter = 0
         self.rng = np.random.default_rng(seed)
         damages = np.clip(self.rng.normal(damage_mean, damage_std, size=self.n_particles), 0.0, 0.88)
         etas = np.clip(self.rng.normal(eta_init, 0.02, size=self.n_particles), 0.12, 0.50)
@@ -151,9 +203,15 @@ class ParticleBeliefState:
         self.weights = np.full(self.n_particles, 1.0 / self.n_particles, dtype=np.float64)
 
     def copy(self) -> "ParticleBeliefState":
+        """CRN-safe copy (A31): never advances ``self.rng`` so planning calls cannot perturb env noise."""
+        self._copy_counter = getattr(self, "_copy_counter", 0) + 1
+        base_seed = int(getattr(self, "_seed", 0))
+        child_seed = ((base_seed + 1) * 1000003 + 9973 * self._copy_counter) & 0x7FFFFFFF
         clone = ParticleBeliefState.__new__(ParticleBeliefState)
         clone.n_particles = self.n_particles
-        clone.rng = np.random.default_rng(int(self.rng.integers(0, 2**31 - 1)))
+        clone._seed = child_seed
+        clone._copy_counter = 0
+        clone.rng = np.random.default_rng(child_seed)
         clone.particles = list(self.particles)
         clone.weights = self.weights.copy()
         return clone
@@ -200,16 +258,42 @@ class ParticleBeliefState:
         if ess_p < 0.5 * self.n_particles:
             self._systematic_resample()
 
-    def assimilate_post_event_shaking(self, realized_max_sa_g: float) -> None:
-        """Propagate latent seismic fatigue damage given observed ShakeMap Sa(T1)."""
-        if realized_max_sa_g <= 0.02:
+    def assimilate_post_event_shaking(
+        self,
+        realized_max_sa_g: float,
+        realized_edps: dict[str, float] | None = None,
+    ) -> None:
+        """Propagate latent seismic fatigue damage given observed ShakeMap Sa(T1) / EDPs (A35 + F7 fix).
+
+        Uses the unified ``park_ang_damage_increment`` law and adds zero-mean process diffusion
+        *without* ``max(d_inc + eps, 0)`` rectification, eliminating the +0.004/event upward
+        filter drift under repeated elastic aftershocks.
+        """
+        has_edps = realized_edps is not None and (
+            realized_edps.get("max_idr", 0.0) > 0.0 or realized_edps.get("hysteretic_energy_ratio", 0.0) > 0.0
+        )
+        if realized_max_sa_g <= 0.02 and not has_edps:
             return
+        max_idr_obs = float(realized_edps["max_idr"]) if (realized_edps and "max_idr" in realized_edps) else None
+        hyst_obs = (
+            float(realized_edps["hysteretic_energy_ratio"])
+            if (realized_edps and "hysteretic_energy_ratio" in realized_edps)
+            else None
+        )
         updated = []
         for p in self.particles:
-            eta_eff, _, _ = p.effective_params()
-            mu_approx = realized_max_sa_g / max(eta_eff, 0.05)
-            d_inc = 0.045 * max(mu_approx - 0.9, 0.0) ** 1.25 + float(self.rng.normal(0.0, 0.01))
-            d_new = float(np.clip(p.damage + max(d_inc, 0.0), 0.0, 0.95))
+            eta_eff, _, t1_eff = p.effective_params()
+            d_inc = park_ang_damage_increment(
+                im_sa_g=realized_max_sa_g,
+                eta_eff=eta_eff,
+                max_idr=max_idr_obs,
+                hysteretic_energy_ratio=hyst_obs,
+                t1_eff=t1_eff,
+            )
+            # Zero-mean process diffusion active only when inelastic demand occurs (no elastic upward bias!)
+            noise_sd = 0.008 if d_inc > 1e-6 else 0.0
+            noise = float(self.rng.normal(0.0, noise_sd)) if noise_sd > 0.0 else 0.0
+            d_new = float(np.clip(p.damage + d_inc + noise, 0.0, 0.95))
             updated.append(replace(p, damage=d_new))
         self.particles = updated
 
@@ -235,22 +319,117 @@ class PortfolioSiteSpec:
     lat: float
     lon: float
     importance_weight: float = 1.0
-    true_state: AssetCapacityState = AssetCapacityState()
+    true_state: AssetCapacityState = field(default_factory=AssetCapacityState)
     vs30_mps: float = 760.0
     fragility_curve: LognormalFragilitySpec | None = None
+    n_stories: int = 3
+    n_bays: int = 2
+    span_m: float = 6.0
+    fortification_intensity: float = 7.5
+    concrete_grade_mpa: float = 35.0
+    frame_graph: FrameStructureGraph | None = None
+
+    def get_frame_graph(self) -> FrameStructureGraph:
+        """Return (and cache if needed) the heterogeneous ``FrameStructureGraph`` for this asset (F9)."""
+        if self.frame_graph is None:
+            _, alp_eff, _ = self.true_state.effective_params()
+            self.frame_graph = build_rc_frame_graph(
+                n_stories=self.n_stories,
+                n_bays=self.n_bays,
+                span_m=self.span_m,
+                fortification_intensity=self.fortification_intensity,
+                concrete_grade_mpa=self.concrete_grade_mpa,
+                zeta=self.true_state.zeta,
+                damage=self.true_state.damage,
+                post_yield_ratio=max(-0.08, min(0.08, alp_eff)),
+                name=self.name,
+            )
+        return self.frame_graph
 
 
+def _make_portfolio_site(
+    name: str,
+    lat: float,
+    lon: float,
+    importance_weight: float,
+    true_state: AssetCapacityState,
+    *,
+    vs30_mps: float,
+    n_stories: int,
+    n_bays: int,
+    span_m: float,
+    fortification_intensity: float = 7.5,
+    concrete_grade_mpa: float = 35.0,
+) -> PortfolioSiteSpec:
+    spec = PortfolioSiteSpec(
+        name=name,
+        lat=lat,
+        lon=lon,
+        importance_weight=importance_weight,
+        true_state=true_state,
+        vs30_mps=vs30_mps,
+        n_stories=n_stories,
+        n_bays=n_bays,
+        span_m=span_m,
+        fortification_intensity=fortification_intensity,
+        concrete_grade_mpa=concrete_grade_mpa,
+    )
+    spec.get_frame_graph()
+    return spec
+
+
+# F9 fix: Real heterogeneous 3-12 story RC topologies & NEHRP site-specific Vs30 across California!
 CALIFORNIA_10SITE_PORTFOLIO: tuple[PortfolioSiteSpec, ...] = (
-    PortfolioSiteSpec("Ridgecrest_Hwy178_Overpass", 35.6225, -117.6709, 1.25, AssetCapacityState(eta=0.20, alpha_pv=-0.07, damage=0.34)),
-    PortfolioSiteSpec("ChinaLake_Critical_Facility", 35.6853, -117.6850, 1.35, AssetCapacityState(eta=0.23, alpha_pv=-0.06, damage=0.22)),
-    PortfolioSiteSpec("SanBernardino_I10_Interchange", 34.1083, -117.2898, 1.20, AssetCapacityState(eta=0.22, alpha_pv=-0.05, damage=0.28)),
-    PortfolioSiteSpec("LosAngeles_Civic_Hospital", 34.0522, -118.2437, 1.50, AssetCapacityState(eta=0.26, alpha_pv=-0.04, damage=0.16)),
-    PortfolioSiteSpec("Pasadena_Arroyo_Bridge", 34.1478, -118.1445, 1.00, AssetCapacityState(eta=0.24, alpha_pv=-0.05, damage=0.19)),
-    PortfolioSiteSpec("Bakersfield_Aqueduct_Pump", 35.3733, -119.0187, 1.10, AssetCapacityState(eta=0.25, alpha_pv=-0.04, damage=0.15)),
-    PortfolioSiteSpec("Riverside_Substation", 33.9806, -117.3755, 1.00, AssetCapacityState(eta=0.25, alpha_pv=-0.05, damage=0.20)),
-    PortfolioSiteSpec("LongBeach_Port_Crane", 33.7701, -118.1937, 1.15, AssetCapacityState(eta=0.27, alpha_pv=-0.03, damage=0.12)),
-    PortfolioSiteSpec("PalmSprings_Lifeline_Viaduct", 33.8303, -116.5453, 1.05, AssetCapacityState(eta=0.23, alpha_pv=-0.05, damage=0.24)),
-    PortfolioSiteSpec("SantaBarbara_Coastal_Bridge", 34.4208, -119.6982, 0.95, AssetCapacityState(eta=0.28, alpha_pv=-0.03, damage=0.10)),
+    _make_portfolio_site(
+        "Ridgecrest_Hwy178_Overpass", 35.6225, -117.6709, 1.25,
+        AssetCapacityState(eta=0.20, alpha_pv=-0.07, damage=0.34, T1=0.48),
+        vs30_mps=620.0, n_stories=3, n_bays=2, span_m=6.5, fortification_intensity=7.0, concrete_grade_mpa=32.0,
+    ),
+    _make_portfolio_site(
+        "ChinaLake_Critical_Facility", 35.6853, -117.6850, 1.35,
+        AssetCapacityState(eta=0.23, alpha_pv=-0.06, damage=0.22, T1=0.58),
+        vs30_mps=560.0, n_stories=5, n_bays=3, span_m=6.0, fortification_intensity=7.5, concrete_grade_mpa=38.0,
+    ),
+    _make_portfolio_site(
+        "SanBernardino_I10_Interchange", 34.1083, -117.2898, 1.20,
+        AssetCapacityState(eta=0.22, alpha_pv=-0.05, damage=0.28, T1=0.52),
+        vs30_mps=380.0, n_stories=4, n_bays=3, span_m=7.0, fortification_intensity=7.5, concrete_grade_mpa=35.0,
+    ),
+    _make_portfolio_site(
+        "LosAngeles_Civic_Hospital", 34.0522, -118.2437, 1.50,
+        AssetCapacityState(eta=0.26, alpha_pv=-0.04, damage=0.16, T1=1.05),
+        vs30_mps=340.0, n_stories=10, n_bays=4, span_m=6.8, fortification_intensity=8.5, concrete_grade_mpa=45.0,
+    ),
+    _make_portfolio_site(
+        "Pasadena_Arroyo_Bridge", 34.1478, -118.1445, 1.00,
+        AssetCapacityState(eta=0.24, alpha_pv=-0.05, damage=0.19, T1=0.62),
+        vs30_mps=470.0, n_stories=4, n_bays=2, span_m=7.5, fortification_intensity=7.5, concrete_grade_mpa=36.0,
+    ),
+    _make_portfolio_site(
+        "Bakersfield_Aqueduct_Pump", 35.3733, -119.0187, 1.10,
+        AssetCapacityState(eta=0.25, alpha_pv=-0.04, damage=0.15, T1=0.45),
+        vs30_mps=310.0, n_stories=3, n_bays=2, span_m=5.5, fortification_intensity=7.5, concrete_grade_mpa=35.0,
+    ),
+    _make_portfolio_site(
+        "Riverside_Substation", 33.9806, -117.3755, 1.00,
+        AssetCapacityState(eta=0.25, alpha_pv=-0.05, damage=0.20, T1=0.68),
+        vs30_mps=410.0, n_stories=6, n_bays=2, span_m=6.0, fortification_intensity=7.5, concrete_grade_mpa=38.0,
+    ),
+    _make_portfolio_site(
+        "LongBeach_Port_Crane", 33.7701, -118.1937, 1.15,
+        AssetCapacityState(eta=0.27, alpha_pv=-0.03, damage=0.12, T1=1.22),
+        vs30_mps=255.0, n_stories=12, n_bays=4, span_m=7.2, fortification_intensity=8.5, concrete_grade_mpa=45.0,
+    ),
+    _make_portfolio_site(
+        "PalmSprings_Lifeline_Viaduct", 33.8303, -116.5453, 1.05,
+        AssetCapacityState(eta=0.23, alpha_pv=-0.05, damage=0.24, T1=0.86),
+        vs30_mps=390.0, n_stories=8, n_bays=3, span_m=6.6, fortification_intensity=8.0, concrete_grade_mpa=40.0,
+    ),
+    _make_portfolio_site(
+        "SantaBarbara_Coastal_Bridge", 34.4208, -119.6982, 0.95,
+        AssetCapacityState(eta=0.28, alpha_pv=-0.03, damage=0.10, T1=0.72),
+        vs30_mps=440.0, n_stories=6, n_bays=3, span_m=6.4, fortification_intensity=8.0, concrete_grade_mpa=40.0,
+    ),
 )
 
 
@@ -280,8 +459,13 @@ class SeismicAssetPOMDP:
 
     def effective_physical_state_for_step(self, state: AssetCapacityState, action_id: int) -> AssetCapacityState:
         """Return physical state active during the current hazard window (respecting retrofit lead-time)."""
-        if self.retrofit_lead_steps > 0 and action_id == ACTION_NAME_TO_ID["seismic_retrofit"] and self.pending_retrofit_steps == 0:
-            # Capital retrofit starts mobilization/construction; current step still faces un-upgraded structure
+        if (
+            self.retrofit_lead_steps > 0
+            and action_id == ACTION_NAME_TO_ID["seismic_retrofit"]
+            and self.pending_retrofit_steps == 0
+        ) or self.pending_retrofit_steps > 0:
+            if action_id in (ACTION_NAME_TO_ID["temporary_closure"], ACTION_NAME_TO_ID["minor_repair"]):
+                return apply_physical_action(state, action_id)
             return apply_physical_action(state, ACTION_NAME_TO_ID["noop"])
         return apply_physical_action(state, action_id)
 
@@ -332,37 +516,44 @@ class SeismicAssetPOMDP:
             else:
                 im_eff = max(im_eff, float(np.exp(np.mean(np.log(s_arr)))))
 
-        # Aging + post-shaking hidden damage transition on true asset
+        # Aging + post-shaking hidden damage transition on true asset (A35 + F7 unified Park-Ang path)
         dt_yr = dt_days / 365.25
         d_age = 0.015 * dt_yr
-        eta_eff, _, _ = self.true_state.effective_params()
-        mu_real = im_eff / max(eta_eff, 0.05) if im_eff > 0.02 else 0.0
-        d_eq = 0.045 * max(mu_real - 0.9, 0.0) ** 1.25
-        if realized_edps is not None:
-            hyst_r = float(realized_edps.get("hysteretic_energy_ratio", 0.0))
-            max_idr = float(realized_edps.get("max_idr", 0.0))
-            d_eq += 0.015 * min(hyst_r, 8.0) + 1.5 * max(max_idr - 0.015, 0.0)
+        eta_eff, _, t1_eff = self.true_state.effective_params()
+        max_idr_obs = float(realized_edps["max_idr"]) if (realized_edps and "max_idr" in realized_edps) else None
+        hyst_obs = (
+            float(realized_edps["hysteretic_energy_ratio"])
+            if (realized_edps and "hysteretic_energy_ratio" in realized_edps)
+            else None
+        )
+        d_eq = park_ang_damage_increment(
+            im_sa_g=im_eff,
+            eta_eff=eta_eff,
+            max_idr=max_idr_obs,
+            hysteretic_energy_ratio=hyst_obs,
+            t1_eff=t1_eff,
+        )
         if realized_loss >= 0.99:
             new_d = 0.95
         else:
             new_d = float(np.clip(self.true_state.damage + d_age + d_eq, 0.0, 0.95))
         self.true_state = replace(self.true_state, damage=new_d, closed=False)
-        self.belief.assimilate_post_event_shaking(im_eff)
+        self.belief.assimilate_post_event_shaking(im_eff, realized_edps=realized_edps)
 
-        # Advance any in-progress capital retrofit mobilization
+        # Advance any in-progress capital retrofit mobilization (retaining 50% of mobilization shaking damage!)
+        def _complete_retrofit_state(st: AssetCapacityState, d_mob: float) -> AssetCapacityState:
+            up = apply_physical_action(st, ACTION_NAME_TO_ID["seismic_retrofit"])
+            return replace(up, damage=float(np.clip(up.damage + 0.50 * max(d_mob, 0.0), 0.0, 0.95)))
+
         if self.pending_retrofit_steps > 0:
             self.pending_retrofit_steps -= 1
             if self.pending_retrofit_steps == 0:
-                self.true_state = apply_physical_action(self.true_state, ACTION_NAME_TO_ID["seismic_retrofit"])
-                self.belief.particles = [
-                    apply_physical_action(p, ACTION_NAME_TO_ID["seismic_retrofit"]) for p in self.belief.particles
-                ]
+                self.true_state = _complete_retrofit_state(self.true_state, d_eq)
+                self.belief.particles = [_complete_retrofit_state(p, d_eq) for p in self.belief.particles]
         elif delayed_retrofit:
             if self.retrofit_lead_steps == 1:
-                self.true_state = apply_physical_action(self.true_state, ACTION_NAME_TO_ID["seismic_retrofit"])
-                self.belief.particles = [
-                    apply_physical_action(p, ACTION_NAME_TO_ID["seismic_retrofit"]) for p in self.belief.particles
-                ]
+                self.true_state = _complete_retrofit_state(self.true_state, d_eq)
+                self.belief.particles = [_complete_retrofit_state(p, d_eq) for p in self.belief.particles]
             else:
                 self.pending_retrofit_steps = self.retrofit_lead_steps - 1
 

@@ -421,7 +421,9 @@ class OllamaConfiguratorClient:
             "'max_zgm_tilt' (0.15..0.85), 'max_zdur_tilt' (0.10..0.80), "
             "'hf_prob_floor' (0.02..0.25), 'hf_prob_max' (0.32..0.85), "
             "'apply_psis' (bool), 'weight_aware_hf_gate' (bool), "
-            "'crossfit_cv_beta' (bool), 'k_tilt' (int 1..6), 'ridge_zgm' (0.20..4.0)."
+            "'crossfit_cv_beta' (bool), 'k_tilt' (int 1..6), 'ridge_zgm' (0.20..4.0), "
+            "'use_action_conditioned_jepa' (bool), 'use_dm_amis' (bool), "
+            "'max_hh_leverage' (1.5..10.0), 'low_fidelity_level' (int 0 or 3)."
         )
         parsed = self._query_json(prompt)
         raw_list: list[Any] = []
@@ -430,31 +432,7 @@ class OllamaConfiguratorClient:
         elif isinstance(parsed, list):
             raw_list = parsed
 
-        safe_candidates: list[dict[str, float | int | bool]] = []
-        for item in raw_list[:4]:
-            if not isinstance(item, dict):
-                continue
-            hf_floor = _clamp(item.get("hf_prob_floor", 0.04), 0.02, 0.25, 0.04)
-            hf_max = _clamp(item.get("hf_prob_max", 0.65), max(0.25, hf_floor + 0.05), 0.85, 0.65)
-            cand: dict[str, float | int | bool] = {
-                "defensive_eps": _clamp(item.get("defensive_eps", 0.14), 0.05, 0.35, 0.14),
-                "max_eps_tilt": _clamp(item.get("max_eps_tilt", 1.45), 0.60, 2.00, 1.45),
-                "max_zgm_tilt": _clamp(item.get("max_zgm_tilt", 0.35), 0.15, 0.85, 0.35),
-                "max_zdur_tilt": _clamp(item.get("max_zdur_tilt", 0.45), 0.10, 0.80, 0.45),
-                "hf_prob_floor": hf_floor,
-                "hf_prob_max": hf_max,
-                "apply_psis": bool(item.get("apply_psis", False)),
-            }
-            if "weight_aware_hf_gate" in item:
-                cand["weight_aware_hf_gate"] = bool(item["weight_aware_hf_gate"])
-            if "crossfit_cv_beta" in item:
-                cand["crossfit_cv_beta"] = bool(item["crossfit_cv_beta"])
-            if "k_tilt" in item:
-                cand["k_tilt"] = _clamp_int(item["k_tilt"], 1, 6, 2)
-            if "ridge_zgm" in item:
-                cand["ridge_zgm"] = _clamp(item["ridge_zgm"], 0.20, 4.0, 1.0)
-            safe_candidates.append(cand)
-        return safe_candidates
+        return _clamp_candidates_list(raw_list)
 
     def draft_situation_report(self, summary: dict[str, Any], offline_fallback: bool = True) -> str:
         """Draft a concise engineering situation report strictly grounded in certified metrics."""
@@ -508,6 +486,15 @@ def _clamp_candidates_list(raw_list: list[Any]) -> list[dict[str, float | int | 
             cand["k_tilt"] = _clamp_int(item["k_tilt"], 1, 6, 2)
         if "ridge_zgm" in item:
             cand["ridge_zgm"] = _clamp(item["ridge_zgm"], 0.20, 4.0, 1.0)
+        if "use_action_conditioned_jepa" in item:
+            cand["use_action_conditioned_jepa"] = bool(item["use_action_conditioned_jepa"])
+        if "use_dm_amis" in item:
+            cand["use_dm_amis"] = bool(item["use_dm_amis"])
+        if "max_hh_leverage" in item:
+            cand["max_hh_leverage"] = _clamp(item["max_hh_leverage"], 1.5, 10.0, 4.0)
+        if "low_fidelity_level" in item:
+            lf_raw = _clamp_int(item["low_fidelity_level"], 0, 3, 0)
+            cand["low_fidelity_level"] = 3 if lf_raw == 3 else 0
         safe_candidates.append(cand)
     return safe_candidates
 
@@ -559,6 +546,9 @@ _SYSTEMONE_L4_OPERATOR_LIBRARY: dict[str, dict[str, float | int | bool]] = {
         "crossfit_cv_beta": True,
         "k_tilt": 4,
         "ridge_zgm": 0.65,
+        "use_action_conditioned_jepa": True,
+        "use_dm_amis": True,
+        "max_hh_leverage": 4.0,
     },
     "ht_weight_aware_crossfit": {
         "defensive_eps": 0.16,
@@ -572,6 +562,9 @@ _SYSTEMONE_L4_OPERATOR_LIBRARY: dict[str, dict[str, float | int | bool]] = {
         "crossfit_cv_beta": True,
         "k_tilt": 2,
         "ridge_zgm": 2.20,
+        "use_action_conditioned_jepa": True,
+        "use_dm_amis": True,
+        "max_hh_leverage": 4.0,
     },
     "psis_tail_stabilizer": {
         "defensive_eps": 0.22,
@@ -585,6 +578,9 @@ _SYSTEMONE_L4_OPERATOR_LIBRARY: dict[str, dict[str, float | int | bool]] = {
         "crossfit_cv_beta": True,
         "k_tilt": 2,
         "ridge_zgm": 2.40,
+        "use_action_conditioned_jepa": True,
+        "use_dm_amis": True,
+        "max_hh_leverage": 3.5,
     },
     "tail_ess_booster": {
         "defensive_eps": 0.15,
@@ -598,6 +594,26 @@ _SYSTEMONE_L4_OPERATOR_LIBRARY: dict[str, dict[str, float | int | bool]] = {
         "crossfit_cv_beta": True,
         "k_tilt": 3,
         "ridge_zgm": 1.10,
+        "use_action_conditioned_jepa": True,
+        "use_dm_amis": True,
+        "max_hh_leverage": 4.0,
+    },
+    "seisgno_tier_abc_mfis": {
+        "defensive_eps": 0.16,
+        "max_eps_tilt": 1.30,
+        "max_zgm_tilt": 0.26,
+        "max_zdur_tilt": 0.35,
+        "hf_prob_floor": 0.040,
+        "hf_prob_max": 0.62,
+        "apply_psis": False,
+        "weight_aware_hf_gate": True,
+        "crossfit_cv_beta": True,
+        "k_tilt": 3,
+        "ridge_zgm": 1.20,
+        "use_action_conditioned_jepa": True,
+        "use_dm_amis": True,
+        "max_hh_leverage": 4.0,
+        "low_fidelity_level": 3,
     },
 }
 
@@ -849,6 +865,7 @@ class ClefSystemOneClient:
                         "ht_weight_aware_crossfit": "Finite-fault spectral variance: regularized rank-2 ridge + tail-weight-aware HF gate",
                         "psis_tail_stabilizer": "Heavy tail PSIS k_hat > 0.50 or ESS collapse < 0.15: damp Girsanov tilt + raise defensive_eps + enable PSIS",
                         "tail_ess_booster": "Low tail ESS: boost hf_prob_max ceiling under weight-aware HF gating",
+                        "seisgno_tier_abc_mfis": "Topology-generalizing SeisGNO (fidelity=3) Tier-A/B/C MFIS with 16-D DM-AMIS and leverage cap",
                     },
                 },
                 "severe_or_compound": {

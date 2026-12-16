@@ -116,6 +116,23 @@ MCP_TOOLS: list[dict[str, Any]] = [
 ]
 
 
+_CACHED_L2_L3: tuple[LatentL2Generator, MultiFidelityL3] | None = None
+
+
+def _get_calibrated_l2_l3() -> tuple[LatentL2Generator, MultiFidelityL3]:
+    """Return cached ``(LatentL2Generator, calibrated PI-JEPA MultiFidelityL3)`` (D14 fix)."""
+    global _CACHED_L2_L3
+    if _CACHED_L2_L3 is None:
+        l2 = LatentL2Generator()
+        l3 = MultiFidelityL3(l2.periods, seed=2026, use_operator_split=True)
+        l3.pretrain_pijepa_label_free(l2, n_unlabeled=192, pretrain_epochs=10, seed=2026)
+        l3.calibrate_lf_surrogate(
+            l2, n_calib=36, epochs=45, target_fidelity=2, seed=2026, use_pijepa_pretrain=False
+        )
+        _CACHED_L2_L3 = (l2, l3)
+    return _CACHED_L2_L3
+
+
 def dispatch_tool(name: str, arguments: dict[str, Any] | None = None) -> dict[str, Any]:
     """Execute one certified MCP tool and return structured JSON output."""
     args = arguments or {}
@@ -154,8 +171,7 @@ def dispatch_tool(name: str, arguments: dict[str, Any] | None = None) -> dict[st
         meso_cap = max(0.03, min(float(args.get("meso_cvar_cap", 0.08)), 0.25))
         exp_cnt = max(0.01, min(float(args.get("expected_swarm_events", 0.40)), 5.0))
 
-        l2 = LatentL2Generator()
-        l3 = MultiFidelityL3(l2.periods, seed=2026)
+        l2, l3 = _get_calibrated_l2_l3()
         ctrl = TwoTimescaleHJEPAMPC(
             l2,
             l3,
@@ -165,16 +181,22 @@ def dispatch_tool(name: str, arguments: dict[str, Any] | None = None) -> dict[st
                 dual_penalty_lambda=6.0,
                 rollout_horizon=4,
                 retrofit_lead_steps=1,
+                use_pijepa_damage_step=True,
             ),
         )
-        swarm_cache = HazardScenarioCache.from_catastrophic_rupture(
-            l2,
-            mag_range=(6.0, 7.1),
-            r_epi_range_km=(10.0, 40.0),
-            expected_count=exp_cnt,
-            n_draws=180,
-            seed=2026 + idx,
-        )
+        # D14 fix: Multi-step Omori-decaying sequence caches + site-specific Vs30 & FrameStructureGraph
+        swarm_caches = [
+            HazardScenarioCache.from_catastrophic_rupture(
+                l2,
+                mag_range=(6.0, 7.1),
+                r_epi_range_km=(10.0, 40.0),
+                vs30=site.vs30_mps,
+                expected_count=exp_cnt * ((1.0 + float(step_k)) ** (-1.08)),
+                n_draws=180,
+                seed=2026 + idx + 31 * step_k,
+            )
+            for step_k in range(4)
+        ]
         belief = ParticleBeliefState(
             n_particles=36,
             eta_init=site.true_state.eta,
@@ -184,20 +206,27 @@ def dispatch_tool(name: str, arguments: dict[str, Any] | None = None) -> dict[st
             T1=site.true_state.T1,
             seed=2026 + idx,
         )
-        plan = ctrl.plan_meso_rollout(belief, [swarm_cache] * 4, dt_days=30.0)
+        fg = site.get_frame_graph()
+        plan = ctrl.plan_meso_rollout(belief, swarm_caches, dt_days=30.0, frame_graph=fg)
         return {
             "site": site.name,
             "lat": site.lat,
             "lon": site.lon,
+            "vs30_mps": site.vs30_mps,
+            "n_stories": site.n_stories,
             "selected_action": plan["selected_action"],
             "selected_objective": round(float(plan["selected_objective"]), 5),
             "rollout_horizon": plan["rollout_horizon"],
+            "step_expected_counts": [round(float(c.expected_count), 5) for c in swarm_caches],
             "candidates": {
                 k: {
                     "objective": round(float(v.get("objective", v.get("expected_objective_with_inspection", 0.0))), 5),
                     "cvar_alpha": round(float(v["cvar_alpha"]), 5) if "cvar_alpha" in v else None,
                     "continuation_value": round(float(v["continuation_value"]), 5) if "continuation_value" in v else None,
-                    "voi_gain": round(float(v["voi_gain"]), 5) if "voi_gain" in v else None,
+                    "gross_voi": round(float(v["gross_voi"]), 5) if "gross_voi" in v else None,
+                    "net_voi": round(float(v["net_voi"]), 5) if "net_voi" in v else None,
+                    "signed_gross_voi": round(float(v["signed_gross_voi"]), 5) if "signed_gross_voi" in v else None,
+                    "voi_gain": round(float(v["net_voi"]), 5) if "net_voi" in v else None,
                 }
                 for k, v in plan["candidates"].items()
             },

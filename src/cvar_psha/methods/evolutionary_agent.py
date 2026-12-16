@@ -25,6 +25,7 @@ from typing import Any
 import numpy as np
 
 from cvar_psha.core.scoring import ElicitableRiskEstimate
+from cvar_psha.jepa import ActionConditionedLightweightJEPA
 from cvar_psha.methods.hjepa_pipeline_is import CANONICAL_PARETO_L4_KWARGS, EpistemicHJEPAConfig
 from cvar_psha.methods.llm_configurator import OllamaConfiguratorClient
 
@@ -214,6 +215,7 @@ class StructuralStrategyProposer:
     def clamp_config(cfg: EpistemicHJEPAConfig) -> EpistemicHJEPAConfig:
         hf_floor = float(np.clip(cfg.hf_prob_floor, 0.02, 0.25))
         hf_max = float(np.clip(cfg.hf_prob_max, max(0.32, hf_floor + 0.08), 0.85))
+        lf_lvl = 3 if int(getattr(cfg, "low_fidelity_level", 0)) == 3 else 0
         return replace(
             cfg,
             defensive_eps=float(np.clip(cfg.defensive_eps, 0.05, 0.35)),
@@ -222,10 +224,14 @@ class StructuralStrategyProposer:
             max_zdur_tilt=float(np.clip(cfg.max_zdur_tilt, 0.10, 0.80)),
             hf_prob_floor=hf_floor,
             hf_prob_max=hf_max,
+            max_hh_leverage=float(np.clip(getattr(cfg, "max_hh_leverage", 4.0), 1.5, 10.0)),
+            low_fidelity_level=lf_lvl,
             k_tilt=int(np.clip(cfg.k_tilt, 1, 6)),
             ridge_zgm=float(np.clip(cfg.ridge_zgm, 0.20, 4.0)),
             fault_focus=float(np.clip(cfg.fault_focus, 0.0, 1.0)),
             fault_focus_scale=float(np.clip(cfg.fault_focus_scale, 0.18, 1.0)),
+            use_action_conditioned_jepa=bool(cfg.use_action_conditioned_jepa),
+            use_dm_amis=bool(getattr(cfg, "use_dm_amis", True)),
         )
 
     def generate(
@@ -265,6 +271,22 @@ class StructuralStrategyProposer:
                 ),
                 source="structural_variance_pareto",
                 rationale="Combine rank-4 spectral-shape Girsanov tilt with cross-fitted beta* and tail-protected HF allocation.",
+            )
+        )
+
+        # 2b. Structural Operator: Agentic-JEPA Action-Conditioned Proposal Lookahead
+        candidates.append(
+            ProposalHypothesis(
+                name=f"gen{generation}_agentic_jepa_pareto",
+                config=self.clamp_config(
+                    replace(
+                        base_cfg,
+                        **CANONICAL_PARETO_L4_KWARGS,  # type: ignore[arg-type]
+                        use_action_conditioned_jepa=True,
+                    )
+                ),
+                source="agentic_jepa_lookahead",
+                rationale="Enable action-conditioned Agentic-JEPA proposal lookahead over Girsanov tilts and weight-aware HT gating.",
             )
         )
 
@@ -382,6 +404,7 @@ class StructuralStrategyProposer:
                     "ridge_zgm": round(base_cfg.ridge_zgm, 4),
                     "weight_aware_hf_gate": bool(base_cfg.weight_aware_hf_gate),
                     "crossfit_cv_beta": bool(base_cfg.crossfit_cv_beta),
+                    "use_action_conditioned_jepa": bool(base_cfg.use_action_conditioned_jepa),
                     "apply_psis": bool(base_cfg.apply_psis),
                 },
             }
@@ -403,6 +426,94 @@ class StructuralStrategyProposer:
         return candidates
 
 
+class LatentArchiveCriticJEPA:
+    """Agentic-JEPA zero-simulation pre-screener over evolutionary diagnostic transitions.
+
+    Learns ``(diag_state_t, candidate_config_action) -> outcome_diag_embedding_{t+1}``
+    online from ``ArchiveEntry`` evaluations so ``GatedEvolutionaryAgent`` can pre-rank
+    candidate mutations in sub-millisecond latent space while keeping
+    ``ParetoCertificationGatekeeper`` strictly non-bypassable.
+    """
+
+    def __init__(self, seed: int = 91):
+        # D8 fix: enable rolling replay buffer (n >= 16) so VICReg variance regularization is genuinely active!
+        self.jepa = ActionConditionedLightweightJEPA(
+            theta_dim=6,
+            action_dim=7,
+            feat_dim=5,
+            embed_dim=6,
+            lr=0.05,
+            seed=seed,
+            use_replay=True,
+            replay_capacity=64,
+        )
+        self.n_updates = 0
+
+    @staticmethod
+    def encode_diag_state(diag: DiagnosticReport) -> np.ndarray:
+        obj_s = math.tanh(diag.composite_objective / 4.0) if math.isfinite(diag.composite_objective) else 1.0
+        k_s = math.tanh(diag.psis_k_hat) if math.isfinite(diag.psis_k_hat) else 1.0
+        se_s = math.tanh(diag.cvar_se * 10.0) if math.isfinite(diag.cvar_se) else 1.0
+        return np.array(
+            [
+                float(np.clip(diag.ess_ratio, 0.0, 1.0)),
+                math.tanh(diag.ess_tail / 20.0),
+                k_s,
+                float(np.clip(diag.hf_fraction, 0.0, 1.0)),
+                se_s,
+                obj_s,
+            ],
+            dtype=np.float64,
+        )
+
+    @staticmethod
+    def encode_config_action(cfg: EpistemicHJEPAConfig) -> np.ndarray:
+        return np.array(
+            [
+                cfg.defensive_eps / 0.35,
+                cfg.max_eps_tilt / 2.0,
+                cfg.max_zgm_tilt / 0.85,
+                cfg.hf_prob_max / 0.85,
+                cfg.k_tilt / 6.0,
+                float(cfg.weight_aware_hf_gate and cfg.crossfit_cv_beta),
+                float(cfg.use_action_conditioned_jepa),
+            ],
+            dtype=np.float64,
+        )
+
+    @staticmethod
+    def encode_outcome_features(diag: DiagnosticReport) -> np.ndarray:
+        gate_ok = 1.0 if diag.passed_hard_gates else -1.0
+        inv_obj = math.tanh(2.0 / max(diag.composite_objective, 0.1)) if math.isfinite(diag.composite_objective) else -1.0
+        inv_se = math.tanh(0.05 / max(diag.cvar_se, 1e-3)) if math.isfinite(diag.cvar_se) else -1.0
+        k_margin = math.tanh(2.0 * (0.50 - diag.psis_k_hat)) if math.isfinite(diag.psis_k_hat) else -1.0
+        ess_m = math.tanh(2.5 * (diag.ess_ratio - 0.15))
+        return np.array([gate_ok, inv_obj, inv_se, k_margin, ess_m], dtype=np.float64)
+
+    def update(self, prev_diag: DiagnosticReport, cfg: EpistemicHJEPAConfig, next_diag: DiagnosticReport) -> dict[str, float]:
+        s_vec = self.encode_diag_state(prev_diag)[None, :]
+        a_vec = self.encode_config_action(cfg)[None, :]
+        f_vec = self.encode_outcome_features(next_diag)[None, :]
+        gw = np.array(
+            [
+                (1.0 / max(next_diag.composite_objective, 0.05))
+                if (next_diag.passed_hard_gates and math.isfinite(next_diag.composite_objective))
+                else 0.0
+            ],
+            dtype=np.float64,
+        )
+        res = self.jepa.train_step(s_vec, a_vec, f_vec, goal_weights=gw)
+        self.n_updates += 1
+        return res
+
+    def score_hypotheses(self, curr_diag: DiagnosticReport, hyps: Sequence[ProposalHypothesis]) -> np.ndarray:
+        if not hyps or not self.jepa.has_goal or self.n_updates < 1:
+            return np.zeros(len(hyps), dtype=np.float64)
+        s_vec = self.encode_diag_state(curr_diag)[None, :]
+        a_mat = np.vstack([self.encode_config_action(h.config) for h in hyps])
+        return self.jepa.score_candidate_actions(s_vec, a_mat, trust_l2=0.0)
+
+
 class GatedEvolutionaryAgent:
     """Orchestrates DiagnosticInspector, StructuralStrategyProposer & ParetoCertificationGatekeeper."""
 
@@ -412,26 +523,42 @@ class GatedEvolutionaryAgent:
         configurator: OllamaConfiguratorClient | None = None,
         gatekeeper: ParetoCertificationGatekeeper | None = None,
         ucb_exploration: float = 0.08,
+        use_jepa_critic: bool = True,
+        jepa_critic_weight: float = 0.06,
         seed: int = 0,
     ):
         self.inspector = inspector or DiagnosticInspector()
         self.configurator = configurator
         self.gatekeeper = gatekeeper or ParetoCertificationGatekeeper()
         self.ucb_exploration = float(ucb_exploration)
+        self.use_jepa_critic = bool(use_jepa_critic)
+        self.jepa_critic_weight = float(jepa_critic_weight)
         self.rng = np.random.default_rng(seed)
         self.proposer = StructuralStrategyProposer(self.rng, configurator=configurator)
+        self.critic = LatentArchiveCriticJEPA(seed=seed + 91)
         self.archive: list[ArchiveEntry] = []
         self.family_counts: dict[str, int] = {}
         self.family_gains: dict[str, float] = {}
 
-    def _ucb_rank(self, hyps: list[ProposalHypothesis], max_keep: int) -> list[ProposalHypothesis]:
+    def _ucb_rank(
+        self,
+        hyps: list[ProposalHypothesis],
+        max_keep: int,
+        curr_diag: DiagnosticReport | None = None,
+    ) -> list[ProposalHypothesis]:
         total_n = sum(self.family_counts.values()) + 1
+        jepa_bonuses = (
+            self.critic.score_hypotheses(curr_diag, hyps)
+            if (self.use_jepa_critic and curr_diag is not None)
+            else np.zeros(len(hyps), dtype=np.float64)
+        )
         scored: list[tuple[float, int, ProposalHypothesis]] = []
         for idx, h in enumerate(hyps):
             n_f = self.family_counts.get(h.source, 0)
             mean_gain = self.family_gains.get(h.source, 0.05) / max(n_f, 1)
             bonus = self.ucb_exploration * math.sqrt(math.log(total_n + 1.0) / (n_f + 1.0))
-            scored.append((mean_gain + bonus, -idx, h))
+            j_bonus = self.jepa_critic_weight * float(jepa_bonuses[idx])
+            scored.append((mean_gain + bonus + j_bonus, -idx, h))
         scored.sort(reverse=True)
         selected = [item[2] for item in scored[:max_keep]]
         if (
@@ -453,7 +580,7 @@ class GatedEvolutionaryAgent:
         max_candidates: int = 4,
     ) -> list[ProposalHypothesis]:
         raw = self.proposer.generate(diag, base_cfg, generation=generation)
-        return self._ucb_rank(raw, max_keep=max_candidates)
+        return self._ucb_rank(raw, max_keep=max_candidates, curr_diag=diag)
 
     def evaluate_config_multiseed(
         self,
@@ -489,13 +616,17 @@ class GatedEvolutionaryAgent:
         self.archive.append(
             ArchiveEntry(generation=0, hypothesis=incumbent_hyp, diagnostic=baseline_diag, promoted=baseline_diag.passed_hard_gates)
         )
+        # D8 fix: no dummy self-transition (baseline_diag, incumbent_cfg, baseline_diag); train strictly on real transitions!
 
         for gen in range(1, n_generations + 1):
             hyps = self.propose_candidates(
                 incumbent_diag, incumbent_cfg, generation=gen, max_candidates=max_candidates_per_gen
             )
             for hyp in hyps:
+                prev_for_critic = incumbent_diag
                 diag = self.evaluate_config_multiseed(hyp.config, eval_fn, seed_offsets=seed_offsets)
+                if self.use_jepa_critic:
+                    self.critic.update(prev_for_critic, hyp.config, diag)
                 if self.gatekeeper.should_promote(incumbent_diag, diag):
                     gain = (
                         max(0.0, incumbent_diag.composite_objective - diag.composite_objective)

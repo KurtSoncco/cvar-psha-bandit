@@ -1,0 +1,77 @@
+"""Recompute every pre-registered verdict of the JEPA exploration from the committed results.
+
+Usage (from the repo root): python audit/experiments/analyze.py
+Decision rules are those written in audit/EXPLORATION.md before each run:
+"better" if the 95% interval of the difference lies above 0, "worse" if below 0, otherwise "not resolved".
+"""
+import json
+from pathlib import Path
+
+import numpy as np
+from scipy import stats
+
+RES = Path(__file__).resolve().parent / "results"
+
+
+def load(name):
+    return [json.loads(line) for line in open(RES / name, encoding="utf-8") if line.strip()]
+
+
+def se(x):
+    return x.std(ddof=1) / np.sqrt(len(x))
+
+
+def paired(a, c, label):
+    d = a - c
+    t = stats.t.ppf(0.975, len(d) - 1)
+    m, lo, hi = d.mean(), d.mean() - t * se(d), d.mean() + t * se(d)
+    verdict = "BETTER" if lo > 0 else ("WORSE" if hi < 0 else "not resolved")
+    print(f"  {label}: {m:+.3f}, 95% CI [{lo:+.3f}, {hi:+.3f}], ahead in {int((d > 0).sum())}/{len(d)} -> {verdict}")
+
+
+def lam_of(r):
+    w = r["weights"]
+    return w["lam"] if w["form"] == "lambda" else w["w"] / (1 + w["w"])
+
+
+print("E1  validation IG (fit 2006-2015, score 2016-2018), mean over seeds:")
+val = {}
+for r in load("validation_lambda.jsonl"):
+    if r["weights"]["form"] == "lambda":
+        val.setdefault(r["weights"]["lam"], []).append(r["a"]["ig_per_event"])
+for lam in sorted(val):
+    print(f"  lambda {lam:<5}: {np.mean(val[lam]):.3f} ({len(val[lam])} seeds)")
+
+print("E2b tuned JEPA (lambda 0.95) vs its ETAS kernel, 7 days, 2019-2024:")
+R = sorted(load("e2b_test_lambda095.jsonl"), key=lambda r: r["seed"])
+paired(np.array([r["a"]["ig_per_event"] for r in R]), np.array([r["c"]["ig_per_event"] for r in R]), "JEPA - kernel")
+
+for name, label in (("c1_real_repo_weight.jsonl", "C1  current JEPA (repo weight 0.20), fresh seeds 8-15"),
+                    ("c2_synthetic_positive.jsonl", "C2  synthetic, hidden regime present (positive control)"),
+                    ("c2_synthetic_negative.jsonl", "C2  synthetic, no hidden regime (negative control)")):
+    print(label + ":")
+    rows = load(name)
+    for H in sorted({r["H"] for r in rows if "a" in r}):
+        R = sorted([r for r in rows if r.get("H") == H and "a" in r], key=lambda r: r["seed"])
+        paired(np.array([r["a"]["ig_per_event"] for r in R]), np.array([r["c"]["ig_per_event"] for r in R]), f"{H:g} d, JEPA - kernel")
+        d = [r["d"]["ig_per_event"] for r in rows if r.get("H") == H and "d" in r]
+        if d:
+            print(f"    fitted ETASLite IG {d[0]:.3f} vs JEPA mean {np.mean([r['a']['ig_per_event'] for r in R]):.3f}")
+
+print("C3  tuned JEPA (lambda 0.95): vs kernel (paired seeds) and vs fitted ETASLite (block bootstrap):")
+rows = load("c3_tuned_perwindow.jsonl")
+rng = np.random.default_rng(20261216)
+for H in (7.0, 1.0):
+    R = sorted([r for r in rows if r.get("H") == H and "a" in r], key=lambda r: r["seed"])
+    et = [r for r in rows if r.get("H") == H and "d" in r][0]["d"]
+    A = np.array([r["a"]["ll_w"] for r in R]); D = np.array(et["ll_w"]); N = np.array(et["n_w"]); n_win = len(N)
+    paired(np.array([r["a"]["ig_per_event"] for r in R]), np.array([r["c"]["ig_per_event"] for r in R]), f"{H:g} d, JEPA - kernel")
+    point = ((A - D[None]).sum(1) / N.sum()).mean()
+    L = 4; nb = int(np.ceil(n_win / L)); starts = np.arange(n_win - L + 1); bs = []
+    for _ in range(10000):   # blocks of 4 consecutive windows (about 8 weeks), seeds resampled too
+        st = rng.choice(starts, nb); idx = (st[:, None] + np.arange(L)[None]).ravel()[:n_win]
+        ss = rng.integers(0, len(R), len(R))
+        bs.append(((A[ss][:, idx] - D[idx][None]).sum(1) / N[idx].sum()).mean())
+    lo, hi = np.percentile(bs, [2.5, 97.5])
+    verdict = "BETTER" if lo > 0 else ("WORSE" if hi < 0 else "not resolved")
+    print(f"  {H:g} d, JEPA - ETASLite: {point:+.3f}, block-bootstrap 95% [{lo:+.3f}, {hi:+.3f}] -> {verdict}")

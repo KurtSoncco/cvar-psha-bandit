@@ -790,227 +790,441 @@ def compute_member_retrofit_sensitivities(
 # 2. Fast Multi-Story Nonlinear Frame Reference Solver (2-20 Stories)
 # =============================================================================
 
-def frame_nltha_reference(
+# Joint rotational inertia used to regularise the joint-rotation DOFs: J_j = m_j * r^2 with r = 0.10 m and
+# m_j the lumped joint mass.  A massless joint whose connected hinges all soften has a negative static rotational
+# stiffness, so the static joint problem becomes ill-posed near collapse; a small rotational inertia keeps the
+# dynamic problem well posed (same choice as the OpenSees twin used to verify this solver: changes the elastic
+# periods by < 0.03 %; see CHANGES_frame.md).
+_JOINT_GYRATION_M = 0.10
+
+
+def _frame_full_incidence(graph: FrameStructureGraph) -> np.ndarray:
+    """Full incidence A (|E|, 2, N + n_c): [u_floor; theta_joint] -> member end chord rotations kappa.
+
+    Same kinematics as the assembly in ``build_rc_frame_graph`` (rigid diaphragm, axially rigid members,
+    joint DOF order ``N + (story-1) * (n_bays+1) + col``), but *without* the elastic condensation T_cr.
+    """
+    ns = int(graph.n_stories)
+    ncl = int(graph.n_bays) + 1
+    n_dof = ns + ns * ncl
+    A = np.zeros((len(graph.members), 2, n_dof), dtype=np.float64)
+    for m_idx, mem in enumerate(graph.members):
+        L = mem.length_m
+        s_i, s_j = int(graph.node_story[mem.node_i]), int(graph.node_story[mem.node_j])
+        c_i, c_j = mem.node_i % ncl, mem.node_j % ncl
+        if mem.member_type == 0:
+            if s_i > 0:
+                A[m_idx, 0, ns + (s_i - 1) * ncl + c_i] = 1.0
+                A[m_idx, 0, s_i - 1] += 1.0 / L
+                A[m_idx, 1, s_i - 1] += 1.0 / L
+            A[m_idx, 1, ns + (s_j - 1) * ncl + c_j] = 1.0
+            A[m_idx, 0, s_j - 1] -= 1.0 / L
+            A[m_idx, 1, s_j - 1] -= 1.0 / L
+        else:
+            A[m_idx, 0, ns + (s_i - 1) * ncl + c_i] = 1.0
+            A[m_idx, 1, ns + (s_j - 1) * ncl + c_j] = 1.0
+    return A
+
+
+class _HingedFrame:
+    """Planar frame with concentrated plastic hinges at all member ends, in series with the elastic member.
+
+    DOFs x = [u (N floor translations); theta (n_c joint rotations)].  Member end chord rotations
+    kappa = A_m x.  Member end moments s = K_e (kappa - theta_p), hinge yield functions
+    |s_i - H theta_p,i| <= M_y (linear kinematic hardening/softening), closest-point return mapping with
+    exact active-set enumeration (both ends coupled through K_e) and the consistent tangent
+    D = K_e - K_e[:, J] (K_e[J, J] + H I)^-1 K_e[J, :]  (Simo & Hughes 1998, multi-surface return map; not in
+    the library).
+
+    * ``hinge_stiffness_factor=None``: rigid-plastic hinges (K_e = the repo's EI/L [[4,2],[2,4]], so the elastic
+      model is exactly the repo's K_L).  H = a/(1-a) 6EI/L gives the member post-yield ratio a in double
+      curvature (both ends yielding: dM/dc = 6EI/L * H/(6EI/L + H) = a 6EI/L).
+    * ``hinge_stiffness_factor=n``: elastic hinge springs K_s = n 6EI_mod/L with EI_mod = EI (n+1)/n and
+      spring post-yield ratio a_s = a / (1 + n (1-a)) (Ibarra & Krawinkler 2005 stiffness split,
+      Literature_MD/Structural Engineering/Performance Based Earthquake Engineering/2005 - Ibarra - Global
+      Collapse of Frame Structures Under Seismic Excitations.md#L1463; used only to compare like for like with
+      the OpenSees twin).  Series spring-member-spring: K_e = (k_mod^-1 + I/K_s)^-1, H = a_s K_s / (1 - a_s).
+    """
+
+    def __init__(
+        self,
+        graph: FrameStructureGraph,
+        include_pdelta: bool = True,
+        hinge_stiffness_factor: float | None = None,
+        joint_gyration_m: float = _JOINT_GYRATION_M,
+    ) -> None:
+        N = int(graph.n_stories)
+        A = _frame_full_incidence(graph)
+        n_mem, _, n = A.shape
+        k = np.asarray(graph.k_bend_mem, dtype=np.float64)
+        # The full incidence must reproduce the graph's own condensed stiffness (guards against graphs whose
+        # story order was permuted after assembly, e.g. ``permute_nodes``).
+        K_full = np.einsum("min,mij,mjp->np", A, k, A)
+        K_cond = K_full[:N, :N] - K_full[:N, N:] @ np.linalg.solve(K_full[N:, N:], K_full[N:, :N])
+        K_ref = graph.K_L - graph.K_axial_L
+        if not np.allclose(K_cond, K_ref, rtol=1e-7, atol=1e-9 * float(np.abs(K_ref).max())):
+            raise ValueError("frame_nltha_reference: graph member incidence does not reproduce K_L "
+                             "(permuted or inconsistent graph)")
+        a = np.minimum(np.asarray(graph.alpha_mem, dtype=np.float64), 1.0 - 1e-9)
+        k6 = k[:, 0, 0] + k[:, 0, 1]                       # 6 EI / L (double-curvature member stiffness)
+        if hinge_stiffness_factor is None:
+            Ke = k.copy()
+            H = a / (1.0 - a) * k6
+        else:
+            nh = float(hinge_stiffness_factor)
+            k_mod = k * (nh + 1.0) / nh
+            Ks = nh * k6 * (nh + 1.0) / nh
+            Ke = np.linalg.inv(np.linalg.inv(k_mod) + np.eye(2)[None] / Ks[:, None, None])
+            a_s = a / (1.0 + nh * (1.0 - a))
+            H = a_s * Ks / (1.0 - a_s)
+        Ke = 0.5 * (Ke + np.transpose(Ke, (0, 2, 1)))
+        self.N, self.n, self.n_mem = N, n, n_mem
+        self.A = A
+        self.A_flat = A.reshape(2 * n_mem, n)
+        self.Ke, self.Ke_inv, self.H = Ke, np.linalg.inv(Ke), H
+        self.My = np.asarray(graph.my_mem, dtype=np.float64)
+        self.th_scale = self.My / k6                       # yield-rotation scale for tolerances
+        self.k00, self.k01, self.k11 = Ke[:, 0, 0].copy(), Ke[:, 0, 1].copy(), Ke[:, 1, 1].copy()
+        # Consistent tangent per active pattern P (0 none, 1 end 1, 2 end 2, 3 both):
+        # D_P = Ke - Ke P (P Ke P + H P + (I - P))^-1 P Ke.
+        eye = np.eye(2)
+        Dp = np.zeros((4, n_mem, 2, 2))
+        for p, act in enumerate(([0.0, 0.0], [1.0, 0.0], [0.0, 1.0], [1.0, 1.0])):
+            P = np.diag(act)
+            Q = P[None] @ Ke @ P[None] + H[:, None, None] * P[None] + (eye - P)[None]
+            Dp[p] = Ke - Ke @ P[None] @ np.linalg.inv(Q) @ P[None] @ Ke
+        self.Dp = Dp
+        self.m_idx = np.arange(n_mem)
+        self.G_outer = np.einsum("min,mjp->mijnp", A, A).reshape(4 * n_mem, n * n)
+        self.K_G = np.asarray(graph.K_G, dtype=np.float64) if include_pdelta else np.zeros((N, N))
+        self.K_lin = np.asarray(graph.K_axial_L, dtype=np.float64) - self.K_G   # linear part on floor DOFs
+        self.K_lin_full = np.zeros((n, n))
+        self.K_lin_full[:N, :N] = self.K_lin
+        self.m_floor = np.diag(graph.M_L).astype(np.float64)
+        j_rot = np.asarray(graph.node_masses_kg, dtype=np.float64) * float(joint_gyration_m) ** 2
+        self.mass = np.concatenate([self.m_floor, j_rot])
+        self.C = np.zeros((n, n))
+        self.C[:N, :N] = graph.C_L
+        self.h_story = np.asarray(graph.story_heights_arr, dtype=np.float64)
+        # Joint-moment normaliser: largest M_y of the members framing into each joint.
+        conn = np.abs(A[:, :, N:]).max(axis=1) > 0            # (n_mem, n_c)
+        self.my_joint = np.max(np.where(conn, self.My[:, None], 0.0), axis=0)
+        self.n_rm_fallback = 0                                # return-map updates without a KKT candidate
+
+    # ------------------------------------------------------------------ constitutive state determination
+    def return_map(self, kap: np.ndarray, thp_n: np.ndarray):
+        """Exact return mapping for all member ends (b, m, 2).
+
+        Trial xi = K_e (kappa - theta_p,n) - H theta_p,n.  Plastic increments on the active set J with signs
+        sigma_J solve (K_e[J, J] + H I) dtheta_J = xi_J - sigma_J M_y; the solution is the unique candidate with
+        sigma_J dtheta_J >= 0 and |xi_i - (K_e dtheta)_i| <= M_y on the elastic ends (K_e + H I is positive
+        definite for alpha > -0.5, so the 2x2 complementarity problem has exactly one solution).
+        Returns s, the pattern index (0 elastic, 1 end 1, 2 end 2, 3 both) for the consistent tangent,
+        theta_p and the number of member updates with no consistent candidate (0 in exact arithmetic).
+        """
+        k00, k01, k11, H, My = self.k00, self.k01, self.k11, self.H, self.My
+        th0, th1 = thp_n[..., 0], thp_n[..., 1]
+        d0, d1 = kap[..., 0] - th0, kap[..., 1] - th1
+        xi0 = k00 * d0 + k01 * d1 - H * th0
+        xi1 = k01 * d0 + k11 * d1 - H * th1
+        tm = 1e-11 * My
+        elastic = (np.abs(xi0) <= My + tm) & (np.abs(xi1) <= My + tm)
+        pat = np.zeros(xi0.shape, dtype=np.int64)
+        n_bad = 0
+        if not np.all(elastic):
+            # Candidate enumeration only for the member updates whose trial state violates a yield function.
+            ib, im = np.nonzero(~elastic)
+            x0, x1 = xi0[ib, im], xi1[ib, im]
+            c00, c01, c11, hh, my = k00[im], k01[im], k11[im], H[im], My[im]
+            tmi, tti = 1e-11 * my, 1e-11 * self.th_scale[im]
+            z = np.zeros_like(x0)
+            cand = []
+            # end 1 only (its sign must be the trial sign), end 2 only
+            g0 = (x0 - np.sign(x0) * my) / (c00 + hh)
+            cand.append(((np.abs(x0) > my) & (np.abs(x1 - c01 * g0) <= my + tmi), g0, z, 1))
+            g1 = (x1 - np.sign(x1) * my) / (c11 + hh)
+            cand.append(((np.abs(x1) > my) & (np.abs(x0 - c01 * g1) <= my + tmi), z, g1, 2))
+            # both ends, all sign pairs
+            q00, q11 = c00 + hh, c11 + hh
+            det = q00 * q11 - c01 * c01
+            for s0 in (1.0, -1.0):
+                for s1 in (1.0, -1.0):
+                    r0, r1 = x0 - s0 * my, x1 - s1 * my
+                    e0 = (q11 * r0 - c01 * r1) / det
+                    e1 = (q00 * r1 - c01 * r0) / det
+                    cand.append(((s0 * e0 >= -tti) & (s1 * e1 >= -tti), e0, e1, 3))
+            found = np.zeros(x0.shape, dtype=bool)
+            dt0, dt1 = z.copy(), z.copy()
+            p_sub = np.zeros(x0.shape, dtype=np.int64)
+            for cond, e0, e1, p in cand:
+                take = cond & ~found
+                dt0 = np.where(take, e0, dt0)
+                dt1 = np.where(take, e1, dt1)
+                p_sub = np.where(take, p, p_sub)
+                found |= take
+            n_bad = int(np.count_nonzero(~found))
+            if n_bad:   # not reached in practice; radial return with the trial signs
+                r0, r1 = x0 - np.sign(x0) * my, x1 - np.sign(x1) * my
+                dt0 = np.where(found, dt0, (q11 * r0 - c01 * r1) / det)
+                dt1 = np.where(found, dt1, (q00 * r1 - c01 * r0) / det)
+                p_sub = np.where(found, p_sub, 3)
+            th0, th1 = th0.copy(), th1.copy()
+            th0[ib, im] += dt0
+            th1[ib, im] += dt1
+            d0, d1 = kap[..., 0] - th0, kap[..., 1] - th1
+            pat[ib, im] = p_sub
+        thp = np.stack([th0, th1], axis=-1)
+        s = np.stack([k00 * d0 + k01 * d1, k01 * d0 + k11 * d1], axis=-1)
+        return s, pat, thp, n_bad
+
+    def internal(self, x: np.ndarray, thp_n: np.ndarray):
+        """Internal force f(x) = sum_m A_m^T s_m + [K_axial - K_G] u, active patterns, moments, plastic rotations."""
+        b = x.shape[0]
+        kap = (x @ self.A_flat.T).reshape(b, self.n_mem, 2)
+        s, pat, thp, n_bad = self.return_map(kap, thp_n)
+        self.n_rm_fallback += n_bad
+        f = s.reshape(b, -1) @ self.A_flat
+        f[:, : self.N] += x[:, : self.N] @ self.K_lin.T
+        return f, pat, s, thp
+
+    def tangent(self, pat: np.ndarray) -> np.ndarray:
+        """K_t = sum_m A_m^T D_m A_m + [K_axial - K_G] (one product with the outer products of the A_m rows)."""
+        D = self.Dp[pat, self.m_idx[None, :]].reshape(pat.shape[0], 4 * self.n_mem)
+        return (D @ self.G_outer).reshape(pat.shape[0], self.n, self.n) + self.K_lin_full[None]
+
+    def drifts(self, u: np.ndarray) -> np.ndarray:
+        d = np.empty_like(u)
+        d[..., 0] = u[..., 0]
+        d[..., 1:] = u[..., 1:] - u[..., :-1]
+        return d / self.h_story
+
+    # ------------------------------------------------------------------ tolerances
+    def tolerances(self, f_scale: float):
+        tol = np.empty(self.n)
+        tol[: self.N] = 1e-9 * f_scale
+        tol[self.N:] = 1e-9 * self.my_joint
+        return tol
+
+    # ------------------------------------------------------------------ static equilibrium (load control)
+    def static_solve(self, x, thp, f_ext, free, tol, max_iter: int = 60):
+        """Newton on f_int(x) = f_ext over the ``free`` DOFs (others prescribed in x). Returns x, s, thp, ok."""
+        x = x.copy()
+        fi = np.flatnonzero(free)
+        ok = np.zeros(x.shape[0], dtype=bool)
+        for _ in range(max_iter + 1):
+            f, pat, s, thp_new = self.internal(x, thp)
+            R = (f - f_ext)[:, fi]
+            ok = np.all(np.abs(R) <= tol[fi][None], axis=1) & np.all(np.isfinite(R), axis=1)
+            if np.all(ok) or _ == max_iter:
+                break
+            nc = np.flatnonzero(~ok)
+            Kff = self.tangent(pat[nc])[:, fi][:, :, fi]
+            try:
+                dx = np.linalg.solve(Kff, -R[nc][:, :, None])[:, :, 0]
+            except np.linalg.LinAlgError:
+                break
+            xs = x[nc]
+            xs[:, fi] += dx
+            x[nc] = xs
+        if not np.all(ok):
+            # Newton can 2-cycle between active sets of this piecewise-linear problem; initial-(elastic-)
+            # stiffness iterations are a contraction for it (slow but robust), as in OpenSees' fallback.
+            nc = np.flatnonzero(~ok)
+            K0 = self.tangent(np.zeros((1, self.n_mem), dtype=np.int64))[0][np.ix_(fi, fi)]
+            K0_inv = np.linalg.inv(K0)
+            xs = x[nc]
+            for _ in range(2000):
+                f, pat, s_s, th_s = self.internal(xs, thp[nc])
+                R = (f - f_ext[nc])[:, fi]
+                ok_s = np.all(np.abs(R) <= tol[fi][None], axis=1) & np.all(np.isfinite(R), axis=1)
+                if np.all(ok_s) or not np.all(np.isfinite(R)):
+                    break
+                xs[:, fi] -= R @ K0_inv.T
+            x[nc], s[nc], thp_new[nc], ok[nc] = xs, s_s, th_s, ok_s
+        return x, s, thp_new, ok
+
+    # ------------------------------------------------------------------ one Newmark step
+    def newmark_step(self, x, v, a, thp, s, ag0, ag1, h, tol, max_iter: int = 30):
+        """Newmark average acceleration (gamma = 1/2, beta = 1/4) + Newton-Raphson on the full residual.
+
+        Chopra (2020) Dynamics of Structures, Eqs. 5.7.13-5.7.15 and Sec. 16.3.3
+        (Literature_MD/Books/Seismology/2020 - Chopra - Dynamics of Structures ... (Fifth Edition in SI Units).md
+        #L400-L443, #L1367-L1374):  R = p - [m a + c v + f_S](u_{i+1}),  k_hat = k_T + 2/dt c + 4/dt^2 m.
+        """
+        N = self.N
+        c0 = 4.0 / (h * h)
+        mass, C = self.mass, self.C
+        p_ext = np.zeros_like(x)
+        p_ext[:, :N] = -self.m_floor[None] * ag1[:, None]
+        x1 = x + h * v + 0.5 * h * h * a                  # predictor (a_{i+1} = a_i)
+        conv = np.zeros(x.shape[0], dtype=bool)
+        K_dyn = (2.0 / h) * C + c0 * np.diag(mass)
+        for it in range(max_iter + 1):
+            f, pat, s1, thp1 = self.internal(x1, thp)
+            a1 = c0 * (x1 - x) - (4.0 / h) * v - a
+            v1 = v + 0.5 * h * (a + a1)
+            R = p_ext - mass[None] * a1 - v1 @ C.T - f
+            conv = np.all(np.abs(R) <= tol[None], axis=1) & np.all(np.isfinite(R), axis=1)
+            if np.all(conv) or it == max_iter:
+                break
+            nc = np.flatnonzero(~conv)
+            K_hat = self.tangent(pat[nc]) + K_dyn[None]
+            try:
+                dx = np.linalg.solve(K_hat, R[nc][:, :, None])[:, :, 0]
+            except np.linalg.LinAlgError:
+                break
+            x1[nc] += dx
+        du = (x1 - x)[:, :N]
+        d_ei = -np.sum(self.m_floor[None] * (0.5 * (ag0 + ag1))[:, None] * du, axis=1)
+        d_ed = np.sum(((0.5 * (v + v1)) @ C.T)[:, :N] * du, axis=1)
+        d_eh = np.sum(0.5 * (s + s1) * (thp1 - thp), axis=(1, 2))
+        return x1, v1, a1, thp1, s1, d_ei, d_ed, d_eh, conv
+
+    def advance(self, x, v, a, thp, s, ag0, ag1, h, tol, depth: int = 0, max_depth: int = 8):
+        """One step with recursive step halving for the records whose Newton iteration did not converge."""
+        out = list(self.newmark_step(x, v, a, thp, s, ag0, ag1, h, tol))
+        ok = out[-1]
+        if np.all(ok) or depth >= max_depth:
+            return out
+        bad = np.flatnonzero(~ok)
+        agm = 0.5 * (ag0 + ag1)
+        r1 = self.advance(x[bad], v[bad], a[bad], thp[bad], s[bad], ag0[bad], agm[bad], 0.5 * h, tol,
+                          depth + 1, max_depth)
+        r2 = self.advance(r1[0], r1[1], r1[2], r1[3], r1[4], agm[bad], ag1[bad], 0.5 * h, tol,
+                          depth + 1, max_depth)
+        for i in range(5):
+            out[i][bad] = r2[i]
+        for i in (5, 6, 7):
+            out[i][bad] = r1[i] + r2[i]
+        out[8][bad] = r1[8] & r2[8]
+        return out
+
+
+def _frame_nltha_core(
     graph: FrameStructureGraph,
     accel_ms2: np.ndarray,
     dt: float,
     idr_collapse_cap: float = 0.08,
     include_pdelta: bool = True,
-) -> dict[str, np.ndarray]:
-    """Nonlinear time-history reference solver on arbitrary ``FrameStructureGraph``.
-
-    Integrates Eq. (2) + Amendment 3 P-Delta:
-      M u_ddot + C u_dot + f_s(u, z) - K_G u = -M iota a(t)
-    using member-level bilinear kinematic-hardening/softening plastic hinges at all 2|E|
-    member ends, exact Rayleigh damping (A18), explicit central-difference sub-stepping
-    with strict NaN/overflow protection (A19), exact energy balance tracking (Eq. 20),
-    and sidesway dynamic-instability collapse detection.
-    """
+    hinge_stiffness_factor: float | None = None,
+    n_sub: int | None = None,
+    joint_gyration_m: float = _JOINT_GYRATION_M,
+    diagnostics: bool = False,
+) -> dict[str, Any]:
+    """Implementation of ``frame_nltha_reference`` (private options are for verification only)."""
     ag_arr = np.asarray(accel_ms2, dtype=np.float64)
     single = ag_arr.ndim == 1
     if single:
         ag_arr = ag_arr[None, :]
     B, Nt = ag_arr.shape
-    N = graph.n_stories
-    n_mem = len(graph.members)
+    mdl = _HingedFrame(graph, include_pdelta, hinge_stiffness_factor, joint_gyration_m)
+    N, n = mdl.N, mdl.n
+    if n_sub is None:
+        # Sub-step: <= 0.004 s and <= T_N / 20 (highest floor mode of K_L).  Accuracy, not stability, sets it
+        # (average acceleration is unconditionally stable): at dt/2 = 0.01 s a near-collapse 3-story record
+        # was 20 % off the dt/10 solution and Newton needed many step halvings (slower overall).
+        t_min = 2.0 * math.pi / float(np.max(graph.omega))
+        n_sub = max(1, int(math.ceil(dt / min(0.004, 0.05 * t_min) - 1e-9)))
+    h = dt / n_sub
+    tol = mdl.tolerances(float(graph.m_tot_kg * G_ACCEL))
 
-    M_diag = np.diag(graph.M_L)                 # (N,)
-    C = graph.C_L                               # (N, N)
-    K_L = graph.K_L                             # (N, N)
-    K_G = graph.K_G if include_pdelta else np.zeros_like(K_L)
-    B_mem = graph.B_mem                         # (n_mem, 2, N)
-    k_bend = graph.k_bend_mem                   # (n_mem, 2, 2)
-    my_m = graph.my_mem                         # (n_mem,)
-    alpha_m = graph.alpha_mem                   # (n_mem,)
-    h_story = graph.story_heights_arr           # (N,)
-    iota = np.ones(N, dtype=np.float64)
+    u_hist = np.zeros((B, Nt, N))
+    v_hist = np.zeros((B, Nt, N))
+    acc_tot_hist = np.zeros((B, Nt, N))
+    e_i_hist = np.zeros((B, Nt))
+    e_k_hist = np.zeros((B, Nt))
+    e_d_hist = np.zeros((B, Nt))
+    e_s_hist = np.zeros((B, Nt))
+    e_h_hist = np.zeros((B, Nt))
+    e_g_hist = np.zeros((B, Nt))
 
-    # Stability substep selection (strictly accounts for highest modal frequency + Rayleigh damping + softening)
-    w_max = float(graph.omega[-1])
-    zeta_max = float(graph.xi_m[-1])
-    dt_crit = (2.0 / max(w_max, 1.0)) * (math.sqrt(1.0 + zeta_max ** 2) - zeta_max)
-    # Extra margin when members soften
-    safety = 0.35 if np.any(alpha_m < 0.0) else 0.45
-    n_sub = max(1, int(math.ceil(dt / max(safety * dt_crit, 1e-5))))
-    dt_s = dt / n_sub
-
-    # Precompute Newmark / central-difference LHS matrix (M/dt^2 + C/(2*dt)) — tiny N x N!
-    A_lhs = np.diag(M_diag / (dt_s ** 2)) + C / (2.0 * dt_s)
-    A_lhs_inv = np.linalg.inv(A_lhs)
-    A_rhs_prev = np.diag(M_diag / (dt_s ** 2)) - C / (2.0 * dt_s)
-    two_M_dt2 = 2.0 * M_diag / (dt_s ** 2)
-
-    # Member elastic end stiffness diagonal and yield bounds
-    # Local 2x2 bending force: s_el = k_bend @ kappa. Decompose s = a_m * s_el + s_h,
-    # where s_h is bounded by (1 - a_m) * M_y at each member end (exact bilinear hinge!).
-    s_h_cap = (1.0 - alpha_m)[:, None] * my_m[:, None]  # (n_mem, 1)
-
-    u_hist = np.zeros((B, Nt, N), dtype=np.float64)
-    v_hist = np.zeros((B, Nt, N), dtype=np.float64)
-    acc_tot_hist = np.zeros((B, Nt, N), dtype=np.float64)
-    e_i_hist = np.zeros((B, Nt), dtype=np.float64)
-    e_k_hist = np.zeros((B, Nt), dtype=np.float64)
-    e_d_hist = np.zeros((B, Nt), dtype=np.float64)
-    e_s_hist = np.zeros((B, Nt), dtype=np.float64)
-    e_h_hist = np.zeros((B, Nt), dtype=np.float64)
-    e_g_hist = np.zeros((B, Nt), dtype=np.float64)
-
-    u_prev = np.zeros((B, N), dtype=np.float64)
-    u = np.zeros((B, N), dtype=np.float64)
-    s_h = np.zeros((B, n_mem, 2), dtype=np.float64)  # hysteretic moment component
-    kappa_prev = np.zeros((B, n_mem, 2), dtype=np.float64)
-    kappa_p = np.zeros((B, n_mem, 2), dtype=np.float64)
-
-    e_i = np.zeros(B, dtype=np.float64)
-    e_d = np.zeros(B, dtype=np.float64)
-    e_h = np.zeros(B, dtype=np.float64)
+    x = np.zeros((B, n))
+    v = np.zeros((B, n))
+    acc = np.zeros((B, n))
+    acc[:, :N] = -ag_arr[:, :1]                     # equilibrium at rest: M a_0 = -M iota a_g(0)
+    thp = np.zeros((B, mdl.n_mem, 2))
+    s = np.zeros((B, mdl.n_mem, 2))
+    e_i = np.zeros(B)
+    e_d = np.zeros(B)
+    e_h = np.zeros(B)
     dead = np.zeros(B, dtype=bool)
     nan_collapses = 0
-    drift_ceil = max(10.0 * idr_collapse_cap * float(np.sum(h_story)), 2.0)
+    jres_max = np.zeros(B)
+    jmom_max = np.zeros(B)
+    K_G = mdl.K_G
+    K_ax = np.asarray(graph.K_axial_L, dtype=np.float64)
+    acc_tot_hist[:, 0, :] = acc[:, :N] + ag_arr[:, :1]
 
-    # Pre-invert 2x2 local bending stiffness per member ONCE outside the time loop
-    k_inv = np.linalg.inv(k_bend)  # (n_mem, 2, 2)
-
-    # Precompute B_mem_T for fast nodal force assembly: f_s[b, r] = sum_{m,i} B_mem[m,i,r] * s[b,m,i]
-    # Shape: B_mem (n_mem, 2, N)
-    for t_idx in range(Nt):
-        if t_idx == 0:
-            # Record exact initial rest state at t = 0 (aligned with u_lin[:, 0] = 0!)
-            u_hist[:, 0, :] = 0.0
-            v_hist[:, 0, :] = 0.0
-            acc_tot_hist[:, 0, :] = 0.0
-            continue
+    for t_idx in range(1, Nt):
         ag_p = ag_arr[:, t_idx - 1]
         ag_c = ag_arr[:, t_idx]
         for sub in range(n_sub):
-            ag_s = ag_p + ((sub + 0.5) / n_sub) * (ag_c - ag_p) if n_sub > 1 else 0.5 * (ag_p + ag_c)
-            kappa = np.einsum("mir,br->bmi", B_mem, u)
-            s_el = np.einsum("mij,bmj->bmi", k_bend, kappa)
-            s_tot = alpha_m[None, :, None] * s_el + s_h
-            f_s = np.einsum("mir,bmi->br", B_mem, s_tot)
-            if np.any(graph.K_axial_L != 0.0):
-                f_s = f_s + u @ graph.K_axial_L.T
-            f_net = f_s - u @ K_G.T
-
-            rhs = (
-                -M_diag[None, :] * ag_s[:, None]
-                - f_net
-                + two_M_dt2[None, :] * u
-                - u_prev @ A_rhs_prev.T
+            live = np.flatnonzero(~dead)
+            if live.size == 0:
+                break
+            ag0 = ag_p[live] + (sub / n_sub) * (ag_c[live] - ag_p[live])
+            ag1 = ag_p[live] + ((sub + 1) / n_sub) * (ag_c[live] - ag_p[live])
+            x1, v1, a1, thp1, s1, d_ei, d_ed, d_eh, ok = mdl.advance(
+                x[live], v[live], acc[live], thp[live], s[live], ag0, ag1, h, tol
             )
-            u_next = rhs @ A_lhs_inv.T
+            ok = ok & np.all(np.isfinite(x1), axis=1)
+            good = live[ok]
+            x[good], v[good], acc[good], thp[good], s[good] = x1[ok], v1[ok], a1[ok], thp1[ok], s1[ok]
+            e_i[good] += d_ei[ok]
+            e_d[good] += d_ed[ok]
+            e_h[good] += d_eh[ok]
+            if diagnostics and good.size:
+                # Joint moment balance: sum of member-end moments + rotational inertia = 0 (dynamic residual),
+                # and the bare member-end moment sum (= -J theta_ddot) relative to the joint M_y.
+                msum = s1[ok].reshape(good.size, -1) @ mdl.A_flat[:, N:]
+                jres = np.abs(msum + mdl.mass[N:][None] * a1[ok][:, N:]) / mdl.my_joint[None]
+                jres_max[good] = np.maximum(jres_max[good], jres.max(axis=1))
+                jmom_max[good] = np.maximum(jmom_max[good], (np.abs(msum) / mdl.my_joint[None]).max(axis=1))
+            # Numerical failure (no convergence after step halving): flagged as collapse, as before.
+            failed = live[~ok]
+            nan_collapses += int(failed.size)
+            idr_now = np.max(np.abs(mdl.drifts(x[good][:, :N])), axis=1) if good.size else np.zeros(0)
+            dead[good[idr_now >= idr_collapse_cap]] = True
+            dead[failed] = True
 
-            # Check non-finite BEFORE energy accumulation (A19 fix!)
-            bad_num = ~np.all(np.isfinite(u_next), axis=1)
-            if np.any(bad_num & ~dead):
-                nan_collapses += int(np.sum(bad_num & ~dead))
-            u_next = np.nan_to_num(u_next, nan=0.0, posinf=drift_ceil, neginf=-drift_ceil)
-            u_next = np.clip(u_next, -drift_ceil, drift_ceil)
-
-            # Story drifts & physical collapse check
-            drifts = np.empty_like(u_next)
-            drifts[:, 0] = u_next[:, 0]
-            if N > 1:
-                drifts[:, 1:] = u_next[:, 1:] - u_next[:, :-1]
-            max_idr_step = np.max(np.abs(drifts) / h_story[None, :], axis=1)
-            phys_coll = max_idr_step >= idr_collapse_cap
-            newly_dead = (bad_num | phys_coll) & ~dead
-            dead = dead | newly_dead
-
-            # Velocity and total floor acceleration at step t
-            v_mid = (u_next - u_prev) / (2.0 * dt_s)
-            du_step = u_next - u
-            active = ~dead
-
-            # Update member hysteretic moments & plastic rotations ONLY on active trajectories
-            kappa_next = np.einsum("mir,br->bmi", B_mem, u_next)
-            dkappa = kappa_next - kappa
-            ds_el = np.einsum("mij,bmj->bmi", k_bend, dkappa)
-            s_h_trial = s_h + (1.0 - alpha_m)[None, :, None] * ds_el
-            s_h_new = np.clip(s_h_trial, -s_h_cap[None, :, :], s_h_cap[None, :, :])
-
-            # Member plastic work increment = s_mid · dkappa_p
-            # Since s_tot = k_bend (kappa - kappa_p), kappa_p = kappa - k_bend^{-1} s_tot
-            # Exact incremental hysteretic dissipation for kinematic bilinear element:
-            s_h_mid = 0.5 * (s_h + s_h_new)
-            # Only the plastic slip portion of dkappa dissipates energy:
-            # ds_h = (1-a) k_bend (dkappa - dkappa_p_eff) => dkappa_p_eff = dkappa - k_bend^{-1} ds_h / (1-a)
-            # Simpler exact equivalent: E_S_hyst_stored = 0.5 * s_h^T ((1-a)k_bend)^{-1} s_h, so
-            # dE_H = sum (s_h_mid · dkappa) - d(E_S_hyst_stored) >= 0 identically!
-            # Wait: let's compute exact elastic + hysteretic energy cleanly:
-            # Total member work dW_m = 0.5 * (s_tot + s_tot_next) · dkappa
-            s_el_next = np.einsum("mij,bmj->bmi", k_bend, kappa_next)
-            s_tot_next = alpha_m[None, :, None] * s_el_next + s_h_new
-            kappa_e_curr = np.einsum("mij,bmj->bmi", k_inv, s_tot)
-            kappa_e_next = np.einsum("mij,bmj->bmi", k_inv, s_tot_next)
-            dkappa_p = (kappa_next - kappa_e_next) - (kappa - kappa_e_curr)
-            d_eh_step = np.sum(0.5 * (s_tot + s_tot_next) * dkappa_p, axis=(1, 2))
-            d_eh_step = np.maximum(d_eh_step, 0.0)
-
-            # Global work increments
-            d_ei_step = -np.sum((M_diag[None, :] * ag_s[:, None]) * du_step, axis=1)
-            d_ed_step = np.sum((v_mid @ C.T) * du_step, axis=1)
-
-            e_i = np.where(active, e_i + d_ei_step, e_i)
-            e_d = np.where(active, e_d + np.maximum(d_ed_step, 0.0), e_d)
-            e_h = np.where(active, e_h + d_eh_step, e_h)
-
-            s_h = np.where(active[:, None, None], s_h_new, s_h)
-            kappa_p = np.where(active[:, None, None], kappa_next - kappa_e_next, kappa_p)
-            kappa_prev = np.where(active[:, None, None], kappa_next, kappa_prev)
-            u_prev = np.where(active[:, None], u, u_prev)
-            u = np.where(active[:, None], u_next, u)
-
-        # Record outputs at sample time t_idx
-        v_rec = (u - u_prev) / dt_s
-        kappa_rec = np.einsum("mir,br->bmi", B_mem, u)
-        s_el_rec = np.einsum("mij,bmj->bmi", k_bend, kappa_rec)
-        s_tot_rec = alpha_m[None, :, None] * s_el_rec + s_h
-        f_s_rec = np.einsum("mir,bmi->br", B_mem, s_tot_rec) - u @ K_G.T
-        acc_tot_rec = -(f_s_rec + v_rec @ C.T) / M_diag[None, :]
-
-        # Instantaneous kinetic, elastic strain, and gravity energies
-        e_k_rec = 0.5 * np.sum(M_diag[None, :] * (v_rec ** 2), axis=1)
-        kappa_e_rec = np.einsum("mij,bmj->bmi", k_inv, s_tot_rec)
-        e_s_rec = 0.5 * np.sum(s_tot_rec * kappa_e_rec, axis=(1, 2))
-        e_g_rec = -0.5 * np.sum((u @ K_G.T) * u, axis=1)
-
+        u = x[:, :N]
         u_hist[:, t_idx, :] = u
-        v_hist[:, t_idx, :] = v_rec
-        acc_tot_hist[:, t_idx, :] = acc_tot_rec
+        v_hist[:, t_idx, :] = v[:, :N]
+        acc_tot_hist[:, t_idx, :] = acc[:, :N] + ag_c[:, None]
         e_i_hist[:, t_idx] = e_i
-        e_k_hist[:, t_idx] = e_k_rec
         e_d_hist[:, t_idx] = e_d
-        e_s_hist[:, t_idx] = e_s_rec
         e_h_hist[:, t_idx] = e_h
-        e_g_hist[:, t_idx] = e_g_rec
+        e_k_hist[:, t_idx] = 0.5 * np.sum(mdl.mass[None] * v * v, axis=1)
+        e_s_hist[:, t_idx] = 0.5 * np.einsum("bmi,mij,bmj->b", s, mdl.Ke_inv, s) + 0.5 * np.sum((u @ K_ax.T) * u, axis=1)
+        e_g_hist[:, t_idx] = -0.5 * np.sum((u @ K_G.T) * u, axis=1)
 
-    # Compute story IDRs, residual drift, base shear, PFA, ductility
-    story_drifts = np.empty_like(u_hist)
-    story_drifts[:, :, 0] = u_hist[:, :, 0]
-    if N > 1:
-        story_drifts[:, :, 1:] = u_hist[:, :, 1:] - u_hist[:, :, :-1]
-    story_idr_hist = np.abs(story_drifts) / h_story[None, None, :]
+    story_idr_hist = np.abs(mdl.drifts(u_hist))
     story_idr_max = np.max(story_idr_hist, axis=1)           # (B, N)
     max_idr = np.max(story_idr_max, axis=1)                  # (B,)
-    roof_disp_max = np.max(np.abs(u_hist[:, :, -1]), axis=1) # (B,)
+    roof_disp_max = np.max(np.abs(u_hist[:, :, -1]), axis=1)
     mu_d = roof_disp_max / max(graph.u_y_m, 1e-6)
     pfa_g = np.max(np.abs(acc_tot_hist), axis=(1, 2)) / G_ACCEL
-    # Base shear V_b = sum_s (M_s * acc_tot_s)
-    vb_hist = np.abs(np.sum(M_diag[None, None, :] * acc_tot_hist, axis=2))
+    vb_hist = np.abs(np.sum(mdl.m_floor[None, None, :] * acc_tot_hist, axis=2))
     base_shear_ratio = np.max(vb_hist, axis=1) / max(graph.m_tot_kg * G_ACCEL, 1e-6)
 
-    # Exact end-of-shaking equilibrium residual drift: K_L u_res = sum B_m^T k_m kappa_p_end
-    rhs_res = np.einsum("mir,mij,bmj->br", B_mem, k_bend, kappa_p)
-    u_res = np.linalg.solve(K_L - K_G + 1e-6 * np.eye(N), rhs_res.T).T
-    drifts_res = np.empty_like(u_res)
-    drifts_res[:, 0] = u_res[:, 0]
-    if N > 1:
-        drifts_res[:, 1:] = u_res[:, 1:] - u_res[:, :-1]
-    residual_idr = np.where(dead, idr_collapse_cap, np.max(np.abs(drifts_res) / h_story[None, :], axis=1))
+    # Residual drift: static unloading with joint equilibrium.  From the end-of-record state the remaining
+    # internal force f_end is removed in 10 load-control increments (Newton + return mapping at every joint
+    # and hinge, P-Delta included).  No static equilibrium (P-Delta instability) => residual = cap.
+    residual_idr = np.full(B, float(idr_collapse_cap))
+    live = np.flatnonzero(~dead)
+    if live.size:
+        f_end = mdl.internal(x[live], thp[live])[0]
+        xr, thr = x[live].copy(), thp[live].copy()
+        ok_r = np.ones(live.size, dtype=bool)
+        free = np.ones(n, dtype=bool)
+        for lam in np.linspace(1.0, 0.0, 11)[1:]:
+            xr, _, thr, ok_k = mdl.static_solve(xr, thr, lam * f_end, free, tol)
+            ok_r &= ok_k
+        res = np.max(np.abs(mdl.drifts(xr[:, :N])), axis=1)
+        residual_idr[live] = np.where(ok_r & (res < idr_collapse_cap), res, idr_collapse_cap)
 
     e_scale = graph.energy_scale()
-    out = {
+    out: dict[str, Any] = {
         "u": u_hist[0] if single else u_hist,
         "v": v_hist[0] if single else v_hist,
         "acc_tot": acc_tot_hist[0] if single else acc_tot_hist,
@@ -1030,6 +1244,41 @@ def frame_nltha_reference(
         "hysteretic_energy_ratio": float(e_h_hist[0, -1] / e_scale) if single else (e_h_hist[:, -1] / e_scale),
         "nan_collapse_count": np.array([nan_collapses], dtype=int),
     }
+    if diagnostics:
+        out["_joint_residual_max"] = jres_max
+        out["_joint_moment_sum_max"] = jmom_max
+        out["_n_sub"] = n_sub
+        out["_rm_fallback"] = mdl.n_rm_fallback
+        out["_x_end"] = x
+        out["_a_end"] = acc
+        out["_thp_end"] = thp
+    return out
+
+
+def frame_nltha_reference(
+    graph: FrameStructureGraph,
+    accel_ms2: np.ndarray,
+    dt: float,
+    idr_collapse_cap: float = 0.08,
+    include_pdelta: bool = True,
+) -> dict[str, np.ndarray]:
+    """Nonlinear time-history reference solver on arbitrary ``FrameStructureGraph``.
+
+    Solves  M x_ddot + C x_dot + f_int(x) = -M iota a_g(t)  on x = [floor translations u; joint rotations]
+    (rigid diaphragm, axially rigid members):
+      * concentrated plastic hinges at all 2|E| member ends in series with the elastic member, bilinear
+        kinematic hardening/softening with the graph's M_y and post-yield ratio alpha (member-level ratio in
+        double curvature), exact coupled return mapping and consistent tangent;
+      * joint moment equilibrium at every step (joint rotations are DOFs with a small rotational inertia
+        m_j (0.1 m)^2; the elastic condensation T_cr is *not* used after yielding);
+      * Rayleigh damping C_L on the floor DOFs, gravity P-Delta -K_G u (``include_pdelta``);
+      * implicit Newmark average acceleration with Newton-Raphson on the full residual and step halving.
+    Returns the same keys as before.  ``collapsed``: some story IDR >= ``idr_collapse_cap`` during the record
+    (the state at that step is kept, then frozen; ``residual_idr`` = cap).  ``residual_idr``: static unloading
+    from the end-of-record state with joint equilibrium (cap if no static equilibrium exists).  Energies:
+    E_I = E_K + E_D + E_S + E_H + E_G to Newton tolerance (E_H = plastic work of the hinges).
+    """
+    out = _frame_nltha_core(graph, accel_ms2, dt, idr_collapse_cap=idr_collapse_cap, include_pdelta=include_pdelta)
     return out
 
 

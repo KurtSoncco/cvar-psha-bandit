@@ -20,6 +20,7 @@ where nu is the annual occurrence rate for M > m_min (fixed at 0.01 /yr).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import math
 
 import numpy as np
 from scipy import stats
@@ -178,9 +179,11 @@ class GaussianProposal:
         self.mean = np.asarray(mean, dtype=float).reshape(-1)
         self.dim = self.mean.size
         self.cov = np.asarray(cov, dtype=float).reshape(self.dim, self.dim)
-        self._chol = np.linalg.cholesky(self.cov + 1e-12 * np.eye(self.dim))
-        self._prec = np.linalg.inv(self.cov + 1e-12 * np.eye(self.dim))
-        self._logdet = float(np.linalg.slogdet(self.cov + 1e-12 * np.eye(self.dim))[1])
+        reg_cov = 0.5 * (self.cov + self.cov.T) + 1e-12 * np.eye(self.dim)
+        self._chol = np.linalg.cholesky(reg_cov)
+        self._prec = np.linalg.inv(reg_cov)
+        self._logdet = float(np.linalg.slogdet(reg_cov)[1])
+        self._support_cache: dict[tuple[bytes, bytes, bytes, bytes], float] = {}
 
     @classmethod
     def from_spec(cls, spec: ContinuousEpistemicSpec) -> "GaussianProposal":
@@ -199,6 +202,295 @@ class GaussianProposal:
 
     def pdf(self, theta: np.ndarray) -> np.ndarray:
         return np.exp(self.logpdf(theta))
+
+    def support_mass(
+        self,
+        support: "ContinuousEpistemicSpec | ContinuousEpistemicEnv | tuple[np.ndarray, np.ndarray]",
+    ) -> float:
+        return gaussian_support_mass(self, support)
+
+    def truncated_pdf(
+        self,
+        theta: np.ndarray,
+        support: "ContinuousEpistemicSpec | ContinuousEpistemicEnv | tuple[np.ndarray, np.ndarray]",
+        fallback_z_min: float = 1e-3,
+    ) -> np.ndarray:
+        return truncated_pdf(self, theta, support, fallback_z_min=fallback_z_min)
+
+    def sample_truncated(
+        self,
+        rng: np.random.Generator,
+        support: "ContinuousEpistemicSpec | ContinuousEpistemicEnv | tuple[np.ndarray, np.ndarray]",
+        n: int = 1,
+        fallback_z_min: float = 1e-3,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        return sample_truncated(self, rng, support, n=n, fallback_z_min=fallback_z_min)
+
+
+def _parse_support(
+    support: "ContinuousEpistemicSpec | ContinuousEpistemicEnv | tuple[np.ndarray, np.ndarray]",
+) -> tuple[np.ndarray, np.ndarray]:
+    if isinstance(support, ContinuousEpistemicSpec):
+        return support.prior_bounds
+    if hasattr(support, "spec") and isinstance(getattr(support, "spec"), ContinuousEpistemicSpec):
+        return support.spec.prior_bounds
+    lo, hi = support
+    return np.asarray(lo, dtype=float).reshape(-1), np.asarray(hi, dtype=float).reshape(-1)
+
+
+def in_support(
+    theta: np.ndarray,
+    support: "ContinuousEpistemicSpec | ContinuousEpistemicEnv | tuple[np.ndarray, np.ndarray]",
+    strict: bool = False,
+) -> np.ndarray:
+    """Boolean mask checking whether rows of ``theta`` lie inside bounded support ``S``."""
+    arr = np.atleast_2d(np.asarray(theta, dtype=float))
+    lo, hi = _parse_support(support)
+    mask = np.ones(arr.shape[0], dtype=bool)
+    for j in range(min(arr.shape[1], lo.size)):
+        if np.isfinite(lo[j]):
+            mask &= (arr[:, j] > lo[j]) if strict else (arr[:, j] >= lo[j])
+        if np.isfinite(hi[j]):
+            mask &= (arr[:, j] < hi[j]) if strict else (arr[:, j] <= hi[j])
+    return mask
+
+
+def gaussian_support_mass(
+    proposal: GaussianProposal,
+    support: "ContinuousEpistemicSpec | ContinuousEpistemicEnv | tuple[np.ndarray, np.ndarray]",
+) -> float:
+    """Normalizing mass ``Z_q = P_{N(mu, Sigma)}(theta in S)`` via cancellation-safe MVN CDF."""
+    lo, hi = _parse_support(support)
+    cache_key = (
+        proposal.mean.tobytes(),
+        proposal.cov.tobytes(),
+        lo.tobytes(),
+        hi.tobytes(),
+    )
+    cached = proposal._support_cache.get(cache_key)
+    if cached is not None:
+        return cached
+
+    bounded_idx = np.flatnonzero(np.isfinite(lo) | np.isfinite(hi))
+    if bounded_idx.size == 0:
+        z_q = 1.0
+    elif bounded_idx.size == 1:
+        j = int(bounded_idx[0])
+        mu_j = float(proposal.mean[j])
+        std_j = math.sqrt(max(float(proposal.cov[j, j]), 1e-12))
+        cdf_hi = float(stats.norm.cdf((hi[j] - mu_j) / std_j)) if np.isfinite(hi[j]) else 1.0
+        cdf_lo = float(stats.norm.cdf((lo[j] - mu_j) / std_j)) if np.isfinite(lo[j]) else 0.0
+        z_q = max(0.0, min(1.0, cdf_hi - cdf_lo))
+    else:
+        mu_b = proposal.mean[bounded_idx]
+        cov_b = proposal.cov[np.ix_(bounded_idx, bounded_idx)]
+        cov_b = 0.5 * (cov_b + cov_b.T) + 1e-12 * np.eye(bounded_idx.size)
+        lower_b = lo[bounded_idx]
+        upper_b = hi[bounded_idx]
+        z_raw = float(
+            stats.multivariate_normal.cdf(
+                upper_b,
+                mean=mu_b,
+                cov=cov_b,
+                lower_limit=lower_b,
+            )
+        )
+        z_q = float(np.clip(z_raw, 0.0, 1.0)) if math.isfinite(z_raw) else 0.0
+
+    proposal._support_cache[cache_key] = z_q
+    return z_q
+
+
+def _cholesky_truncated_logpdf(
+    proposal: GaussianProposal,
+    theta: np.ndarray,
+    lo: np.ndarray,
+    hi: np.ndarray,
+) -> np.ndarray:
+    """Exact closed-form log-density of sequential Cholesky conditional truncated normal."""
+    arr = np.atleast_2d(np.asarray(theta, dtype=float))
+    n, dim = arr.shape
+    out = np.full(n, -np.inf, dtype=float)
+    mask = in_support(arr, (lo, hi), strict=False)
+    if not np.any(mask):
+        return out
+
+    arr_in = arr[mask]
+    mu = proposal.mean
+    L = proposal._chol
+    z = np.linalg.solve(L, (arr_in - mu[None, :]).T).T
+    log_p = np.full(arr_in.shape[0], -float(np.sum(np.log(np.diag(L)))), dtype=float)
+
+    for i in range(dim):
+        has_lo = bool(np.isfinite(lo[i]))
+        has_hi = bool(np.isfinite(hi[i]))
+        if not has_lo and not has_hi:
+            log_p += stats.norm.logpdf(z[:, i])
+        else:
+            cond_shift = (z[:, :i] @ L[i, :i]) if i > 0 else 0.0
+            a_i = (lo[i] - mu[i] - cond_shift) / L[i, i] if has_lo else -np.inf
+            b_i = (hi[i] - mu[i] - cond_shift) / L[i, i] if has_hi else np.inf
+            log_p += stats.truncnorm.logpdf(z[:, i], a_i, b_i)
+
+    out[mask] = log_p
+    return out
+
+
+def _cholesky_truncated_sample(
+    proposal: GaussianProposal,
+    rng: np.random.Generator,
+    lo: np.ndarray,
+    hi: np.ndarray,
+    n: int,
+) -> np.ndarray:
+    """Exact O(n) draw from sequential Cholesky conditional truncated normal."""
+    dim = proposal.dim
+    if n <= 0:
+        return np.empty((0, dim), dtype=float)
+    mu = proposal.mean
+    L = proposal._chol
+    z = np.empty((n, dim), dtype=float)
+
+    for i in range(dim):
+        has_lo = bool(np.isfinite(lo[i]))
+        has_hi = bool(np.isfinite(hi[i]))
+        if not has_lo and not has_hi:
+            z[:, i] = rng.standard_normal(n)
+        else:
+            cond_shift = (z[:, :i] @ L[i, :i]) if i > 0 else 0.0
+            a_i = (lo[i] - mu[i] - cond_shift) / L[i, i] if has_lo else np.full(n, -np.inf)
+            b_i = (hi[i] - mu[i] - cond_shift) / L[i, i] if has_hi else np.full(n, np.inf)
+            z[:, i] = stats.truncnorm.rvs(a_i, b_i, size=n, random_state=rng)
+
+    samples = mu[None, :] + z @ L.T
+    for i in range(dim):
+        if np.isfinite(lo[i]) or np.isfinite(hi[i]):
+            lo_i = lo[i] if np.isfinite(lo[i]) else None
+            hi_i = hi[i] if np.isfinite(hi[i]) else None
+            samples[:, i] = np.clip(samples[:, i], lo_i, hi_i)
+    return samples
+
+
+class TruncatedGaussianProposal:
+    """Support-constrained Gaussian proposal with exact normalization & fallback density parity."""
+
+    def __init__(
+        self,
+        base: GaussianProposal,
+        support: "ContinuousEpistemicSpec | ContinuousEpistemicEnv | tuple[np.ndarray, np.ndarray]",
+        fallback_z_min: float = 1e-3,
+        max_rejection_draws: int = 2_000_000,
+    ):
+        self.base = base
+        self.mean = base.mean
+        self.cov = base.cov
+        self.dim = base.dim
+        self.lo, self.hi = _parse_support(support)
+        self.fallback_z_min = float(fallback_z_min)
+        self.max_rejection_draws = int(max_rejection_draws)
+        self.z_q = gaussian_support_mass(base, (self.lo, self.hi))
+        self.uses_fallback = self.z_q < self.fallback_z_min
+
+    def in_support(self, theta: np.ndarray, strict: bool = False) -> np.ndarray:
+        return in_support(theta, (self.lo, self.hi), strict=strict)
+
+    def logpdf(self, theta: np.ndarray) -> np.ndarray:
+        arr = np.atleast_2d(np.asarray(theta, dtype=float))
+        if self.uses_fallback:
+            return _cholesky_truncated_logpdf(self.base, arr, self.lo, self.hi)
+        mask = self.in_support(arr, strict=False)
+        out = np.full(arr.shape[0], -np.inf, dtype=float)
+        if np.any(mask):
+            log_z = math.log(max(self.z_q, 1e-12))
+            out[mask] = self.base.logpdf(arr[mask]) - log_z
+        return out
+
+    def pdf(self, theta: np.ndarray) -> np.ndarray:
+        lp = self.logpdf(theta)
+        out = np.zeros_like(lp)
+        finite = np.isfinite(lp)
+        if np.any(finite):
+            out[finite] = np.exp(lp[finite])
+        return out
+
+    def sample_with_pdf(
+        self, rng: np.random.Generator, n: int = 1
+    ) -> tuple[np.ndarray, np.ndarray]:
+        if n <= 0:
+            return np.empty((0, self.dim), dtype=float), np.empty(0, dtype=float)
+        if not self.uses_fallback:
+            collected: list[np.ndarray] = []
+            n_acc = 0
+            draws_used = 0
+            z_est = max(self.z_q, self.fallback_z_min, 1e-6)
+            while n_acc < n and draws_used < self.max_rejection_draws:
+                need = n - n_acc
+                batch = max(16, int(math.ceil((need / z_est) * 1.4)))
+                batch = min(batch, 200_000, self.max_rejection_draws - draws_used)
+                cand = self.base.sample(rng, n=batch)
+                draws_used += batch
+                acc = cand[self.in_support(cand, strict=False)]
+                if acc.shape[0] > 0:
+                    collected.append(acc)
+                    n_acc += acc.shape[0]
+            if n_acc >= n:
+                samples = np.concatenate(collected, axis=0)[:n]
+                return samples, self.pdf(samples)
+            # Deterministic fallback switch if rejection fails to fill n
+            self.uses_fallback = True
+
+        samples = _cholesky_truncated_sample(self.base, rng, self.lo, self.hi, n)
+        return samples, self.pdf(samples)
+
+    def sample(self, rng: np.random.Generator, n: int = 1) -> np.ndarray:
+        return self.sample_with_pdf(rng, n=n)[0]
+
+
+def truncated_pdf(
+    proposal: GaussianProposal,
+    theta: np.ndarray,
+    support: "ContinuousEpistemicSpec | ContinuousEpistemicEnv | tuple[np.ndarray, np.ndarray]",
+    fallback_z_min: float = 1e-3,
+) -> np.ndarray:
+    """Exact truncated (or deterministic fallback) density matching ``sample_truncated``."""
+    return TruncatedGaussianProposal(
+        proposal, support, fallback_z_min=fallback_z_min
+    ).pdf(theta)
+
+
+def sample_truncated(
+    proposal: GaussianProposal,
+    rng: np.random.Generator,
+    support: "ContinuousEpistemicSpec | ContinuousEpistemicEnv | tuple[np.ndarray, np.ndarray]",
+    n: int = 1,
+    fallback_z_min: float = 1e-3,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Sample ``n`` draws from ``proposal`` conditioned on ``support``, returning ``(samples, actual_q_pdf)``."""
+    return TruncatedGaussianProposal(
+        proposal, support, fallback_z_min=fallback_z_min
+    ).sample_with_pdf(rng, n=n)
+
+
+def clipped_importance_weight(
+    prior_pdf: np.ndarray | float,
+    unclipped_q_pdf: np.ndarray | float,
+    is_clipped: np.ndarray | bool,
+) -> np.ndarray | float:
+    """Exact Radon-Nikodym weight ``dP / dQ_clip`` for hard-clipped continuous IS draws.
+
+    Continuous priors assign Lebesgue measure 0 to boundary faces ``dS``, so clipped
+    draws carry weight ``0.0`` while interior unclipped draws carry ``p(theta) / q_unc(theta)``.
+    """
+    scalar = (
+        np.ndim(prior_pdf) == 0
+        and np.ndim(unclipped_q_pdf) == 0
+        and np.ndim(is_clipped) == 0
+    )
+    p = np.asarray(prior_pdf, dtype=float)
+    q = np.clip(np.asarray(unclipped_q_pdf, dtype=float), 1e-300, None)
+    clipped = np.asarray(is_clipped, dtype=bool)
+    w = np.where(clipped, 0.0, p / q)
+    return float(w) if scalar else w
 
 
 @dataclass
@@ -340,18 +632,29 @@ class ContinuousEpistemicEnv:
         ln_y = self.rng.normal(mu, sigma)
         return np.exp(ln_y)
 
-    def leaf_params(self, theta: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        """GR-weighted mixture mean of (ln PGA mu, sigma) given theta."""
-        theta = self._clip_theta(theta)
-        m_max = theta[:, 1]
-        mags = self.mag_grid(m_max)
-        w = self.gr_weights(theta[:, 0], m_max, mags)
-        mu, sigma = self._gmm_params(theta, mags)
-        mu = np.where(np.isfinite(mags), mu, 0.0)
-        sigma = np.where(np.isfinite(mags), sigma, 0.0)
-        mu_eff = (w * mu).sum(axis=1)
-        sig_eff = np.maximum((w * sigma).sum(axis=1), 0.08)
-        return mu_eff, sig_eff
+    def in_support(self, theta: np.ndarray, strict: bool = False) -> np.ndarray:
+        """Check whether ``theta`` lies inside ``spec.prior_bounds``."""
+        return in_support(theta, self.spec, strict=strict)
+
+    def truncated_pdf(
+        self,
+        proposal: GaussianProposal,
+        theta: np.ndarray,
+        fallback_z_min: float = 1e-3,
+    ) -> np.ndarray:
+        """Evaluate exact support-constrained proposal density on ``self.spec``."""
+        return truncated_pdf(proposal, theta, self.spec, fallback_z_min=fallback_z_min)
+
+    def sample_truncated(
+        self,
+        proposal: GaussianProposal,
+        n: int = 1,
+        fallback_z_min: float = 1e-3,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Draw ``n`` samples from ``proposal`` restricted to ``self.spec``."""
+        return sample_truncated(
+            proposal, self.rng, self.spec, n=n, fallback_z_min=fallback_z_min
+        )
 
     def rollout_nominal(self) -> tuple[np.ndarray, float, float]:
         """Draw theta ~ prior, y | theta; importance weight is 1."""
@@ -360,11 +663,28 @@ class ContinuousEpistemicEnv:
         return theta[0], y, 1.0
 
     def rollout_with_proposal(
-        self, proposal: GaussianProposal
+        self, proposal: GaussianProposal | TruncatedGaussianProposal | EpistemicPrior
     ) -> tuple[np.ndarray, float, float]:
-        """Draw theta ~ proposal, y | theta, return IS weight p(theta)/q(theta)."""
-        theta = self._clip_theta(proposal.sample(self.rng, n=1))
+        """Draw theta ~ proposal, y | theta, return exact IS weight p(theta)/q(theta)."""
+        if isinstance(proposal, EpistemicPrior):
+            theta = proposal.sample(self.rng, n=1)
+            y = float(self.sample_y(theta)[0])
+            return theta[0], y, 1.0
+        if isinstance(proposal, TruncatedGaussianProposal):
+            theta, q_pdf = proposal.sample_with_pdf(self.rng, n=1)
+            y = float(self.sample_y(theta)[0])
+            p = float(self.prior.pdf(theta)[0])
+            return theta[0], y, p / max(float(q_pdf[0]), 1e-300)
+        if isinstance(proposal, GaussianProposal):
+            theta, q_pdf = self.sample_truncated(proposal, n=1)
+            y = float(self.sample_y(theta)[0])
+            p = float(self.prior.pdf(theta)[0])
+            return theta[0], y, p / max(float(q_pdf[0]), 1e-300)
+        raw = np.atleast_2d(proposal.sample(self.rng, n=1))
+        is_clipped = not bool(self.in_support(raw, strict=True)[0])
+        theta = self._clip_theta(raw)
         y = float(self.sample_y(theta)[0])
-        q = max(float(proposal.pdf(theta)[0]), 1e-300)
-        p = max(float(self.prior.pdf(theta)[0]), 1e-300)
-        return theta[0], y, p / q
+        q_unc = float(proposal.pdf(raw)[0])
+        p = float(self.prior.pdf(theta)[0])
+        iw = float(clipped_importance_weight(p, q_unc, is_clipped))
+        return theta[0], y, iw

@@ -9,7 +9,11 @@ from __future__ import annotations
 
 import numpy as np
 
-from cvar_psha.continuous_env import ContinuousEpistemicEnv, GaussianProposal
+from cvar_psha.continuous_env import (
+    ContinuousEpistemicEnv,
+    GaussianProposal,
+    TruncatedGaussianProposal,
+)
 from cvar_psha.core.estimators import OnlineCVaRTracker
 from cvar_psha.core.gaussian import weighted_gaussian_moments
 from cvar_psha.core.result import MethodResult
@@ -27,12 +31,13 @@ def run_gpmc_ais(
     target: str = "disagg",
     eval_every: int = 200,
     log_samples: bool = False,
+    alpha: float = 0.95,
 ) -> MethodResult:
     """`log_samples=True` additionally stores every (theta, y, iw) drawn
     across the whole run in extras -- needed to reconstruct hazard curves
     (mean and fractile, at any threshold) post-hoc from a single run
     instead of re-running per threshold; see hazard_curve.py."""
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
     prior = env.prior
     dim = env.theta_dim
     mean = env.spec.prior_means.copy()
@@ -44,26 +49,23 @@ def run_gpmc_ais(
     log_ys: list = []
     log_iws: list = []
 
-    # Defensive prior mixture uses a Gaussian anchored at prior means.
-    prior_gauss = GaussianProposal.from_spec(env.spec)
-
     n_done = 0
     while n_done < budget:
         m = min(batch_size, budget - n_done)
 
+        trunc_proposal = TruncatedGaussianProposal(proposal, env.spec)
         use_prior_mask = env.rng.random(m) < defensive_eps
         thetas = np.empty((m, dim))
         n_prior = int(use_prior_mask.sum())
         n_prop = m - n_prior
         if n_prop > 0:
-            thetas[~use_prior_mask] = env._clip_theta(proposal.sample(env.rng, n=n_prop))
+            thetas[~use_prior_mask], _ = trunc_proposal.sample_with_pdf(env.rng, n=n_prop)
         if n_prior > 0:
             thetas[use_prior_mask] = prior.sample(env.rng, n=n_prior)
 
-        q_mix_pdf = (1 - defensive_eps) * proposal.pdf(thetas) + defensive_eps * prior_gauss.pdf(
-            thetas
-        )
+        q_prop_pdf = trunc_proposal.pdf(thetas)
         prior_pdf = prior.pdf(thetas)
+        q_mix_pdf = (1.0 - defensive_eps) * q_prop_pdf + defensive_eps * prior_pdf
 
         ys = env.sample_y(thetas)
         iw = prior_pdf / np.clip(q_mix_pdf, 1e-300, None)

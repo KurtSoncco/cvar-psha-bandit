@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import inspect
 
 import numpy as np
 
@@ -61,10 +62,14 @@ def run_continuous(cfg: dict, config_path: Path | None = None) -> dict:
     budget = int(cfg.get("budget", 20_000))
     eval_every = int(cfg.get("eval_every", 500))
     n_reps = int(cfg.get("n_replications", 5))
+    alpha_tail = 1.0 - float(cfg.get("target_rate", 1e-4)) / float(c.get("nu", 0.01))
     gpmc_cfg = cfg.get("gpmc_ais", {})
     jepa_cfg = cfg.get("jepa_cvar", {})
     cvar_bf_cfg = cfg.get("cvar_bf", {})
     qr_srm_cfg = cfg.get("qr_srm", {})
+
+    def _alpha_kw(fn) -> dict[str, float]:
+        return {"alpha": alpha_tail} if "alpha" in inspect.signature(fn).parameters else {}
 
     method_runs: dict[str, list] = {
         "Naive MC": [],
@@ -81,11 +86,15 @@ def run_continuous(cfg: dict, config_path: Path | None = None) -> dict:
         print(f"\nReplication {rep + 1}/{n_reps} (seed={rep_seed})")
 
         env = continuous_env_from_config(cfg, np.random.default_rng(rep_seed))
-        method_runs["Naive MC"].append(run_continuous_mc(env, gt.v95, budget, eval_every=eval_every))
+        method_runs["Naive MC"].append(
+            run_continuous_mc(env, gt.v95, budget, eval_every=eval_every, alpha=alpha_tail)
+        )
 
         env = continuous_env_from_config(cfg, np.random.default_rng(rep_seed + 10))
         method_runs["Disagg-IS oracle"].append(
-            run_continuous_oracle(env, gt.v95, budget, oracle_proposal, eval_every=eval_every)
+            run_continuous_oracle(
+                env, gt.v95, budget, oracle_proposal, eval_every=eval_every, alpha=alpha_tail
+            )
         )
 
         env = continuous_env_from_config(cfg, np.random.default_rng(rep_seed + 1))
@@ -100,6 +109,7 @@ def run_continuous(cfg: dict, config_path: Path | None = None) -> dict:
                 defensive_eps=float(gpmc_cfg.get("defensive_eps", 0.1)),
                 target=str(gpmc_cfg.get("target", "disagg")),
                 eval_every=eval_every,
+                **_alpha_kw(run_gpmc_ais),
             )
         )
 
@@ -117,6 +127,7 @@ def run_continuous(cfg: dict, config_path: Path | None = None) -> dict:
                 true_cvar=gt.cvar,
                 eval_every=eval_every,
                 seed=rep,
+                **_alpha_kw(run_jepa_cvar),
             )
         )
 
@@ -138,6 +149,7 @@ def run_continuous(cfg: dict, config_path: Path | None = None) -> dict:
                 tilt_cap=jepa_cfg.get("v2_tilt_cap", 1.0),
                 eval_every=eval_every,
                 seed=rep,
+                **_alpha_kw(run_jepa_cvar_v2),
             )
         )
 
@@ -160,6 +172,7 @@ def run_continuous(cfg: dict, config_path: Path | None = None) -> dict:
                 delta_max=float(cvar_bf_cfg.get("delta_max", 0.5)),
                 defensive_eps=float(cvar_bf_cfg.get("defensive_eps", 0.1)),
                 eval_every=eval_every,
+                alpha=alpha_tail,
             )
         )
 
@@ -180,6 +193,7 @@ def run_continuous(cfg: dict, config_path: Path | None = None) -> dict:
                 alpha=float(qr_srm_cfg.get("alpha", tail_alpha)),
                 qr_lr=float(qr_srm_cfg.get("qr_lr", 0.08)),
                 eval_every=eval_every,
+                cvar_alpha=alpha_tail,
             )
         )
 

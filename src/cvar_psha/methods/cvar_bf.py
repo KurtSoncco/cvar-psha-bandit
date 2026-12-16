@@ -138,6 +138,7 @@ def run_cvar_bf_ais(
     eval_every: int = 200,
     lr_decay_horizon_frac: float = 0.5,
     tail_avg_frac: float = 0.3,
+    alpha: float = 0.95,
 ) -> MethodResult:
     """RL actor + CVaR-BF chance-constraint projection over continuous θ.
 
@@ -147,7 +148,7 @@ def run_cvar_bf_ais(
     by REINFORCE on the scalar tail reward. Gradients through an *active*
     projection also flow into β and Δ (the filter is the applied policy).
     """
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
     theta_dim = env.theta_dim
     spec = env.spec
     mu0_eff = float(sadigh_ln_pga_median(6.5, spec.distance_km))

@@ -194,17 +194,18 @@ def run_qr_srm_ais(
     mix_alphas: tuple[float, ...] = _DEFAULT_MIX_ALPHAS,
     mix_mu: tuple[float, ...] = _DEFAULT_MIX_MU,
     eval_every: int = 200,
+    cvar_alpha: float = 0.95,
 ) -> MethodResult:
     """QR-SRM AIS: quantile grid (outer h) + CE/PMC proposal (inner π).
 
     ``alpha`` defaults to the experiment tail mass implied by ``v95``'s
     percentile if the caller passes it; otherwise 0.05. The reported
-    estimator is still the repo's IS CVaR at ``v95`` — SRM is the
-    *training* objective, not a replacement metric.
+    estimator is still the repo's IS CVaR at ``cvar_alpha`` (estimated VaR)
+    — SRM is the *training* objective, not a replacement metric.
     """
     if alpha is None:
         alpha = 0.05
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=cvar_alpha)
     prior = env.prior
     mean = prior.mean.copy()
     cov = prior.cov.copy()

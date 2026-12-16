@@ -145,6 +145,11 @@ class FrameStructureGraph:
     col1_my: float = 1.0
     col1_ty: float = 1e-3
 
+    # Optional capacity metadata for double-degradation prevention in MultiFidelityL3
+    applied_damage: float | None = None
+    applied_alpha_pv: float | None = None
+    applied_eta: float | None = None
+
     def similarity_groups(self, accel_ms2: np.ndarray, dt: float) -> tuple[float, float, float]:
         """Compute Buckingham pi similarity groups (Pi_1, Pi_2, Pi_3) per Eqs. (6)-(7)."""
         a = np.asarray(accel_ms2, dtype=np.float64)
@@ -255,6 +260,9 @@ class FrameStructureGraph:
             col1_ei=self.col1_ei,
             col1_my=self.col1_my,
             col1_ty=self.col1_ty,
+            applied_damage=self.applied_damage,
+            applied_alpha_pv=self.applied_alpha_pv,
+            applied_eta=self.applied_eta,
         )
 
 
@@ -686,6 +694,9 @@ def build_rc_frame_graph(
         col1_ei=col1_ei,
         col1_my=col1_my,
         col1_ty=col1_ty,
+        applied_damage=d,
+        applied_alpha_pv=alpha_eff,
+        applied_eta=eta_eff,
     )
 
 
@@ -710,7 +721,7 @@ def frame_graph_from_asset_state(
     )
     stiff_scale = (base_g.T1_s / max(t1_eff_tgt, 0.10)) ** 2
     str_scale = eta_eff_tgt / max(base_g.eta_eff, 1e-4)
-    return build_rc_frame_graph(
+    g = build_rc_frame_graph(
         n_stories=n_stories,
         n_bays=n_bays,
         span_m=span_m,
@@ -721,6 +732,161 @@ def frame_graph_from_asset_state(
         stiffness_scale=stiff_scale,
         strength_scale=str_scale,
         name=name,
+    )
+    g.applied_damage = float(np.clip(theta_a.damage, 0.0, 0.95))
+    g.applied_alpha_pv = float(alpha_eff_tgt)
+    g.applied_eta = float(eta_eff_tgt)
+    return g
+
+
+def adapt_frame_graph_for_state(
+    graph: FrameStructureGraph,
+    theta_a,
+) -> FrameStructureGraph:
+    """Apply only incremental damage if ``graph`` is undamaged/less-damaged than ``theta_a``.
+
+    Prevents double-degradation when ``graph`` already encodes ``theta_a.damage`` (e.g., from
+    ``PortfolioSiteSpec.get_frame_graph()`` or ``frame_graph_from_asset_state``) or when
+    ``graph.applied_damage is None`` (externally calibrated graph).
+    """
+    if graph.applied_damage is None:
+        return graph
+    d_app = float(np.clip(graph.applied_damage, 0.0, 0.92))
+    d_tgt = float(np.clip(getattr(theta_a, "damage", 0.0), 0.0, 0.92))
+    if d_tgt <= d_app + 1e-9:
+        return graph
+
+    r_k = max(1.0 - 0.35 * d_tgt, 0.25) / max(1.0 - 0.35 * d_app, 0.25)
+    r_f = max(1.0 - 0.50 * d_tgt, 0.25) / max(1.0 - 0.50 * d_app, 0.25)
+    r_tu = max(1.0 - 0.35 * d_tgt, 0.25) / max(1.0 - 0.35 * d_app, 0.25)
+
+    M_L = graph.M_L.copy()
+    K_L = r_k * graph.K_L
+    K_axial_L = r_k * graph.K_axial_L
+    k_bend_mem = r_k * graph.k_bend_mem
+    my_mem = r_f * graph.my_mem
+    theta_y_mem = np.maximum(graph.theta_y_mem * (r_f / max(r_k, 1e-8)), 1.5e-3)
+    tu_floor = np.where(graph.member_type_mem == 0, 0.025, 0.035)
+    theta_u_mem = np.maximum(graph.theta_u_mem * r_tu, tu_floor)
+    alpha_mem = graph.alpha_mem - 0.04 * (d_tgt - d_app)
+
+    ns = graph.n_stories
+    story_masses = np.diag(M_L)
+    inv_sm = 1.0 / np.sqrt(np.maximum(story_masses, 1e-12))
+    eig0 = np.maximum(np.linalg.eigvalsh((inv_sm[:, None] * K_L) * inv_sm[None, :]), 1e-8)
+    w_all = np.sqrt(eig0)
+    w1 = float(w_all[0])
+    w3 = float(w_all[min(2, ns - 1)])
+    alpha_R = 2.0 * graph.zeta * w1 * w3 / max(w1 + w3, 1e-8)
+    beta_R = 2.0 * graph.zeta / max(w1 + w3, 1e-8)
+    C_L = alpha_R * M_L + beta_R * K_L
+
+    z_levels = np.concatenate([[0.0], np.cumsum(graph.story_heights_arr)])
+    h_norm = z_levels[1:] / max(float(z_levels[-1]), 1e-6)
+    omega, phi, gamma_m, xi_m, n_modes, clusters, psi = _solve_generalized_modal_basis(
+        M_L, K_L, C_L, h_norm, mass_cum_threshold=0.90, max_modes=15, cluster_tol=0.01
+    )
+
+    phi1 = phi[:, 0]
+    if phi1[-1] < 0.0:
+        phi1 = -phi1
+    u1 = phi1 / (omega[0] ** 2)
+    kappa1 = np.einsum("mir,r->mi", graph.B_mem, u1)
+    s1 = np.einsum("mij,mj->mi", k_bend_mem, kappa1)
+    s1_max = np.maximum(np.max(np.abs(s1), axis=1), 1e-12)
+    lambda_y = float(np.min(my_mem / s1_max))
+    u_y_m = float(max(lambda_y * abs(u1[-1]), 1e-5))
+    T1_s = float(2.0 * math.pi / omega[0])
+    eta_eff = float(lambda_y / max(abs(float(gamma_m[0])) * G_ACCEL, 1e-8))
+
+    members_new = [
+        FrameMember(
+            node_i=m.node_i,
+            node_j=m.node_j,
+            member_type=m.member_type,
+            length_m=m.length_m,
+            ei_nm2=float(m.ei_nm2 * r_k),
+            ea_n=float(m.ea_n * r_k),
+            my_nm=float(my_mem[idx]),
+            theta_y_rad=float(theta_y_mem[idx]),
+            theta_u_rad=float(theta_u_mem[idx]),
+            post_yield_ratio=float(alpha_mem[idx]),
+            story_idx=m.story_idx,
+        )
+        for idx, m in enumerate(graph.members)
+    ]
+
+    col1 = members_new[0]
+    col1_ei = max(col1.ei_nm2, 1.0)
+    col1_my = max(col1.my_nm, 1.0)
+    col1_ty = max(col1.theta_y_rad, 1e-5)
+    mean_l = max(float(np.mean([m.length_m for m in members_new])), 1e-3)
+    edge_features_base = np.zeros_like(graph.edge_features_base)
+    for m_idx, mem in enumerate(members_new):
+        edge_features_base[m_idx] = [
+            float(mem.ei_nm2 / col1_ei),
+            float(mem.length_m / mean_l),
+            float(mem.my_nm / col1_my),
+            float(mem.theta_u_rad / col1_ty),
+            1.0 if mem.member_type == 0 else 0.0,
+            1.0 if mem.member_type == 1 else 0.0,
+        ]
+
+    return FrameStructureGraph(
+        name=graph.name,
+        n_stories=graph.n_stories,
+        n_bays=graph.n_bays,
+        span_m=graph.span_m,
+        story_height_m=graph.story_height_m,
+        fortification_intensity=graph.fortification_intensity,
+        concrete_grade_mpa=graph.concrete_grade_mpa,
+        zeta=graph.zeta,
+        node_coords=graph.node_coords.copy(),
+        node_story=graph.node_story.copy(),
+        node_is_base=graph.node_is_base.copy(),
+        story_masses_kg=graph.story_masses_kg.copy(),
+        node_masses_kg=graph.node_masses_kg.copy(),
+        members=members_new,
+        M_L=M_L,
+        K_L=K_L,
+        C_L=C_L,
+        K_G=graph.K_G.copy(),
+        K_axial_L=K_axial_L,
+        alpha_R=alpha_R,
+        beta_R=beta_R,
+        T_cr=graph.T_cr.copy(),
+        B_mem=graph.B_mem.copy(),
+        k_bend_mem=k_bend_mem,
+        my_mem=my_mem,
+        theta_y_mem=theta_y_mem,
+        theta_u_mem=theta_u_mem,
+        alpha_mem=alpha_mem,
+        member_type_mem=graph.member_type_mem.copy(),
+        story_heights_arr=graph.story_heights_arr.copy(),
+        omega=omega,
+        phi=phi,
+        gamma_m=gamma_m,
+        xi_m=xi_m,
+        n_modes=n_modes,
+        mode_clusters=clusters,
+        modal_descriptors=psi,
+        T1_s=T1_s,
+        omega1=float(omega[0]),
+        m_tot_kg=graph.m_tot_kg,
+        lambda_y=lambda_y,
+        u_y_m=u_y_m,
+        eta_eff=eta_eff,
+        xi_eq=graph.xi_eq,
+        edge_index=graph.edge_index.copy(),
+        mem_story_nodes=graph.mem_story_nodes.copy(),
+        node_features_base=graph.node_features_base.copy(),
+        edge_features_base=edge_features_base,
+        col1_ei=col1_ei,
+        col1_my=col1_my,
+        col1_ty=col1_ty,
+        applied_damage=d_tgt,
+        applied_alpha_pv=float(np.mean(alpha_mem)),
+        applied_eta=eta_eff,
     )
 
 
@@ -866,21 +1032,205 @@ def compute_member_retrofit_sensitivities(
 # 2. Fast Multi-Story Nonlinear Frame Reference Solver (2-20 Stories)
 # =============================================================================
 
+def _softening_cap_and_slope(
+    kp_cum: np.ndarray,
+    my: np.ndarray,
+    theta_y: np.ndarray,
+    theta_pu: np.ndarray,
+    theta_ppc: np.ndarray,
+    alpha_neg: np.ndarray,
+    r_res: float,
+    k_ret_diag: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Piecewise-linear IMK softening & post-capping envelope M_cap(kp_cum) >= r_res * M_y.
+
+    All inputs share shape ``(K, 2)``. Returns ``(m_cap, h_soft)`` where ``h_soft = -dM_cap/dkp >= 0``.
+    """
+    m_res = r_res * my
+    s1_slope = (np.abs(alpha_neg) / np.maximum(1.0 - alpha_neg, 1e-6)) * (my / np.maximum(theta_y, 1e-6))
+    m1 = my - s1_slope * kp_cum
+    m_at_u = my - s1_slope * theta_pu
+    s2_slope = np.maximum(0.0, (m_at_u - m_res) / np.maximum(theta_ppc, 1e-6))
+    m2 = m_at_u - s2_slope * (kp_cum - theta_pu)
+
+    in_reg1 = kp_cum <= theta_pu
+    m_raw = np.where(in_reg1, m1, m2)
+    h_raw = np.where(in_reg1, s1_slope, s2_slope)
+    above_res = m_raw > m_res
+    m_cap = np.where(above_res, m_raw, m_res)
+    h_soft = np.where(above_res, h_raw, 0.0)
+    # Prevent local snap-back on extreme negative alpha_m inputs
+    h_soft = np.minimum(h_soft, 0.90 * k_ret_diag)
+    return m_cap, h_soft
+
+
+def _coupled_member_return_mapping(
+    s_tot: np.ndarray,
+    kappa_p: np.ndarray,
+    kappa_p_cum: np.ndarray,
+    dkappa: np.ndarray,
+    k_bend: np.ndarray,
+    my_m: np.ndarray,
+    theta_y_m: np.ndarray,
+    theta_u_m: np.ndarray,
+    alpha_m: np.ndarray,
+    r_res: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Thermodynamically consistent 2-end coupled return mapping on ``k_bend = (EI/L)[[4,2],[2,4]]``.
+
+    Predicts elastically along ``k_bend``, enforces yield + IMK post-capping softening toward
+    a non-negative residual plateau ``r_res * M_y >= 0`` (without sign inversion past zero),
+    and updates ``(s_tot_new, s_h_new, kappa_p_new, kappa_p_cum_new, d_eh_mem)`` with
+    ``d_eh_mem >= 0`` identically on all cyclic reversals.
+    """
+    B, n_mem, _ = s_tot.shape
+    ds_el = np.einsum("mij,bmj->bmi", k_bend, dkappa)
+    s_trial = s_tot + ds_el
+
+    alpha_pos = np.clip(alpha_m, 0.0, 0.99)
+    is_soft = alpha_m < 0.0
+    kin_fac = alpha_pos / np.maximum(1.0 - alpha_pos, 1e-6)
+    ret_fac = 1.0 / np.maximum(1.0 - alpha_pos, 1e-6)
+
+    q_kin_old = kin_fac[None, :, None] * np.einsum("mij,bmj->bmi", k_bend, kappa_p)
+    sigma_trial = s_trial - q_kin_old
+
+    # Current yield / capping envelope half-width per member end
+    my_b = np.broadcast_to(my_m[None, :, None], (B, n_mem, 2))
+    ty_b = np.broadcast_to(theta_y_m[None, :, None], (B, n_mem, 2))
+    theta_pu_1d = np.maximum(theta_u_m - theta_y_m, 1.5 * theta_y_m)
+    tpu_b = np.broadcast_to(theta_pu_1d[None, :, None], (B, n_mem, 2))
+    tppc_b = 0.5 * tpu_b
+    alp_b = np.broadcast_to(alpha_m[None, :, None], (B, n_mem, 2))
+    is_soft_b = np.broadcast_to(is_soft[None, :, None], (B, n_mem, 2))
+
+    k_diag_1d = np.diagonal(k_bend, axis1=1, axis2=2)  # (n_mem, 2)
+    k_ret_diag_b = np.broadcast_to((ret_fac[:, None] * k_diag_1d)[None, :, :], (B, n_mem, 2))
+
+    m_cap_curr = my_b.copy()
+    if np.any(is_soft):
+        m_cap_soft, _ = _softening_cap_and_slope(
+            kappa_p_cum, my_b, ty_b, tpu_b, tppc_b, alp_b, r_res, k_ret_diag_b
+        )
+        m_cap_curr = np.where(is_soft_b, m_cap_soft, m_cap_curr)
+
+    viol = np.abs(sigma_trial) > (m_cap_curr + 1e-12)
+    any_viol = np.any(viol, axis=-1)
+
+    s_tot_new = s_trial.copy()
+    kp_new = kappa_p.copy()
+    kp_cum_new = kappa_p_cum.copy()
+    d_eh_mem = np.zeros((B, n_mem), dtype=np.float64)
+
+    if np.any(any_viol):
+        b_idx, m_idx = np.nonzero(any_viol)
+        K_ret_v = ret_fac[m_idx, None, None] * k_bend[m_idx]          # (K, 2, 2)
+        k_bend_v = k_bend[m_idx]                                      # (K, 2, 2)
+        sig_tr_v = sigma_trial[b_idx, m_idx]                          # (K, 2)
+        s_tr_v = s_trial[b_idx, m_idx]                                # (K, 2)
+        kp_cum_v = kappa_p_cum[b_idx, m_idx]                          # (K, 2)
+        my_v = my_b[b_idx, m_idx]
+        ty_v = ty_b[b_idx, m_idx]
+        tpu_v = tpu_b[b_idx, m_idx]
+        tppc_v = tppc_b[b_idx, m_idx]
+        alp_v = alp_b[b_idx, m_idx]
+        soft_v = is_soft_b[b_idx, m_idx]
+        krd_v = k_ret_diag_b[b_idx, m_idx]
+
+        lam = np.zeros_like(sig_tr_v)
+        n_sgn = np.where(sig_tr_v >= 0.0, 1.0, -1.0)
+        tol_r = 1e-11 * max(float(np.max(my_v)), 1.0)
+
+        for _ in range(20):
+            m_c, h_s = _softening_cap_and_slope(
+                kp_cum_v + lam, my_v, ty_v, tpu_v, tppc_v, alp_v, r_res, krd_v
+            )
+            m_c = np.where(soft_v, m_c, my_v)
+            h_s = np.where(soft_v, h_s, 0.0)
+
+            sig_c = sig_tr_v - np.einsum("kij,kj->ki", K_ret_v, n_sgn * lam)
+            # If an end at zero increment violates in opposite direction, flip its flow sign
+            flip_zero = (lam <= 1e-15) & (np.abs(sig_c) > m_c + 1e-12)
+            n_sgn = np.where(flip_zero, np.where(sig_c >= 0.0, 1.0, -1.0), n_sgn)
+            r_viol = n_sgn * sig_c - m_c
+
+            act = (lam > 1e-15) | (r_viol > 1e-12)
+            if not np.any(act) or float(np.max(np.abs(np.where(act, r_viol, 0.0)))) < tol_r:
+                break
+
+            # Strictly diagonally dominant SPD Jacobian: h_jac <= 0.45 * k_ret_diag => d_e > |k_01|
+            h_jac = np.minimum(h_s, 0.45 * krd_v)
+            d0 = np.maximum(K_ret_v[:, 0, 0] - h_jac[:, 0], 1e-9)
+            d1 = np.maximum(K_ret_v[:, 1, 1] - h_jac[:, 1], 1e-9)
+            k01 = n_sgn[:, 0] * n_sgn[:, 1] * K_ret_v[:, 0, 1]
+
+            a0 = act[:, 0]
+            a1 = act[:, 1]
+            both = a0 & a1
+            only0 = a0 & ~a1
+            only1 = a1 & ~a0
+
+            d_lam = np.zeros_like(lam)
+            if np.any(only0):
+                d_lam[only0, 0] = r_viol[only0, 0] / d0[only0]
+            if np.any(only1):
+                d_lam[only1, 1] = r_viol[only1, 1] / d1[only1]
+            if np.any(both):
+                det = np.maximum(d0[both] * d1[both] - k01[both] ** 2, 1e-12)
+                d_lam[both, 0] = (d1[both] * r_viol[both, 0] - k01[both] * r_viol[both, 1]) / det
+                d_lam[both, 1] = (d0[both] * r_viol[both, 1] - k01[both] * r_viol[both, 0]) / det
+
+            lam_next = np.maximum(lam + d_lam, 0.0)
+            if float(np.max(np.abs(lam_next - lam))) < 1e-13:
+                lam = lam_next
+                break
+            lam = lam_next
+
+        dkp_v = n_sgn * lam
+        s_new_v = s_tr_v - np.einsum("kij,kj->ki", k_bend_v, dkp_v)
+        sig_new_v = sig_tr_v - np.einsum("kij,kj->ki", K_ret_v, dkp_v)
+        kp_cum_after = kp_cum_v + lam
+
+        # Exact plateau clamp on softening ends so numerical roundoff never inverts sign past zero
+        m_cap_after, _ = _softening_cap_and_slope(
+            kp_cum_after, my_v, ty_v, tpu_v, tppc_v, alp_v, r_res, krd_v
+        )
+        m_cap_after = np.where(soft_v, m_cap_after, my_v)
+        if np.any(soft_v):
+            zero_plat = soft_v & (m_cap_after <= 1e-12)
+            s_new_v = np.where(zero_plat, 0.0, s_new_v)
+            sig_new_v = np.where(zero_plat, 0.0, sig_new_v)
+
+        # Second-law dissipation: dE_H = (s - q_kin)^T dkp = sum_e sig_new_e * dkp_e >= 0
+        # For alpha_m <= 0, q_kin == 0 so sig_new == s_new (exact s_tot^T dkappa_p >= 0).
+        d_eh_v = np.sum(np.maximum(sig_new_v * dkp_v, 0.0), axis=-1)
+
+        s_tot_new[b_idx, m_idx] = s_new_v
+        kp_new[b_idx, m_idx] = kp_new[b_idx, m_idx] + dkp_v
+        kp_cum_new[b_idx, m_idx] = kp_cum_after
+        d_eh_mem[b_idx, m_idx] = d_eh_v
+
+    return s_tot_new, kp_new, kp_cum_new, d_eh_mem, m_cap_curr
+
+
 def frame_nltha_reference(
     graph: FrameStructureGraph,
     accel_ms2: np.ndarray,
     dt: float,
     idr_collapse_cap: float = 0.08,
     include_pdelta: bool = True,
+    r_res: float = 0.0,
 ) -> dict[str, np.ndarray]:
     """Nonlinear time-history reference solver on arbitrary ``FrameStructureGraph``.
 
     Integrates Eq. (2) + Amendment 3 P-Delta:
       M u_ddot + C u_dot + f_s(u, z) - K_G u = -M iota a(t)
-    using member-level bilinear kinematic-hardening/softening plastic hinges at all 2|E|
-    member ends, exact Rayleigh damping (A18), explicit central-difference sub-stepping
-    with strict NaN/overflow protection (A19), exact energy balance tracking (Eq. 20),
-    and sidesway dynamic-instability collapse detection.
+    using coupled 2-end member-level elastic-plastic-capping hinges at all 2|E| member ends
+    (elastic unloading along ``k_bend``, IMK post-yield/post-capping softening toward
+    non-negative residual plateau ``r_res * M_y >= 0`` without sign inversion), exact Rayleigh
+    damping (A18), explicit central-difference sub-stepping with strict NaN/overflow
+    protection (A19), exact energy balance tracking (Eq. 20), and P-Delta sidesway
+    dynamic-instability collapse detection.
     """
     ag_arr = np.asarray(accel_ms2, dtype=np.float64)
     single = ag_arr.ndim == 1
@@ -889,6 +1239,7 @@ def frame_nltha_reference(
     B, Nt = ag_arr.shape
     N = graph.n_stories
     n_mem = len(graph.members)
+    r_res_val = float(np.clip(r_res, 0.0, 1.0))
 
     M_diag = np.diag(graph.M_L)                 # (N,)
     C = graph.C_L                               # (N, N)
@@ -897,29 +1248,44 @@ def frame_nltha_reference(
     B_mem = graph.B_mem                         # (n_mem, 2, N)
     k_bend = graph.k_bend_mem                   # (n_mem, 2, 2)
     my_m = graph.my_mem                         # (n_mem,)
+    theta_y_m = graph.theta_y_mem               # (n_mem,)
+    theta_u_m = graph.theta_u_mem               # (n_mem,)
     alpha_m = graph.alpha_mem                   # (n_mem,)
+    alpha_pos = np.clip(alpha_m, 0.0, 0.99)
+    kin_fac = alpha_pos / np.maximum(1.0 - alpha_pos, 1e-6)
     h_story = graph.story_heights_arr           # (N,)
-    iota = np.ones(N, dtype=np.float64)
+
+    # Column-to-story incidence for P-Delta / story-mechanism sidesway runaway detection
+    col_story_masks = []
+    col_tu_story = np.zeros(N, dtype=np.float64)
+    for s in range(N):
+        mask_s = np.array(
+            [(m.member_type == 0) and (m.story_idx == s + 1) for m in graph.members],
+            dtype=bool,
+        )
+        col_story_masks.append(mask_s)
+        if np.any(mask_s):
+            col_tu_story[s] = float(np.min(theta_u_m[mask_s]))
+        else:
+            col_tu_story[s] = float(np.min(theta_u_m))
+    idr_runaway_thresh = np.minimum(
+        idr_collapse_cap,
+        np.maximum(col_tu_story, 0.5 * idr_collapse_cap),
+    )  # (N,)
 
     # Stability substep selection (strictly accounts for highest modal frequency + Rayleigh damping + softening)
     w_max = float(graph.omega[-1])
     zeta_max = float(graph.xi_m[-1])
     dt_crit = (2.0 / max(w_max, 1.0)) * (math.sqrt(1.0 + zeta_max ** 2) - zeta_max)
-    # Extra margin when members soften
     safety = 0.35 if np.any(alpha_m < 0.0) else 0.45
     n_sub = max(1, int(math.ceil(dt / max(safety * dt_crit, 1e-5))))
     dt_s = dt / n_sub
 
-    # Precompute Newmark / central-difference LHS matrix (M/dt^2 + C/(2*dt)) — tiny N x N!
+    # Precompute central-difference LHS matrix (M/dt^2 + C/(2*dt))
     A_lhs = np.diag(M_diag / (dt_s ** 2)) + C / (2.0 * dt_s)
     A_lhs_inv = np.linalg.inv(A_lhs)
     A_rhs_prev = np.diag(M_diag / (dt_s ** 2)) - C / (2.0 * dt_s)
     two_M_dt2 = 2.0 * M_diag / (dt_s ** 2)
-
-    # Member elastic end stiffness diagonal and yield bounds
-    # Local 2x2 bending force: s_el = k_bend @ kappa. Decompose s = a_m * s_el + s_h,
-    # where s_h is bounded by (1 - a_m) * M_y at each member end (exact bilinear hinge!).
-    s_h_cap = (1.0 - alpha_m)[:, None] * my_m[:, None]  # (n_mem, 1)
 
     u_hist = np.zeros((B, Nt, N), dtype=np.float64)
     v_hist = np.zeros((B, Nt, N), dtype=np.float64)
@@ -933,38 +1299,41 @@ def frame_nltha_reference(
 
     u_prev = np.zeros((B, N), dtype=np.float64)
     u = np.zeros((B, N), dtype=np.float64)
-    s_h = np.zeros((B, n_mem, 2), dtype=np.float64)  # hysteretic moment component
-    kappa_prev = np.zeros((B, n_mem, 2), dtype=np.float64)
+    s_tot = np.zeros((B, n_mem, 2), dtype=np.float64)
+    s_h = np.zeros((B, n_mem, 2), dtype=np.float64)
+    kappa = np.zeros((B, n_mem, 2), dtype=np.float64)
     kappa_p = np.zeros((B, n_mem, 2), dtype=np.float64)
+    kappa_p_cum = np.zeros((B, n_mem, 2), dtype=np.float64)
 
     e_i = np.zeros(B, dtype=np.float64)
     e_d = np.zeros(B, dtype=np.float64)
     e_h = np.zeros(B, dtype=np.float64)
     dead = np.zeros(B, dtype=bool)
+    collapse_by_cap = np.zeros(B, dtype=bool)
+    runaway_streak = np.zeros(B, dtype=int)
     nan_collapses = 0
     drift_ceil = max(10.0 * idr_collapse_cap * float(np.sum(h_story)), 2.0)
 
-    # Pre-invert 2x2 local bending stiffness per member ONCE outside the time loop
     k_inv = np.linalg.inv(k_bend)  # (n_mem, 2, 2)
+    has_axial = bool(np.any(graph.K_axial_L != 0.0))
 
-    # Precompute B_mem_T for fast nodal force assembly: f_s[b, r] = sum_{m,i} B_mem[m,i,r] * s[b,m,i]
-    # Shape: B_mem (n_mem, 2, N)
     for t_idx in range(Nt):
         if t_idx == 0:
-            # Record exact initial rest state at t = 0 (aligned with u_lin[:, 0] = 0!)
             u_hist[:, 0, :] = 0.0
             v_hist[:, 0, :] = 0.0
             acc_tot_hist[:, 0, :] = 0.0
             continue
         ag_p = ag_arr[:, t_idx - 1]
         ag_c = ag_arr[:, t_idx]
+        just_collapsed_step = np.zeros(B, dtype=bool)
+
         for sub in range(n_sub):
+            active_pre = ~dead
+            if not np.any(active_pre):
+                break
             ag_s = ag_p + ((sub + 0.5) / n_sub) * (ag_c - ag_p) if n_sub > 1 else 0.5 * (ag_p + ag_c)
-            kappa = np.einsum("mir,br->bmi", B_mem, u)
-            s_el = np.einsum("mij,bmj->bmi", k_bend, kappa)
-            s_tot = alpha_m[None, :, None] * s_el + s_h
             f_s = np.einsum("mir,bmi->br", B_mem, s_tot)
-            if np.any(graph.K_axial_L != 0.0):
+            if has_axial:
                 f_s = f_s + u @ graph.K_axial_L.T
             f_net = f_s - u @ K_G.T
 
@@ -976,79 +1345,150 @@ def frame_nltha_reference(
             )
             u_next = rhs @ A_lhs_inv.T
 
-            # Check non-finite BEFORE energy accumulation (A19 fix!)
-            bad_num = ~np.all(np.isfinite(u_next), axis=1)
-            if np.any(bad_num & ~dead):
-                nan_collapses += int(np.sum(bad_num & ~dead))
-            u_next = np.nan_to_num(u_next, nan=0.0, posinf=drift_ceil, neginf=-drift_ceil)
-            u_next = np.clip(u_next, -drift_ceil, drift_ceil)
+            # Check non-finite BEFORE energy accumulation (A19 fix)
+            bad_num = (~np.all(np.isfinite(u_next), axis=1)) | (np.max(np.abs(u_next), axis=1) > drift_ceil)
+            if np.any(bad_num & active_pre):
+                nan_collapses += int(np.sum((~np.all(np.isfinite(u_next), axis=1)) & active_pre))
+            u_next_clean = np.nan_to_num(u_next, nan=0.0, posinf=drift_ceil, neginf=-drift_ceil)
+            u_next_clean = np.clip(u_next_clean, -drift_ceil, drift_ceil)
 
-            # Story drifts & physical collapse check
-            drifts = np.empty_like(u_next)
-            drifts[:, 0] = u_next[:, 0]
+            drifts_curr = np.empty_like(u)
+            drifts_curr[:, 0] = u[:, 0]
             if N > 1:
-                drifts[:, 1:] = u_next[:, 1:] - u_next[:, :-1]
-            max_idr_step = np.max(np.abs(drifts) / h_story[None, :], axis=1)
-            phys_coll = max_idr_step >= idr_collapse_cap
-            newly_dead = (bad_num | phys_coll) & ~dead
-            dead = dead | newly_dead
+                drifts_curr[:, 1:] = u[:, 1:] - u[:, :-1]
 
-            # Velocity and total floor acceleration at step t
-            v_mid = (u_next - u_prev) / (2.0 * dt_s)
-            du_step = u_next - u
-            active = ~dead
+            drifts_next = np.empty_like(u_next_clean)
+            drifts_next[:, 0] = u_next_clean[:, 0]
+            if N > 1:
+                drifts_next[:, 1:] = u_next_clean[:, 1:] - u_next_clean[:, :-1]
 
-            # Update member hysteretic moments & plastic rotations ONLY on active trajectories
-            kappa_next = np.einsum("mir,br->bmi", B_mem, u_next)
+            idr_curr = np.abs(drifts_curr) / h_story[None, :]
+            idr_next = np.abs(drifts_next) / h_story[None, :]
+            max_idr_step = np.max(idr_next, axis=1)
+            cap_hit = active_pre & (~bad_num) & (max_idr_step >= idr_collapse_cap)
+
+            # Clamp u_commit cleanly at exact idr_collapse_cap boundary when drift cap is crossed
+            u_commit = np.where((active_pre & ~bad_num)[:, None], u_next_clean, u)
+            if np.any(cap_hit):
+                for b in np.flatnonzero(cap_hit):
+                    tau_min = 1.0
+                    for s in range(N):
+                        if idr_next[b, s] >= idr_collapse_cap:
+                            d0 = drifts_curr[b, s] / h_story[s]
+                            d1 = drifts_next[b, s] / h_story[s]
+                            denom = d1 - d0
+                            if abs(denom) > 1e-12:
+                                target_sgn = idr_collapse_cap if d1 >= 0.0 else -idr_collapse_cap
+                                tau_s = (target_sgn - d0) / denom
+                                if 0.0 <= tau_s <= 1.0:
+                                    tau_min = min(tau_min, float(tau_s))
+                    u_commit[b] = u[b] + tau_min * (u_next_clean[b] - u[b])
+
+            # Commit member constitutive update & energy along u -> u_commit BEFORE freezing dead[b]
+            v_mid = (u_commit - u_prev) / (2.0 * dt_s)
+            du_step = u_commit - u
+            kappa_next = np.einsum("mir,br->bmi", B_mem, u_commit)
             dkappa = kappa_next - kappa
-            ds_el = np.einsum("mij,bmj->bmi", k_bend, dkappa)
-            s_h_trial = s_h + (1.0 - alpha_m)[None, :, None] * ds_el
-            s_h_new = np.clip(s_h_trial, -s_h_cap[None, :, :], s_h_cap[None, :, :])
 
-            # Member plastic work increment = s_mid · dkappa_p
-            # Since s_tot = k_bend (kappa - kappa_p), kappa_p = kappa - k_bend^{-1} s_tot
-            # Exact incremental hysteretic dissipation for kinematic bilinear element:
-            s_h_mid = 0.5 * (s_h + s_h_new)
-            # Only the plastic slip portion of dkappa dissipates energy:
-            # ds_h = (1-a) k_bend (dkappa - dkappa_p_eff) => dkappa_p_eff = dkappa - k_bend^{-1} ds_h / (1-a)
-            # Simpler exact equivalent: E_S_hyst_stored = 0.5 * s_h^T ((1-a)k_bend)^{-1} s_h, so
-            # dE_H = sum (s_h_mid · dkappa) - d(E_S_hyst_stored) >= 0 identically!
-            # Wait: let's compute exact elastic + hysteretic energy cleanly:
-            # Total member work dW_m = 0.5 * (s_tot + s_tot_next) · dkappa
+            (
+                s_tot_new,
+                kp_new,
+                kp_cum_new,
+                d_eh_mem,
+                m_cap_used,
+            ) = _coupled_member_return_mapping(
+                s_tot,
+                kappa_p,
+                kappa_p_cum,
+                dkappa,
+                k_bend,
+                my_m,
+                theta_y_m,
+                theta_u_m,
+                alpha_m,
+                r_res_val,
+            )
             s_el_next = np.einsum("mij,bmj->bmi", k_bend, kappa_next)
-            s_tot_next = alpha_m[None, :, None] * s_el_next + s_h_new
-            kappa_e_curr = np.einsum("mij,bmj->bmi", k_inv, s_tot)
-            kappa_e_next = np.einsum("mij,bmj->bmi", k_inv, s_tot_next)
-            dkappa_p = (kappa_next - kappa_e_next) - (kappa - kappa_e_curr)
-            d_eh_step = np.sum(0.5 * (s_tot + s_tot_next) * dkappa_p, axis=(1, 2))
-            d_eh_step = np.maximum(d_eh_step, 0.0)
+            s_h_new = s_tot_new - alpha_pos[None, :, None] * s_el_next
 
-            # Global work increments
+            d_eh_step = np.sum(d_eh_mem, axis=1)
             d_ei_step = -np.sum((M_diag[None, :] * ag_s[:, None]) * du_step, axis=1)
             d_ed_step = np.sum((v_mid @ C.T) * du_step, axis=1)
 
-            e_i = np.where(active, e_i + d_ei_step, e_i)
-            e_d = np.where(active, e_d + np.maximum(d_ed_step, 0.0), e_d)
-            e_h = np.where(active, e_h + d_eh_step, e_h)
+            e_i = np.where(active_pre, e_i + d_ei_step, e_i)
+            e_d = np.where(active_pre, e_d + np.maximum(d_ed_step, 0.0), e_d)
+            e_h = np.where(active_pre, e_h + d_eh_step, e_h)
 
-            s_h = np.where(active[:, None, None], s_h_new, s_h)
-            kappa_p = np.where(active[:, None, None], kappa_next - kappa_e_next, kappa_p)
-            kappa_prev = np.where(active[:, None, None], kappa_next, kappa_prev)
-            u_prev = np.where(active[:, None], u, u_prev)
-            u = np.where(active[:, None], u_next, u)
+            s_tot = np.where(active_pre[:, None, None], s_tot_new, s_tot)
+            s_h = np.where(active_pre[:, None, None], s_h_new, s_h)
+            kappa = np.where(active_pre[:, None, None], kappa_next, kappa)
+            kappa_p = np.where(active_pre[:, None, None], kp_new, kappa_p)
+            kappa_p_cum = np.where(active_pre[:, None, None], kp_cum_new, kappa_p_cum)
+            u_prev = np.where(active_pre[:, None], u, u_prev)
+            u = np.where(active_pre[:, None], u_commit, u)
+
+            # Dynamic post-yield / P-Delta sidesway instability runaway check (on committed state)
+            drifts_comm = np.empty_like(u)
+            drifts_comm[:, 0] = u[:, 0]
+            if N > 1:
+                drifts_comm[:, 1:] = u[:, 1:] - u[:, :-1]
+            v_drift = (drifts_comm - drifts_curr) / dt_s
+            idr_comm = np.abs(drifts_comm) / h_story[None, :]
+
+            f_s_comm = np.einsum("mir,bmi->br", B_mem, s_tot)
+            if has_axial:
+                f_s_comm = f_s_comm + u @ graph.K_axial_L.T
+            f_pdelta_comm = u @ K_G.T
+            # Story restoring shear V_s = sum_{k>=s} f_{s,k} vs P-Delta demand V_{G,s} = sum_{k>=s} (K_G u)_k
+            v_story = np.cumsum(f_s_comm[:, ::-1], axis=1)[:, ::-1]
+            vg_story = np.cumsum(f_pdelta_comm[:, ::-1], axis=1)[:, ::-1]
+            v_net_story = v_story - vg_story
+
+            runaway_now = np.zeros(B, dtype=bool)
+            for s in range(N):
+                mask_s = col_story_masks[s]
+                if not np.any(mask_s):
+                    continue
+                # Check if columns in story s have softened past capping / near residual plateau
+                col_cap_ratio = m_cap_used[:, mask_s, :] / np.maximum(my_m[None, mask_s, None], 1e-6)
+                story_softened = np.any(alpha_m[mask_s] < 0.0) & (np.mean(col_cap_ratio, axis=(1, 2)) <= 0.50)
+                mech_zero = np.all(col_cap_ratio <= max(r_res_val, 0.05) + 1e-6, axis=(1, 2))
+                outward_vel = (drifts_comm[:, s] * v_drift[:, s]) > 0.0
+                past_thresh = idr_comm[:, s] >= idr_runaway_thresh[s]
+                pdelta_overturn = (drifts_comm[:, s] * v_net_story[:, s]) <= 0.0
+                runaway_now |= active_pre & past_thresh & outward_vel & (
+                    (story_softened & pdelta_overturn) | (np.any(alpha_m[mask_s] < 0.0) & mech_zero)
+                )
+
+            runaway_streak = np.where(runaway_now, runaway_streak + 1, 0)
+            sidesway_coll = active_pre & (runaway_streak >= 2)
+
+            newly_dead = active_pre & (bad_num | cap_hit | sidesway_coll)
+            collapse_by_cap = collapse_by_cap | (cap_hit & ~bad_num)
+            dead = dead | newly_dead
+            just_collapsed_step = just_collapsed_step | newly_dead
 
         # Record outputs at sample time t_idx
-        v_rec = (u - u_prev) / dt_s
-        kappa_rec = np.einsum("mir,br->bmi", B_mem, u)
-        s_el_rec = np.einsum("mij,bmj->bmi", k_bend, kappa_rec)
-        s_tot_rec = alpha_m[None, :, None] * s_el_rec + s_h
-        f_s_rec = np.einsum("mir,bmi->br", B_mem, s_tot_rec) - u @ K_G.T
-        acc_tot_rec = -(f_s_rec + v_rec @ C.T) / M_diag[None, :]
+        v_rec = np.where((dead & ~just_collapsed_step)[:, None], 0.0, (u - u_prev) / dt_s)
+        f_s_rec = np.einsum("mir,bmi->br", B_mem, s_tot)
+        if has_axial:
+            f_s_rec = f_s_rec + u @ graph.K_axial_L.T
+        f_net_rec = f_s_rec - u @ K_G.T
+        acc_tot_rec = np.where(
+            (dead & ~just_collapsed_step)[:, None],
+            0.0,
+            -(f_net_rec + v_rec @ C.T) / M_diag[None, :],
+        )
 
-        # Instantaneous kinetic, elastic strain, and gravity energies
+        # Instantaneous kinetic, elastic (+ kinematic backstress) strain, and gravity energies
         e_k_rec = 0.5 * np.sum(M_diag[None, :] * (v_rec ** 2), axis=1)
-        kappa_e_rec = np.einsum("mij,bmj->bmi", k_inv, s_tot_rec)
-        e_s_rec = 0.5 * np.sum(s_tot_rec * kappa_e_rec, axis=(1, 2))
+        kappa_e_rec = np.einsum("mij,bmj->bmi", k_inv, s_tot)
+        e_s_el = 0.5 * np.sum(s_tot * kappa_e_rec, axis=(1, 2))
+        if np.any(kin_fac > 0.0):
+            q_kin_rec = kin_fac[None, :, None] * np.einsum("mij,bmj->bmi", k_bend, kappa_p)
+            e_s_rec = e_s_el + 0.5 * np.sum(q_kin_rec * kappa_p, axis=(1, 2))
+        else:
+            e_s_rec = e_s_el
         e_g_rec = -0.5 * np.sum((u @ K_G.T) * u, axis=1)
 
         u_hist[:, t_idx, :] = u
@@ -1072,18 +1512,29 @@ def frame_nltha_reference(
     roof_disp_max = np.max(np.abs(u_hist[:, :, -1]), axis=1) # (B,)
     mu_d = roof_disp_max / max(graph.u_y_m, 1e-6)
     pfa_g = np.max(np.abs(acc_tot_hist), axis=(1, 2)) / G_ACCEL
-    # Base shear V_b = sum_s (M_s * acc_tot_s)
     vb_hist = np.abs(np.sum(M_diag[None, None, :] * acc_tot_hist, axis=2))
     base_shear_ratio = np.max(vb_hist, axis=1) / max(graph.m_tot_kg * G_ACCEL, 1e-6)
 
-    # Exact end-of-shaking equilibrium residual drift: K_L u_res = sum B_m^T k_m kappa_p_end
+    # End-of-shaking residual drift: consistent with max_idr and collapse mode
     rhs_res = np.einsum("mir,mij,bmj->br", B_mem, k_bend, kappa_p)
     u_res = np.linalg.solve(K_L - K_G + 1e-6 * np.eye(N), rhs_res.T).T
     drifts_res = np.empty_like(u_res)
     drifts_res[:, 0] = u_res[:, 0]
     if N > 1:
         drifts_res[:, 1:] = u_res[:, 1:] - u_res[:, :-1]
-    residual_idr = np.where(dead, idr_collapse_cap, np.max(np.abs(drifts_res) / h_story[None, :], axis=1))
+    res_noncoll = np.minimum(max_idr, np.max(np.abs(drifts_res) / h_story[None, :], axis=1))
+
+    drifts_end = np.empty_like(u)
+    drifts_end[:, 0] = u[:, 0]
+    if N > 1:
+        drifts_end[:, 1:] = u[:, 1:] - u[:, :-1]
+    end_idr = np.minimum(max_idr, np.max(np.abs(drifts_end) / h_story[None, :], axis=1))
+
+    residual_idr = np.where(
+        dead,
+        np.where(collapse_by_cap, np.minimum(idr_collapse_cap, max_idr), end_idr),
+        res_noncoll,
+    )
 
     e_scale = graph.energy_scale()
     out = {

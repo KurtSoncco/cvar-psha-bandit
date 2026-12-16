@@ -551,13 +551,14 @@ def mdof_3story_response(
             max_story_drift = np.where(dead[:, None], max_story_drift, np.maximum(max_story_drift, np.abs(drift_next)))
             max_story_mu = np.maximum(max_story_mu, story_mu)
             dead |= newly_dead
-            max_story_mu = np.where(dead, mu_coll * 1.001, max_story_mu)
+            max_story_mu = np.where(dead, np.maximum(30.03, mu_coll * 1.001), max_story_mu)
 
     # Exact post-ring-down static unloading equilibrium drift: f_s = alpha_eff*k0*d_res + fh_unloaded = 0 -> elastic unload fh/k0
     eq_drift = last_drift - (alpha_eff * k0[None, :] * last_drift + fh) / k0[None, :]
     story_idr = max_story_drift / h_story
     max_idr = np.max(story_idr, axis=1)
-    residual_idr = np.where(dead, 0.08, np.minimum(0.08, np.max(np.abs(eq_drift), axis=1) / h_story))
+    res_unloaded = np.minimum(max_idr, np.minimum(0.08, np.max(np.abs(eq_drift), axis=1) / h_story))
+    residual_idr = np.where(dead, np.minimum(0.08, max_idr), res_unloaded)
     return {
         "mu_d": max_story_mu,
         "collapsed": dead,
@@ -700,7 +701,7 @@ def _mdof_3story_batch_varying(
             last_drift = np.where((dead | newly_dead)[:, None], last_drift, drift_next)
             max_story_mu = np.maximum(max_story_mu, story_mu)
             dead |= newly_dead
-            max_story_mu = np.where(dead, mu_coll * 1.001, max_story_mu)
+            max_story_mu = np.where(dead, np.maximum(30.03, mu_coll * 1.001), max_story_mu)
 
     if return_aux_edps:
         eq_drift = last_drift - (alp_col * k0 * last_drift + fh) / k0
@@ -1459,6 +1460,9 @@ class MultiFidelityL3:
             return out_cat
 
         g_active = frame_graph if frame_graph is not None else self.default_frame_graph
+        if fidelity in (2, 3) and g_active is not None:
+            from cvar_psha.eq_jepa.seisgno import adapt_frame_graph_for_state
+            g_active = adapt_frame_graph_for_state(g_active, theta_a)
         t1_synth = float(g_active.T1_s) if (fidelity in (2, 3) and g_active is not None) else t1_eff
         accel, dt = l2_gen.synthesize_waveforms(
             sa_g, T1=t1_synth, z_gm=z_gm, mag=mag, r_hyp_km=r_hyp_km, z_dur=z_dur

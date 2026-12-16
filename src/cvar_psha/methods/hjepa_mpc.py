@@ -488,6 +488,66 @@ class HazardScenarioCache:
         )
 
 
+def _select_hard_constrained_candidate(
+    candidates: dict[str, dict],
+    cap: float,
+    cost_key: str = "objective",
+    budget_cap: float | None = None,
+) -> tuple[str, int, dict, bool, float]:
+    """Deterministic feasibility-first hard-constrained candidate selector (R4b).
+
+    Filters ``candidates`` to budget-admissible actions when ``budget_cap`` is provided,
+    partitions admissible actions into feasible ``F = {a : cvar_alpha(a) <= cap + 1e-12}``,
+    selects ``argmin_{a in F} cand[cost_key]`` when ``F`` is non-empty (tie-breaking by
+    lower ``cvar_alpha``, then candidate order), and falls back to ``argmin_a cvar_alpha(a)``
+    with ``cap_feasible=False`` only when ``F`` is empty.
+
+    Returns ``(selected_action, selected_action_id, selected_candidate, cap_feasible, cap_violation)``.
+    """
+    if not candidates:
+        raise ValueError("candidates must be non-empty")
+
+    items = list(candidates.items())
+    if budget_cap is not None:
+        b_cap = float(budget_cap)
+        admissible = [
+            (name, cand)
+            for name, cand in items
+            if float(cand.get("expected_direct_cost", cand.get("direct_cost", 0.0))) <= b_cap + 1e-9
+        ]
+        if not admissible:
+            admissible = [(name, cand) for name, cand in items if name == "noop"] or items
+    else:
+        admissible = items
+
+    def _cost_val(cand: dict) -> float:
+        return float(cand.get(cost_key, cand.get("expected_total_cost", cand.get("objective", 0.0))))
+
+    cap_f = float(cap)
+    feasible = [
+        (idx, name, cand)
+        for idx, (name, cand) in enumerate(admissible)
+        if float(cand["cvar_alpha"]) <= cap_f + 1e-12
+    ]
+
+    if feasible:
+        _, best_name, best_cand = min(
+            feasible,
+            key=lambda item: (_cost_val(item[2]), float(item[2]["cvar_alpha"]), item[0]),
+        )
+        best_cvar = float(best_cand["cvar_alpha"])
+        best_aid = int(ACTION_NAME_TO_ID[best_name]) if best_name in ACTION_NAME_TO_ID else -1
+        return best_name, best_aid, best_cand, True, float(max(0.0, best_cvar - cap_f))
+
+    _, best_name, best_cand = min(
+        ((idx, name, cand) for idx, (name, cand) in enumerate(admissible)),
+        key=lambda item: (float(item[2]["cvar_alpha"]), _cost_val(item[2]), item[0]),
+    )
+    best_cvar = float(best_cand["cvar_alpha"])
+    best_aid = int(ACTION_NAME_TO_ID[best_name]) if best_name in ACTION_NAME_TO_ID else -1
+    return best_name, best_aid, best_cand, False, float(max(0.0, best_cvar - cap_f))
+
+
 def _solve_exact_mckp_dp(
     site_gains: list[list[tuple[int, float, float, float]]],
     max_budget: float,
@@ -530,7 +590,7 @@ def _solve_exact_mckp_dp(
         rem_b = max(0, rem_b - max(0, int(math.ceil(c_opt / unit - 1e-9))))
 
     delta_u = min(B_units, max(2, int(round(0.002 / unit))))
-    if B_units >= delta_u:
+    if delta_u > 0 and B_units >= delta_u:
         lam_dual = float(max(0.0, (dp[n_s, B_units] - dp[n_s, B_units - delta_u]) / (delta_u * unit)))
     else:
         lam_dual = 0.0
@@ -715,6 +775,17 @@ class TwoTimescaleHJEPAMPC:
         risk["cvar_jensen_gap"] = float(cvar_pooled - risk["cvar_alpha"])
         return risk
 
+    @staticmethod
+    def _select_hard_constrained_candidate(
+        candidates: dict[str, dict],
+        cap: float,
+        cost_key: str = "objective",
+        budget_cap: float | None = None,
+    ) -> tuple[str, int, dict, bool, float]:
+        return _select_hard_constrained_candidate(
+            candidates, cap, cost_key=cost_key, budget_cap=budget_cap
+        )
+
     def _penalized_objective(self, expected_total_cost: float, cvar_val: float, cvar_cap: float) -> float:
         violation = max(0.0, cvar_val - cvar_cap)
         return expected_total_cost + self.cfg.dual_penalty_lambda * (violation + 2.0 * violation ** 2)
@@ -730,29 +801,37 @@ class TwoTimescaleHJEPAMPC:
             ACTION_NAME_TO_ID["minor_repair"],
             ACTION_NAME_TO_ID["seismic_retrofit"],
         ]
-        evals = {}
-        best_a = candidates[0]
-        best_obj = float("inf")
+        evals: dict[str, dict] = {}
         for a in candidates:
             r = self.evaluate_belief_risk(belief, a, annual_hazard_cache)
             # Amortize capital action direct cost over 4-quarter annual planning horizon
             amortized_cost = 0.25 * r["direct_cost"] + r["mean_loss"]
-            obj = self._penalized_objective(amortized_cost, r["cvar_alpha"], self.cfg.macro_cvar_cap)
-            r["objective"] = obj
+            r["amortized_cost"] = amortized_cost
+            r["objective"] = self._penalized_objective(amortized_cost, r["cvar_alpha"], self.cfg.macro_cvar_cap)
             evals[ACTIONS[a].name] = r
-            if obj < best_obj:
-                best_obj = obj
-                best_a = a
+
+        best_name, best_a, _, cap_feasible, cap_violation = _select_hard_constrained_candidate(
+            evals, self.cfg.macro_cvar_cap, cost_key="objective"
+        )
 
         # Top-down H-JEPA subgoal: tighten 7-day operational cap if residual annual CVaR is elevated
-        post_cvar = evals[ACTIONS[best_a].name]["cvar_alpha"]
+        post_cvar = evals[best_name]["cvar_alpha"]
+        upper_cap = min(self.cfg.meso_cvar_cap, max(0.03, self.cfg.macro_cvar_cap))
+        lower_cap = min(0.03, upper_cap)
         subgoal_meso_cap = float(
-            np.clip(self.cfg.meso_cvar_cap * (1.0 - 0.35 * (post_cvar / max(self.cfg.macro_cvar_cap, 1e-4))), 0.05, 0.18)
+            np.clip(
+                self.cfg.meso_cvar_cap * (1.0 - 0.35 * (post_cvar / max(self.cfg.macro_cvar_cap, 1e-4))),
+                lower_cap,
+                upper_cap,
+            )
         )
         return {
             "recommended_macro_action_id": best_a,
-            "recommended_macro_action": ACTIONS[best_a].name,
+            "recommended_macro_action": best_name,
             "subgoal_meso_cvar_cap": subgoal_meso_cap,
+            "cvar_cap": float(self.cfg.macro_cvar_cap),
+            "cap_feasible": cap_feasible,
+            "cap_violation": cap_violation,
             "evaluations": evals,
         }
 
@@ -818,7 +897,7 @@ class TwoTimescaleHJEPAMPC:
         else:
             follow_actions = all_follow
 
-        prior_objs = {}
+        prior_cands: dict[str, dict] = {}
         for a in follow_actions:
             eff_a = (
                 ACTION_NAME_TO_ID["noop"]
@@ -829,9 +908,12 @@ class TwoTimescaleHJEPAMPC:
             if eff_a != a:
                 r["direct_cost"] = ACTIONS[a].direct_cost
                 r["expected_total_cost"] = ACTIONS[a].direct_cost + r["mean_loss"]
-            prior_objs[a] = self._penalized_objective(r["expected_total_cost"], r["cvar_alpha"], cvar_cap)
-        best_prior_obj = min(prior_objs.values())
-        best_prior_a = min(prior_objs, key=prior_objs.get)
+            r["objective"] = self._penalized_objective(r["expected_total_cost"], r["cvar_alpha"], cvar_cap)
+            prior_cands[ACTIONS[a].name] = r
+        _, best_prior_a, prior_best_cand, _, _ = _select_hard_constrained_candidate(
+            prior_cands, cvar_cap, cost_key="objective"
+        )
+        best_prior_obj = float(prior_best_cand["objective"])
 
         obs_sigma = ACTIONS[inspect_action_id].obs_sigma
         assert obs_sigma is not None
@@ -840,6 +922,7 @@ class TwoTimescaleHJEPAMPC:
         exp_post_obj = 0.0
         exp_post_cvar = 0.0
         exp_followup_cost = 0.0
+        exp_followup_total_cost = 0.0
         switch_prob = 0.0
         prior_node_objs = {a: 0.0 for a in follow_actions}
 
@@ -848,9 +931,7 @@ class TwoTimescaleHJEPAMPC:
                 continue
             b_post = belief.copy()
             b_post.assimilate_inspection(float(o_val), obs_sigma)
-            node_best_obj = float("inf")
-            node_best_cvar = 1.0
-            node_best_a = best_prior_a
+            node_cands: dict[str, dict] = {}
             for a in follow_actions:
                 eff_a = (
                     ACTION_NAME_TO_ID["noop"]
@@ -862,18 +943,26 @@ class TwoTimescaleHJEPAMPC:
                     r_post["direct_cost"] = ACTIONS[a].direct_cost
                     r_post["expected_total_cost"] = ACTIONS[a].direct_cost + r_post["mean_loss"]
                 obj_post = self._penalized_objective(r_post["expected_total_cost"], r_post["cvar_alpha"], cvar_cap)
+                r_post["objective"] = obj_post
+                node_cands[ACTIONS[a].name] = r_post
                 prior_node_objs[a] += float(w_node) * obj_post
-                if obj_post < node_best_obj:
-                    node_best_obj = obj_post
-                    node_best_cvar = r_post["cvar_alpha"]
-                    node_best_a = a
-            exp_post_obj += float(w_node) * node_best_obj
-            exp_post_cvar += float(w_node) * node_best_cvar
+            _, node_best_a, node_best_cand, _, _ = _select_hard_constrained_candidate(
+                node_cands, cvar_cap, cost_key="objective"
+            )
+            exp_post_obj += float(w_node) * float(node_best_cand["objective"])
+            exp_post_cvar += float(w_node) * float(node_best_cand["cvar_alpha"])
             exp_followup_cost += float(w_node) * ACTIONS[node_best_a].direct_cost
+            exp_followup_total_cost += float(w_node) * float(node_best_cand["expected_total_cost"])
             if node_best_a != best_prior_a:
                 switch_prob += float(w_node)
 
-        matched_prior_best = min(prior_node_objs.values())
+        prior_feasible_follow = [
+            a for a in follow_actions if prior_cands[ACTIONS[a].name]["cvar_alpha"] <= cvar_cap + 1e-12
+        ]
+        if prior_feasible_follow:
+            matched_prior_best = min(prior_node_objs[a] for a in prior_feasible_follow)
+        else:
+            matched_prior_best = prior_node_objs[best_prior_a]
         gross_voi = float(max(0.0, matched_prior_best - exp_post_obj))
         signed_gross_voi = float(best_prior_obj - exp_post_obj)
         net_voi = float(gross_voi - insp_cost)
@@ -889,7 +978,11 @@ class TwoTimescaleHJEPAMPC:
             "expected_objective_with_inspection": total_with_insp,
             "expected_post_cvar": float(exp_post_cvar),
             "expected_followup_cost": float(exp_followup_cost),
+            "expected_followup_total_cost": float(exp_followup_total_cost),
+            "expected_total_cost": float(insp_cost + exp_followup_total_cost),
             "expected_direct_cost": float(insp_cost + exp_followup_cost),
+            "cap_feasible": bool(exp_post_cvar <= cvar_cap + 1e-12),
+            "cap_violation": float(max(0.0, exp_post_cvar - cvar_cap)),
             "decision_switch_prob": float(switch_prob),
             "prior_best_action": ACTIONS[best_prior_a].name,
         }
@@ -912,9 +1005,6 @@ class TwoTimescaleHJEPAMPC:
             ACTION_NAME_TO_ID["seismic_retrofit"],
         ]
         table: dict[str, dict] = {}
-        best_name = "noop"
-        best_action_id = 0
-        best_obj = float("inf")
 
         for a in direct_candidates:
             eff_a = (
@@ -927,13 +1017,8 @@ class TwoTimescaleHJEPAMPC:
                 r["direct_cost"] = ACTIONS[a].direct_cost
                 r["expected_total_cost"] = ACTIONS[a].direct_cost + r["mean_loss"]
             r["expected_direct_cost"] = r["direct_cost"]
-            obj = self._penalized_objective(r["expected_total_cost"], r["cvar_alpha"], cap)
-            r["objective"] = obj
+            r["objective"] = self._penalized_objective(r["expected_total_cost"], r["cvar_alpha"], cap)
             table[ACTIONS[a].name] = r
-            if (max_total_cost is None or r["direct_cost"] <= float(max_total_cost) + 1e-9) and obj < best_obj:
-                best_obj = obj
-                best_name = ACTIONS[a].name
-                best_action_id = a
 
         # Evaluate epistemic physical actions (two-stage inspect -> act)
         for insp_id in (ACTION_NAME_TO_ID["inspect_visual"], ACTION_NAME_TO_ID["inspect_shm_ndt"]):
@@ -950,6 +1035,8 @@ class TwoTimescaleHJEPAMPC:
             table[name] = {
                 "direct_cost": ACTIONS[insp_id].direct_cost,
                 "expected_followup_cost": voi_res["expected_followup_cost"],
+                "expected_followup_total_cost": voi_res["expected_followup_total_cost"],
+                "expected_total_cost": voi_res["expected_total_cost"],
                 "expected_direct_cost": voi_res["expected_direct_cost"],
                 "cvar_alpha": voi_res["expected_post_cvar"],
                 "objective": voi_res["expected_objective_with_inspection"],
@@ -959,18 +1046,19 @@ class TwoTimescaleHJEPAMPC:
                 "net_voi": voi_res["net_voi"],
                 "decision_switch_prob": voi_res["decision_switch_prob"],
             }
-            if (
-                max_total_cost is None or voi_res["expected_direct_cost"] <= float(max_total_cost) + 1e-9
-            ) and voi_res["expected_objective_with_inspection"] < best_obj:
-                best_obj = voi_res["expected_objective_with_inspection"]
-                best_name = name
-                best_action_id = insp_id
+
+        best_name, best_action_id, best_cand, cap_feasible, cap_violation = _select_hard_constrained_candidate(
+            table, cap, cost_key="objective", budget_cap=max_total_cost
+        )
+        best_obj = float(best_cand["objective"])
 
         return {
             "selected_action_id": best_action_id,
             "selected_action": best_name,
             "selected_objective": best_obj,
             "cvar_cap": cap,
+            "cap_feasible": cap_feasible,
+            "cap_violation": cap_violation,
             "candidates": table,
         }
 
@@ -1209,7 +1297,7 @@ class TwoTimescaleHJEPAMPC:
             for c_act in trans_classes:
                 cont_by_class[c_act] = 0.0
 
-        best_val = float("inf")
+        step_cands: dict[str, dict] = {}
         for a in follow_actions:
             eff_a = (
                 ACTION_NAME_TO_ID["noop"]
@@ -1231,9 +1319,14 @@ class TwoTimescaleHJEPAMPC:
                 self._penalized_objective(r["expected_total_cost"], cvar_step, cap)
                 + cont_by_class[_transition_class(a)]
             )
-            if j_step < best_val:
-                best_val = j_step
-        return best_val
+            step_cands[ACTIONS[a].name] = {
+                "cvar_alpha": float(cvar_step),
+                "objective": float(j_step),
+                "direct_cost": float(r["direct_cost"]),
+                "expected_total_cost": float(r["expected_total_cost"]),
+            }
+        _, _, step_cand, _, _ = _select_hard_constrained_candidate(step_cands, cap, cost_key="objective")
+        return float(step_cand["objective"])
 
     def plan_meso_rollout(
         self,
@@ -1276,9 +1369,6 @@ class TwoTimescaleHJEPAMPC:
                 res_1["rollout_horizon"] = 1
                 return res_1
             table_1: dict[str, dict] = {}
-            best_name_1 = "noop"
-            best_id_1 = 0
-            best_obj_1 = float("inf")
             for a in direct_candidates:
                 eff_a = (
                     ACTION_NAME_TO_ID["noop"]
@@ -1290,18 +1380,18 @@ class TwoTimescaleHJEPAMPC:
                     r["direct_cost"] = ACTIONS[a].direct_cost
                     r["expected_total_cost"] = ACTIONS[a].direct_cost + r["mean_loss"]
                 r["expected_direct_cost"] = r["direct_cost"]
-                obj = self._penalized_objective(r["expected_total_cost"], r["cvar_alpha"], cap)
-                r["objective"] = obj
+                r["objective"] = self._penalized_objective(r["expected_total_cost"], r["cvar_alpha"], cap)
                 table_1[ACTIONS[a].name] = r
-                if (max_total_cost is None or r["direct_cost"] <= float(max_total_cost) + 1e-9) and obj < best_obj_1:
-                    best_obj_1 = obj
-                    best_name_1 = ACTIONS[a].name
-                    best_id_1 = a
+            best_name_1, best_id_1, best_cand_1, cap_feas_1, cap_viol_1 = _select_hard_constrained_candidate(
+                table_1, cap, cost_key="objective", budget_cap=max_total_cost
+            )
             return {
                 "selected_action_id": best_id_1,
                 "selected_action": best_name_1,
-                "selected_objective": best_obj_1,
+                "selected_objective": float(best_cand_1["objective"]),
                 "cvar_cap": cap,
+                "cap_feasible": cap_feas_1,
+                "cap_violation": cap_viol_1,
                 "rollout_horizon": 1,
                 "candidates": table_1,
             }
@@ -1319,10 +1409,6 @@ class TwoTimescaleHJEPAMPC:
             )
 
         table: dict[str, dict] = {}
-        best_name = "noop"
-        best_action_id = 0
-        best_obj = float("inf")
-
         for a in direct_candidates:
             eff_a = (
                 ACTION_NAME_TO_ID["noop"]
@@ -1341,23 +1427,22 @@ class TwoTimescaleHJEPAMPC:
             r0["continuation_value"] = cont
             r0["objective"] = total_obj
             table[ACTIONS[a].name] = r0
-            if (max_total_cost is None or r0["direct_cost"] <= float(max_total_cost) + 1e-9) and total_obj < best_obj:
-                best_obj = total_obj
-                best_name = ACTIONS[a].name
-                best_action_id = a
 
+        best_prior_name, best_prior_a, best_prior_cand, dir_feas, dir_viol = _select_hard_constrained_candidate(
+            table, cap, cost_key="objective", budget_cap=max_total_cost
+        )
+        best_prior_obj = float(best_prior_cand["objective"])
         if not include_inspections:
             return {
-                "selected_action_id": best_action_id,
-                "selected_action": best_name,
-                "selected_objective": best_obj,
+                "selected_action_id": best_prior_a,
+                "selected_action": best_prior_name,
+                "selected_objective": best_prior_obj,
                 "cvar_cap": cap,
+                "cap_feasible": dir_feas,
+                "cap_violation": dir_viol,
                 "rollout_horizon": h_steps,
                 "candidates": table,
             }
-
-        best_prior_a = best_action_id
-        best_prior_obj = best_obj
 
         # Precompute 5-point posterior-damage continuation table across all 3 transition classes (including delayed retrofit!)
         mu_d, sd_d = belief.damage_mean_and_std()
@@ -1400,6 +1485,7 @@ class TwoTimescaleHJEPAMPC:
             exp_post_obj = 0.0
             exp_post_cvar = 0.0
             exp_followup_cost = 0.0
+            exp_followup_total_cost = 0.0
             switch_prob = 0.0
             prior_node_objs = {a: 0.0 for a in follow_cands}
             for o_val, w_node in zip(obs_nodes, gh_w):
@@ -1408,9 +1494,7 @@ class TwoTimescaleHJEPAMPC:
                 b_post = belief.copy()
                 b_post.assimilate_inspection(float(o_val), obs_sigma)
                 mu_post, _ = b_post.damage_mean_and_std()
-                node_best_obj = float("inf")
-                node_best_cvar = 1.0
-                node_best_a = best_prior_a
+                node_cands: dict[str, dict] = {}
                 for a in follow_cands:
                     eff_a = (
                         ACTION_NAME_TO_ID["noop"]
@@ -1425,18 +1509,28 @@ class TwoTimescaleHJEPAMPC:
                     c_cls = _transition_class(a)
                     cont_p = float(np.interp(mu_post, d_grid, v1_grid[c_cls]))
                     j_tot = j_p0 + cont_p
+                    r_p["objective"] = j_tot
+                    node_cands[ACTIONS[a].name] = r_p
                     prior_node_objs[a] += float(w_node) * j_tot
-                    if j_tot < node_best_obj:
-                        node_best_obj = j_tot
-                        node_best_cvar = r_p["cvar_alpha"]
-                        node_best_a = a
-                exp_post_obj += float(w_node) * node_best_obj
-                exp_post_cvar += float(w_node) * node_best_cvar
+                _, node_best_a, node_best_cand, _, _ = _select_hard_constrained_candidate(
+                    node_cands, cap, cost_key="objective"
+                )
+                exp_post_obj += float(w_node) * float(node_best_cand["objective"])
+                exp_post_cvar += float(w_node) * float(node_best_cand["cvar_alpha"])
                 exp_followup_cost += float(w_node) * ACTIONS[node_best_a].direct_cost
+                exp_followup_total_cost += float(w_node) * float(node_best_cand["expected_total_cost"])
                 if node_best_a != best_prior_a:
                     switch_prob += float(w_node)
 
-            matched_prior_best = min(prior_node_objs.values())
+            prior_feasible_follow = [
+                a for a in follow_cands if table[ACTIONS[a].name]["cvar_alpha"] <= cap + 1e-12
+            ]
+            if prior_feasible_follow:
+                matched_prior_best = min(prior_node_objs[a] for a in prior_feasible_follow)
+            elif best_prior_a in prior_node_objs:
+                matched_prior_best = prior_node_objs[best_prior_a]
+            else:
+                matched_prior_best = min(prior_node_objs.values())
             gross_voi_matched = float(max(0.0, matched_prior_best - exp_post_obj))
             signed_gross_voi = float(best_prior_obj - exp_post_obj)
             net_voi = float(gross_voi_matched - insp_cost)
@@ -1446,6 +1540,8 @@ class TwoTimescaleHJEPAMPC:
             table[name] = {
                 "direct_cost": insp_cost,
                 "expected_followup_cost": float(exp_followup_cost),
+                "expected_followup_total_cost": float(exp_followup_total_cost),
+                "expected_total_cost": float(insp_cost + exp_followup_total_cost),
                 "expected_direct_cost": exp_dir_cost,
                 "cvar_alpha": float(exp_post_cvar),
                 "objective": float(total_with_insp),
@@ -1455,16 +1551,17 @@ class TwoTimescaleHJEPAMPC:
                 "net_voi": float(net_voi),
                 "decision_switch_prob": float(switch_prob),
             }
-            if (max_total_cost is None or exp_dir_cost <= float(max_total_cost) + 1e-9) and total_with_insp < best_obj:
-                best_obj = float(total_with_insp)
-                best_name = name
-                best_action_id = insp_id
 
+        best_name, best_action_id, best_cand, cap_feasible, cap_violation = _select_hard_constrained_candidate(
+            table, cap, cost_key="objective", budget_cap=max_total_cost
+        )
         return {
             "selected_action_id": best_action_id,
             "selected_action": best_name,
-            "selected_objective": best_obj,
+            "selected_objective": float(best_cand["objective"]),
             "cvar_cap": cap,
+            "cap_feasible": cap_feasible,
+            "cap_violation": cap_violation,
             "rollout_horizon": h_steps,
             "candidates": table,
         }
@@ -1528,6 +1625,7 @@ class TwoTimescaleHJEPAMPC:
            when ``joint_portfolio_cvar_cap`` is active, runs Rockafellar-Uryasev tail-subgradient
            MCKP iterations to tighten joint portfolio tail risk without violating ``max_emergency_budget``.
         """
+        _M_FEAS = 1e4
         n_s = len(sites)
         site_plans = []
         for idx, (site, bel) in enumerate(zip(sites, site_beliefs)):
@@ -1572,6 +1670,7 @@ class TwoTimescaleHJEPAMPC:
             noop_cap_pen = 45.0 * max(0.0, noop_cvar - cvar_cap_per_site)
             noop_obj = (plan["candidates"]["noop"]["objective"] + noop_cap_pen) * site.importance_weight
             gains: list[tuple[int, float, float, float]] = []
+            dp_gains: list[tuple[int, float, float, float]] = []
             for act_id, spec in ACTIONS.items():
                 cand = plan["candidates"][spec.name]
                 eff_cost = float(cand.get("expected_direct_cost", spec.direct_cost))
@@ -1580,12 +1679,32 @@ class TwoTimescaleHJEPAMPC:
                 cand_cvar = float(cand["cvar_alpha"])
                 cand_cap_pen = 45.0 * max(0.0, cand_cvar - cvar_cap_per_site)
                 cand_obj = (cand["objective"] + cand_cap_pen) * site.importance_weight
-                gains.append((act_id, eff_cost, noop_obj - cand_obj, cand_cvar))
-            site_plans.append({"site": site.name, "gains": gains, "noop_cvar": noop_cvar, "noop_obj": noop_obj})
+                base_gain = float(noop_obj - cand_obj)
+                if cand_cvar <= cvar_cap_per_site + 1e-12:
+                    dp_gain = _M_FEAS + base_gain
+                else:
+                    dp_gain = base_gain - 500.0 * max(0.0, cand_cvar - cvar_cap_per_site)
+                gains.append((act_id, eff_cost, base_gain, cand_cvar))
+                dp_gains.append((act_id, eff_cost, dp_gain, cand_cvar))
+            site_plans.append(
+                {
+                    "site": site.name,
+                    "gains": gains,
+                    "dp_gains": dp_gains,
+                    "noop_cvar": noop_cvar,
+                    "noop_obj": noop_obj,
+                }
+            )
 
-        # Step 1: A36 Exact Multiple-Choice Knapsack Dynamic Programming
-        base_gains = [sp["gains"] for sp in site_plans]
-        chosen, lam_dual, total_gain = _solve_exact_mckp_dp(base_gains, max_emergency_budget, unit=1e-4)
+        # Step 1: A36 Exact Multiple-Choice Knapsack Dynamic Programming (strict two-tier lexicographic feasibility)
+        site_dp_gains = [sp["dp_gains"] for sp in site_plans]
+        chosen, lam_dual, _ = _solve_exact_mckp_dp(site_dp_gains, max_emergency_budget, unit=1e-4)
+        total_gain = float(
+            sum(
+                next(g for a, _, g, _ in site_plans[s_idx]["gains"] if a == chosen[s_idx])
+                for s_idx in range(n_s)
+            )
+        )
 
         # Step 2: D13 Common-shock spatially correlated portfolio tail-risk evaluation & RU-MCKP refinement
         corr_cvar_noop = float("nan")
@@ -1711,6 +1830,12 @@ class TwoTimescaleHJEPAMPC:
                 j_cap = float(joint_portfolio_cvar_cap)
                 mu_joint = 12.0
                 best_alloc = list(chosen)
+                best_feas_count = sum(
+                    1
+                    for s_idx in range(n_s)
+                    if next(cv for a, _, _, cv in site_plans[s_idx]["gains"] if a == best_alloc[s_idx])
+                    <= cvar_cap_per_site + 1e-12
+                )
                 best_joint_obj = -total_gain + mu_joint * max(0.0, corr_cvar_post - j_cap)
                 cur_alloc = list(chosen)
                 for _ in range(5):
@@ -1723,21 +1848,30 @@ class TwoTimescaleHJEPAMPC:
                         y_s0 = site_act_losses[s_idx][0]
                         t_0 = float(np.sum(iw_c_norm * tail_ind * y_s0)) / tail_mass
                         g_list: list[tuple[int, float, float, float]] = []
-                        for act_id, cost, g_base, cv_s in sp["gains"]:
+                        for act_id, cost, g_dp, cv_s in sp["dp_gains"]:
                             t_a = float(np.sum(iw_c_norm * tail_ind * site_act_losses[s_idx][act_id])) / tail_mass
                             joint_red = mu_joint * imp_w[s_idx] * (t_0 - t_a)
-                            g_list.append((act_id, cost, g_base + joint_red, cv_s))
+                            g_list.append((act_id, cost, g_dp + joint_red, cv_s))
                         aug_gains.append(g_list)
                     cand_alloc, cand_lam, _ = _solve_exact_mckp_dp(aug_gains, max_emergency_budget, unit=1e-4)
                     cand_base_gain = sum(
                         next(g for a, _, g, _ in site_plans[s_idx]["gains"] if a == cand_alloc[s_idx])
                         for s_idx in range(n_s)
                     )
+                    cand_feas_count = sum(
+                        1
+                        for s_idx in range(n_s)
+                        if next(cv for a, _, _, cv in site_plans[s_idx]["gains"] if a == cand_alloc[s_idx])
+                        <= cvar_cap_per_site + 1e-12
+                    )
                     cand_corr_cvar = compound_poisson_window_cvar(
                         _joint_port_loss(cand_alloc), iw_c, lam_c, alpha=self.cfg.alpha, r_disp=r_c
                     )["cvar_alpha"]
                     cand_joint_obj = -cand_base_gain + mu_joint * max(0.0, cand_corr_cvar - j_cap)
-                    if cand_joint_obj < best_joint_obj - 1e-9:
+                    if cand_feas_count > best_feas_count or (
+                        cand_feas_count == best_feas_count and cand_joint_obj < best_joint_obj - 1e-9
+                    ):
+                        best_feas_count = cand_feas_count
                         best_joint_obj = cand_joint_obj
                         best_alloc = list(cand_alloc)
                         corr_cvar_post = cand_corr_cvar
@@ -1767,6 +1901,8 @@ class TwoTimescaleHJEPAMPC:
                     "direct_cost": ACTIONS[act_id].direct_cost,
                     "noop_cvar": site_plans[s_i]["noop_cvar"],
                     "post_action_cvar": c_after,
+                    "cap_feasible": bool(c_after <= cvar_cap_per_site + 1e-12),
+                    "cap_violation": float(max(0.0, c_after - cvar_cap_per_site)),
                 }
             )
         return {
@@ -1776,6 +1912,9 @@ class TwoTimescaleHJEPAMPC:
             "dual_multiplier": lam_dual,
             "optimal_total_gain": float(recomputed_gain),
             "solver": solver_name,
+            "cap_feasible": all(a["cap_feasible"] for a in allocations),
+            "cap_violation": float(max((a["cap_violation"] for a in allocations), default=0.0)),
+            "num_cap_violations": int(sum(1 for a in allocations if not a["cap_feasible"])),
             "correlated_portfolio_cvar_noop": corr_cvar_noop,
             "correlated_portfolio_cvar_post": corr_cvar_post,
             "independent_portfolio_cvar_post": indep_cvar_post,

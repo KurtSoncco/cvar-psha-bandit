@@ -22,7 +22,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from cvar_psha.core.estimators import ess
+from cvar_psha.core.estimators import ess, estimate_weighted_var_cvar, weighted_quantile_fast
 from cvar_psha.core.psis import psis_smooth
 
 

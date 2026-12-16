@@ -1417,6 +1417,13 @@ class TwoScaleHJEPAConfig:
     pdc_weight: float = 0.25
     horizon_consistency_weight: float = 0.15
     pp: AnisotropicPPConfig = None  # type: ignore[assignment]
+    jepa_loss_weight: float = 1.0
+    balance_jepa_pp_grads: bool = True
+    target_jepa_pp_grad_ratio: float = 0.35
+    jepa_grad_scale_min: float = 0.5
+    jepa_grad_scale_max: float = 250.0
+    jepa_grad_ema: float = 0.50
+    dropout: float = 0.0
 
     def __post_init__(self):
         if self.pp is None:
@@ -1437,7 +1444,12 @@ class TwoScaleHJEPA(nn.Module):
 
         self.ev_emb = EventFeatureEmbedding(cfg.dim_fast)
         enc_layer = nn.TransformerEncoderLayer(
-            cfg.dim_fast, cfg.heads, 2 * cfg.dim_fast, batch_first=True, activation="gelu"
+            cfg.dim_fast,
+            cfg.heads,
+            2 * cfg.dim_fast,
+            dropout=cfg.dropout,
+            batch_first=True,
+            activation="gelu",
         )
         # enable_nested_tensor=False avoids Windows CPU prototype NestedTensor overhead!
         self.ev_transformer = nn.TransformerEncoder(
@@ -1471,6 +1483,12 @@ class TwoScaleHJEPA(nn.Module):
         self.pred_slow = StochasticHorizonPredictor(cfg.dim_slow)
         self.pred_fast = StochasticHorizonPredictor(cfg.dim_fast)
         self.pp_head = AnisotropicPointProcessHead(cfg.pp)
+        self.register_buffer(
+            "jepa_grad_scale", torch.tensor(1.0, dtype=torch.float32), persistent=False
+        )
+        self.register_buffer(
+            "_jepa_grad_scale_calibrated", torch.tensor(False, dtype=torch.bool), persistent=False
+        )
 
         self.pure_fast_proj: nn.Sequential | None = None
         self.tgt_pure_fast_proj: nn.Sequential | None = None
@@ -1623,6 +1641,90 @@ class TwoScaleHJEPA(nn.Module):
         par["z_fast"] = z_fast
         return par
 
+    def _shared_encoder_params(self) -> list[nn.Parameter]:
+        """Online encoder parameters shared between point-process and JEPA objectives."""
+        return [
+            p
+            for mod in (self.slow_enc, self.ev_emb, self.ev_transformer, self.fast_fuse)
+            for p in mod.parameters()
+            if p.requires_grad
+        ]
+
+    def _compute_jepa_grad_scale(
+        self,
+        loss_pp: torch.Tensor,
+        loss_jepa_obj: torch.Tensor,
+    ) -> tuple[float, float]:
+        """Calibrate bounded JEPA loss scale against point-process encoder gradient norm.
+
+        Calibrates on the first grad-enabled training call (including pre-loop ``loss_0``
+        evaluations) and updates smoothly via bounded EMA thereafter. Safely skips
+        ``torch.autograd.grad`` under ``torch.no_grad()``, ``eval()``, or detached losses.
+        """
+        jepa_w = float(self.cfg.jepa_loss_weight)
+        if jepa_w <= 0.0:
+            return 0.0, 0.0
+        if not self.cfg.balance_jepa_pp_grads:
+            return jepa_w, 0.0
+
+        s_min = float(self.cfg.jepa_grad_scale_min)
+        s_max = float(self.cfg.jepa_grad_scale_max)
+        calibrated = bool(self._jepa_grad_scale_calibrated.item())
+
+        if (
+            self.training
+            and torch.is_grad_enabled()
+            and loss_pp.requires_grad
+            and loss_jepa_obj.requires_grad
+        ):
+            enc_params = self._shared_encoder_params()
+            if enc_params:
+                grads_pp = torch.autograd.grad(
+                    loss_pp.float(), enc_params, retain_graph=True, allow_unused=True
+                )
+                grads_jepa = torch.autograd.grad(
+                    (jepa_w * loss_jepa_obj).float(),
+                    enc_params,
+                    retain_graph=True,
+                    allow_unused=True,
+                )
+                norm_pp_sq = sum(
+                    float(g.detach().float().pow(2).sum().item())
+                    for g in grads_pp
+                    if g is not None
+                )
+                norm_jepa_sq = sum(
+                    float(g.detach().float().pow(2).sum().item())
+                    for g in grads_jepa
+                    if g is not None
+                )
+                norm_pp = math.sqrt(max(norm_pp_sq, 0.0))
+                norm_jepa = math.sqrt(max(norm_jepa_sq, 0.0))
+                if (
+                    math.isfinite(norm_pp)
+                    and math.isfinite(norm_jepa)
+                    and norm_pp > 1e-8
+                    and norm_jepa > 1e-8
+                ):
+                    raw_scale = (float(self.cfg.target_jepa_pp_grad_ratio) * norm_pp) / norm_jepa
+                    raw_scale = max(s_min, min(s_max, raw_scale))
+                    with torch.no_grad():
+                        if not calibrated:
+                            self.jepa_grad_scale.fill_(raw_scale)
+                            self._jepa_grad_scale_calibrated.fill_(True)
+                        else:
+                            ema = float(self.cfg.jepa_grad_ema)
+                            prev = float(self.jepa_grad_scale.item())
+                            updated = ema * prev + (1.0 - ema) * raw_scale
+                            updated = max(s_min, min(s_max, updated))
+                            self.jepa_grad_scale.fill_(updated)
+                    cur_scale = float(self.jepa_grad_scale.item())
+                    ratio = (cur_scale * norm_jepa) / norm_pp
+                    return cur_scale * jepa_w, ratio
+
+        cur_scale = max(s_min, min(s_max, float(self.jepa_grad_scale.item())))
+        return cur_scale * jepa_w, 0.0
+
     def loss(
         self,
         batch: dict[str, torch.Tensor],
@@ -1646,10 +1748,11 @@ class TwoScaleHJEPA(nn.Module):
             assert self.asym_pred_fast is not None and self.exo_pred_slow is not None and self.pure_to_fuse is not None
             delta_mc = exc[:, 8:9] if (exc is not None and exc.shape[-1] >= 9) else None
             z_pure_ctx = self.encode_fast_pure(batch["events"], batch["event_mask"], target=False)
-            loss_bridge_0 = F.mse_loss(
-                self.pure_to_fuse(torch.cat([z_pure_ctx, z_slow.detach()], dim=-1)),
-                z_fast.detach(),
-            )
+            bridge_ctx = self.pure_to_fuse(torch.cat([z_pure_ctx, z_slow.detach()], dim=-1))
+            loss_bridge_0 = F.mse_loss(bridge_ctx, z_fast.detach())
+            # One-way detached bridge + distributional future alignment so fast_fuse (z_fast)
+            # receives genuine JEPA gradient without leaking loss_pp or z_slow into z_pure_ctx.
+            loss_fuse_align = F.mse_loss(z_fast, bridge_ctx.detach())
             with torch.no_grad():
                 # A3 + F3/D2 fix: evaluate pure-sequence EMA target on backward-age [t0+Delta-30d, t0+Delta) window
                 # (zero future_long_history leakage -> 0.0000 slow shortcut, while preserving true backward Omori ages!)
@@ -1670,6 +1773,7 @@ class TwoScaleHJEPA(nn.Module):
             nll_fast, mu_f, _ = self.asym_pred_fast.gaussian_nll(
                 z_pure_ctx, z_slow.detach(), tgt_fast, h, delta_mc=delta_mc, exogenous_u=exo_u
             )
+            nll_fast_fused = self.pred_fast.gaussian_nll(z_fast, tgt_fast_fused.detach(), h)
             # D2 fix: supervise pure_to_fuse on rollout-normalized future predictions as well as issue-time online latents
             z_pure_pred_ln = F.layer_norm(mu_f.detach(), (self.cfg.dim_fast,))
             z_slow_pred_ln = F.layer_norm(mu_s.detach(), (self.cfg.dim_slow,))
@@ -1678,7 +1782,13 @@ class TwoScaleHJEPA(nn.Module):
                 tgt_fast_fused.detach(),
             )
             loss_bridge = 0.5 * (loss_bridge_0 + loss_bridge_fut)
-            loss_jepa = nll_slow + nll_fast + 0.5 * loss_bridge
+            loss_jepa = (
+                nll_slow
+                + nll_fast
+                + 0.5 * loss_bridge
+                + 0.25 * nll_fast_fused
+                + 0.25 * loss_fuse_align
+            )
             if z_fast.shape[0] >= 2:
                 pdc_t = pair_difference_correlation(mu_f, tgt_fast)
                 pdc_val = float(pdc_t.detach())
@@ -1743,9 +1853,10 @@ class TwoScaleHJEPA(nn.Module):
         else:
             loss_sigreg = z_fast.new_zeros(())
 
+        alpha_jepa, grad_ratio = self._compute_jepa_grad_scale(loss_pp, loss_jepa)
         total = (
             loss_pp
-            + 0.20 * loss_jepa
+            + alpha_jepa * loss_jepa
             + (self.cfg.pdc_weight * loss_pdc if self.cfg.use_tjepa_asymmetric else 0.0)
             + self.cfg.moment_budget_weight * loss_moment
             + self.cfg.vicreg_weight * loss_vicreg
@@ -1755,6 +1866,8 @@ class TwoScaleHJEPA(nn.Module):
             "loss": float(total.detach()),
             "pp_nll": float((-ll.mean()).detach()),
             "jepa_nll": float(loss_jepa.detach()),
+            "jepa_grad_scale": float(alpha_jepa),
+            "jepa_pp_grad_ratio": float(grad_ratio),
             "pdc": pdc_val,
             "moment_pen": float(loss_moment.detach()),
             "vicreg": float(loss_vicreg.detach()),
@@ -1787,10 +1900,9 @@ class TwoScaleHJEPA(nn.Module):
             batch["events"], batch["event_mask"], batch["long_history"], exc
         )
         z_pure_online = self.encode_fast_pure(batch["events"], batch["event_mask"], target=False)
-        loss_bridge_0 = F.mse_loss(
-            self.pure_to_fuse(torch.cat([z_pure_online, z_slow.detach()], dim=-1)),
-            z_fast.detach(),
-        )
+        bridge_ctx = self.pure_to_fuse(torch.cat([z_pure_online, z_slow.detach()], dim=-1))
+        loss_bridge_0 = F.mse_loss(bridge_ctx, z_fast.detach())
+        loss_fuse_align = F.mse_loss(z_fast, bridge_ctx.detach())
 
         mh_grid = batch["multi_horizons"]
         if mh_grid.ndim == 2:
@@ -1837,7 +1949,8 @@ class TwoScaleHJEPA(nn.Module):
             nll_f, mu_f, _ = self.asym_pred_fast.gaussian_nll(
                 z_pure_online, z_slow.detach(), tgt_fast_m, h_vec, delta_mc=delta_mc, exogenous_u=exo_u
             )
-            loss_jepa_sum = loss_jepa_sum + (nll_s + nll_f)
+            nll_f_fused = self.pred_fast.gaussian_nll(z_fast, tgt_fast_fused_m.detach(), h_vec)
+            loss_jepa_sum = loss_jepa_sum + (nll_s + nll_f + 0.25 * nll_f_fused)
             pred_mu_fast_by_h.append(mu_f)
             pred_mu_slow_by_h.append(mu_s)
 
@@ -1885,7 +1998,7 @@ class TwoScaleHJEPA(nn.Module):
 
         loss_bridge = 0.5 * (loss_bridge_0 + loss_bridge_fut_sum / n_mh)
         loss_pp = loss_pp_sum / n_mh
-        loss_jepa = (loss_jepa_sum / n_mh) + 0.5 * loss_bridge
+        loss_jepa = (loss_jepa_sum / n_mh) + 0.5 * loss_bridge + 0.25 * loss_fuse_align
         loss_pdc = loss_pdc_sum / n_mh
         loss_moment = loss_mom_sum / n_mh
 
@@ -1965,9 +2078,11 @@ class TwoScaleHJEPA(nn.Module):
         else:
             loss_sigreg = z_fast.new_zeros(())
 
+        loss_jepa_obj = loss_jepa + loss_roll_jepa
+        alpha_jepa, grad_ratio = self._compute_jepa_grad_scale(loss_pp, loss_jepa_obj)
         total = (
             loss_pp
-            + 0.20 * (loss_jepa + loss_roll_jepa)
+            + alpha_jepa * loss_jepa_obj
             + self.cfg.pdc_weight * loss_pdc
             + self.cfg.horizon_consistency_weight * loss_cons
             + self.cfg.moment_budget_weight * loss_moment
@@ -1978,6 +2093,8 @@ class TwoScaleHJEPA(nn.Module):
             "loss": float(total.detach()),
             "pp_nll": float(loss_pp.detach() * 12.0),
             "jepa_nll": float(loss_jepa.detach()),
+            "jepa_grad_scale": float(alpha_jepa),
+            "jepa_pp_grad_ratio": float(grad_ratio),
             "pdc": float(np.mean(pdc_vals)) if pdc_vals else 0.0,
             "horizon_consistency_pen": float(loss_cons.detach()),
             "moment_pen": float(loss_moment.detach()),

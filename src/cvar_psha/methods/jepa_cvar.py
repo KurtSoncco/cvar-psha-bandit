@@ -30,9 +30,16 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 
-import numpy as np
+import math
 
-from cvar_psha.continuous_env import ContinuousEpistemicEnv, GaussianProposal
+import numpy as np
+from scipy import special
+
+from cvar_psha.continuous_env import (
+    ContinuousEpistemicEnv,
+    GaussianProposal,
+    TruncatedGaussianProposal,
+)
 from cvar_psha.estimators import OnlineCVaRTracker, importance_weight, tail_reward
 from cvar_psha.jepa import LightweightJEPA, build_target_features
 from cvar_psha.methods import MethodResult
@@ -77,8 +84,9 @@ def run_jepa_cvar(
     seed: int = 0,
     lr_decay_horizon_frac: float = 0.5,
     tail_avg_frac: float = 0.3,
+    alpha: float = 0.95,
 ) -> MethodResult:
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
     theta_dim = env.theta_dim
     prior_scales = env.prior_scales
     jepa = LightweightJEPA(theta_dim=theta_dim, feat_dim=3, embed_dim=embed_dim, seed=seed, lr=0.08)
@@ -110,20 +118,36 @@ def run_jepa_cvar(
         lr_scale = 1.0 / (1.0 + t / lr_decay_horizon)
 
         z_c = jepa.encode_context(mu_m)[0]  # (embed_dim,)
-        mean_total = mu_m + Ww @ z_c + bw
+        mean_total = env._clip_theta((mu_m + Ww @ z_c + bw)[None, :])[0]
         mean_history.append(mean_total.copy())
 
-        eps = env.rng.standard_normal(theta_dim)
-        theta = env._clip_theta((mean_total + std_frac * prior_scales * eps)[None, :])[0]
+        std_vec = std_frac * prior_scales
+        lo_b, hi_b = env.spec.prior_bounds
+        theta = np.empty(theta_dim, dtype=float)
+        trunc_mean = mean_total.copy()
+        log_q = 0.0
+        for j in range(theta_dim):
+            if np.isfinite(lo_b[j]) or np.isfinite(hi_b[j]):
+                a_j = (lo_b[j] - mean_total[j]) / std_vec[j] if np.isfinite(lo_b[j]) else -np.inf
+                b_j = (hi_b[j] - mean_total[j]) / std_vec[j] if np.isfinite(hi_b[j]) else np.inf
+                cdf_a = float(special.ndtr(a_j)) if np.isfinite(a_j) else 0.0
+                cdf_b = float(special.ndtr(b_j)) if np.isfinite(b_j) else 1.0
+                z_j = max(cdf_b - cdf_a, 1e-12)
+                u_j = float(env.rng.uniform(1e-12, 1.0 - 1e-12))
+                z_std = float(special.ndtri(np.clip(cdf_a + u_j * z_j, 1e-15, 1.0 - 1e-15)))
+                theta[j] = float(np.clip(mean_total[j] + std_vec[j] * z_std, lo_b[j], hi_b[j]))
+                log_q += -0.5 * (z_std ** 2) - 0.5 * math.log(2.0 * math.pi) - math.log(std_vec[j]) - math.log(z_j)
+                phi_a = math.exp(-0.5 * a_j * a_j) / math.sqrt(2.0 * math.pi) if np.isfinite(a_j) else 0.0
+                phi_b = math.exp(-0.5 * b_j * b_j) / math.sqrt(2.0 * math.pi) if np.isfinite(b_j) else 0.0
+                trunc_mean[j] = mean_total[j] + std_vec[j] * (phi_a - phi_b) / z_j
+            else:
+                z_std = float(env.rng.standard_normal())
+                theta[j] = mean_total[j] + std_vec[j] * z_std
+                log_q += -0.5 * (z_std ** 2) - 0.5 * math.log(2.0 * math.pi) - math.log(std_vec[j])
 
         y = float(env.sample_y(theta[None, :])[0])
         prior_pdf = float(env.prior.pdf(theta[None, :])[0])
-        # q(theta) = N(theta; mean_total, diag(std^2)) -- closed form, exact
-        # (no marginalization needed: theta is a single Gaussian draw).
-        log_q = -0.5 * np.sum(((theta - mean_total) ** 2) / cov_diag) - 0.5 * np.sum(
-            np.log(2 * np.pi * cov_diag)
-        )
-        q_pdf = max(float(np.exp(log_q)), 1e-300)
+        q_pdf = max(float(math.exp(log_q)), 1e-300)
         iw = importance_weight(prior_pdf, q_pdf)
         tracker.update(y, iw)
 
@@ -132,19 +156,24 @@ def run_jepa_cvar(
         r_scaled = r / r_max
 
         cvar_hat = tracker.current_cvar()
-        if np.isfinite(cvar_hat):
+        if np.isfinite(cvar_hat) and (t + 1) >= 50:
             if not has_target:
                 target = cvar_hat if target == 0.0 else (1 - target_ema) * target + target_ema * cvar_hat
             violation = abs(cvar_hat - target) - cvar_tol * max(abs(target), 1e-6)
-            lam = max(0.0, lam + dual_lr * violation)
-        soft_penalty = abs(cvar_hat - target) / max(abs(target), 1e-6) if np.isfinite(cvar_hat) and target != 0.0 else 0.0
+            lam = float(np.clip(lam + dual_lr * violation, 0.0, 2.0))
+        soft_penalty = (
+            min(abs(cvar_hat - target) / max(abs(target), 1e-6), 2.0)
+            if (np.isfinite(cvar_hat) and target != 0.0 and (t + 1) >= 50)
+            else 0.0
+        )
 
-        advantage = (r_scaled - lam * soft_penalty) - baseline
-        baseline = (1 - baseline_alpha) * baseline + baseline_alpha * r_scaled
+        r_shaped = r_scaled - lam * soft_penalty
+        advantage = r_shaped - baseline
+        baseline = (1 - baseline_alpha) * baseline + baseline_alpha * r_shaped
 
-        # Gaussian score function w.r.t. mean_total.
-        score = (theta - mean_total) / cov_diag  # (theta_dim,)
-        mu_m = mu_m + lr_scale * manager_lr * advantage * score
+        # Exact truncated Gaussian score function: nabla_mu log q_trunc(theta) = (theta - E[theta]) / sigma^2.
+        score = (theta - trunc_mean) / cov_diag  # (theta_dim,)
+        mu_m = env._clip_theta((mu_m + lr_scale * manager_lr * advantage * score)[None, :])[0]
         Ww = Ww + lr_scale * worker_lr * advantage * np.outer(score, z_c)
         bw = bw + lr_scale * worker_lr * advantage * score
 
@@ -275,6 +304,7 @@ def run_jepa_cvar_v2(
     eval_every: int = 200,
     seed: int = 0,
     log_samples: bool = False,
+    alpha: float = 0.95,
 ) -> MethodResult:
     """Stage A (+B +C) JEPA-CVaR: CE/PMC empirical-weight refit, optional
     joint (theta,y) tilt, optional two-level hierarchical JEPA. Never given
@@ -302,8 +332,8 @@ def run_jepa_cvar_v2(
     proposal ever used) so memory/compute stay flat over the run. Applied
     consistently to both the refit weight and the reported estimator, as
     in the reference algorithm (not a separate local-only weight)."""
-    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
-    tracker_raw = OnlineCVaRTracker(v95=v95, eval_every=eval_every)
+    tracker = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
+    tracker_raw = OnlineCVaRTracker(v95=v95, eval_every=eval_every, alpha=alpha)
     theta_dim = env.theta_dim
     prior = env.prior
     mean_theta = prior.mean.copy()
@@ -347,20 +377,21 @@ def run_jepa_cvar_v2(
         else:
             z_coarse_batch = None
 
-        # --- sample a population (defensive mixture, as in gpmc_ais.py) ---
+        # --- sample a population (support-constrained defensive mixture, as in gpmc_ais.py) ---
+        trunc_proposal = TruncatedGaussianProposal(proposal, env.spec)
         use_prior_mask = env.rng.random(m) < defensive_eps
         thetas = np.empty((m, theta_dim))
         n_prior = int(use_prior_mask.sum())
         n_prop = m - n_prior
         if n_prop > 0:
-            thetas[~use_prior_mask] = proposal.sample(env.rng, n=n_prop)
+            thetas[~use_prior_mask], _ = trunc_proposal.sample_with_pdf(env.rng, n=n_prop)
         if n_prior > 0:
             thetas[use_prior_mask] = prior.sample(env.rng, n=n_prior)
 
-        # This batch's own generating proposal joins the window *before* the
-        # denominator is computed, so it is weighted against the mixture
-        # that includes itself (Deterministic Mixture PMC / AMIS).
-        proposal_window.append(proposal)
+        # This batch's own generating TruncatedGaussianProposal joins the window
+        # *before* the denominator is computed, guaranteeing exact active-density
+        # parity (including any fallback) across DM-AMIS replay.
+        proposal_window.append(trunc_proposal)
         q_window_pdf = np.mean(
             [comp.pdf(thetas) for comp in proposal_window], axis=0
         )

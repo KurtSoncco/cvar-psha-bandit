@@ -31,6 +31,7 @@ from dataclasses import dataclass
 import math
 
 import numpy as np
+from scipy import stats
 
 from cvar_psha.core.scoring import (
     ElicitableRiskEstimate,
@@ -162,6 +163,60 @@ def _weighted_ridge_matrix(
     W = np.linalg.solve(A, B)
     b = y_mean - (x_mean[0] @ W)
     return W, b
+
+
+def compute_clipped_normal_log_density(
+    x: np.ndarray | float,
+    loc: np.ndarray | float,
+    scale: np.ndarray | float,
+    lo: np.ndarray | float = -np.inf,
+    hi: np.ndarray | float = np.inf,
+    *,
+    is_clipped: np.ndarray | bool | None = None,
+    mode: str = "truncated",
+) -> np.ndarray | float:
+    """Exact log-density (or Radon-Nikodym effective log-q) for bounded/clipped normal draws.
+
+    Parameters
+    ----------
+    mode:
+        - ``"truncated"`` (default): exact truncated-normal log-PDF on ``[lo, hi]`` using
+          ``scipy.stats.truncnorm.logpdf`` (returns ``-np.inf`` outside ``[lo, hi]``).
+        - ``"clipped"``: for hard-clipped draws ``clip(x_raw, lo, hi)``, returns
+          ``stats.norm.logpdf(x, loc, scale)`` on strictly interior draws and ``+np.inf``
+          on boundary-clipped draws so ``p(x) / exp(log_q) == 0.0``.
+    """
+    scalar = (
+        np.ndim(x) == 0
+        and np.ndim(loc) == 0
+        and np.ndim(scale) == 0
+        and np.ndim(lo) == 0
+        and np.ndim(hi) == 0
+    )
+    x_arr = np.asarray(x, dtype=np.float64)
+    loc_arr = np.asarray(loc, dtype=np.float64)
+    scale_arr = np.maximum(np.asarray(scale, dtype=np.float64), 1e-12)
+    lo_arr = np.asarray(lo, dtype=np.float64)
+    hi_arr = np.asarray(hi, dtype=np.float64)
+
+    if mode == "truncated":
+        a = (lo_arr - loc_arr) / scale_arr
+        b = (hi_arr - loc_arr) / scale_arr
+        out = np.asarray(stats.truncnorm.logpdf(x_arr, a, b, loc=loc_arr, scale=scale_arr), dtype=np.float64)
+    elif mode == "clipped":
+        if is_clipped is None:
+            clipped_mask = (
+                (np.isfinite(lo_arr) & (x_arr <= lo_arr))
+                | (np.isfinite(hi_arr) & (x_arr >= hi_arr))
+            )
+        else:
+            clipped_mask = np.asarray(is_clipped, dtype=bool)
+        log_norm = np.asarray(stats.norm.logpdf(x_arr, loc=loc_arr, scale=scale_arr), dtype=np.float64)
+        out = np.where(clipped_mask, np.inf, log_norm)
+    else:
+        raise ValueError(f"Unknown mode={mode!r}; expected 'truncated' or 'clipped'")
+
+    return float(out) if scalar else out
 
 
 def query_probability(
@@ -530,8 +585,12 @@ def run_hjepa_mfis_pipeline(
         )
         s2_ep = cfg.sigma_epistemic ** 2
         p_ep = np.exp(-0.5 * (theta_ep ** 2) / s2_ep)
-        q_ep_win = np.mean([np.exp(-0.5 * ((theta_ep - mu_c) ** 2) / s2_ep) for mu_c in ep_mean_window], axis=0)
-        q_ep = (1.0 - cfg.defensive_eps) * q_ep_win + cfg.defensive_eps * p_ep
+        q_ep_cur = np.exp(-0.5 * ((theta_ep - mu_ep_t) ** 2) / s2_ep)
+        if cfg.use_dm_amis and len(batch_snapshots) > 0:
+            q_ep_win = np.mean([np.exp(-0.5 * ((theta_ep - mu_c) ** 2) / s2_ep) for mu_c in ep_mean_window], axis=0)
+            q_ep = (1.0 - cfg.defensive_eps) * q_ep_win + cfg.defensive_eps * p_ep
+        else:
+            q_ep = (1.0 - cfg.defensive_eps) * q_ep_cur + cfg.defensive_eps * p_ep
         iw_ep = p_ep / np.maximum(q_ep, 1e-30)
 
         # --- Level 1: Rupture Scenario Coordinator (with deterministic A6 quadrature & fault focus) ---
@@ -991,6 +1050,10 @@ def run_hjepa_mfis_pipeline(
     else:
         iw_final = np.concatenate(all_iw_per_batch)
 
+    if not (np.all(np.isfinite(iw_final)) and np.all(iw_final >= 0.0)):
+        raise RuntimeError("Non-finite or negative importance weights in run_hjepa_mfis_pipeline")
+    mean_iw = float(np.mean(iw_final))
+
     total_draws = cfg.batch_size * cfg.n_batches
     warmup_lf_draws = cfg.batch_size * cfg.n_warmup_lf_batches
     total_cost = (
@@ -1043,6 +1106,7 @@ def run_hjepa_mfis_pipeline(
         "mean_zdur_tilt": float(np.mean(delta_zdur_means)),
         "selected_action_history": selected_action_history,
         "analytic_w_max": w_max_analytic,
+        "mean_iw": mean_iw,
         "losses": np.where(xi_cat, yh_cat, yl_cat),
         "weights": iw_final,
     }

@@ -16,6 +16,10 @@ dependencies = [
     "torch>=2.2",
 ]
 
+[project.optional-dependencies]
+# Needed only by tests/test_audit_fixes.py (pytest fixtures/parametrize; ArviZ is the PSIS reference)
+test = ["pytest>=8", "arviz>=0.17"]
+
 [project.scripts]
 cvar-psha = "cvar_psha.experiment.cli:main"
 eq-jepa = "cvar_psha.eq_jepa.train:main"

@@ -162,28 +162,28 @@ def make_fig1() -> None:
     # Top row: L0 -> L1 -> L2 | L3 -> L4 -> L5
     w_b, h_b, y_b = 0.125, 0.46, 0.42
     _box(ax, 0.022, y_b, w_b, h_b, "L0 · H-JEPA",
-         "Two-Scale Latent\n(Slow GRU + Fast Tr.)\n\nHawkes–Volterra\nRenewal $F_t(\\Delta)$\n(T1-1, $n\\leq 0.95$)\n\nTeacher-Forced LL\nOOF NB $r(z_t)$\nVICReg + SIGReg\nG01–G04, G24–G25",
+         "Two-Scale Latent\n(Slow GRU + Fast Tr.)\n\nHawkes–Volterra\nRenewal $F_t(\\Delta)$\n(T1-1, $n\\leq 0.95$)\n\nUncapped Parents\nExact $M_{\\max}$ + OOF NB\nVICReg + SIGReg\nG01–G04, G24–G25",
          fc="white", ec=NAVY, title_fs=7.5, body_fs=6.3)
 
     _box(ax, 0.179, y_b, w_b, h_b, "L1 · CSEP Space",
-         "40 Rotated Fault\nLineaments + KDE\n\nGauss–Legendre\nExact $p_{\\mathrm{in\\,disc}}$\n\nClustered ETAS\nCSEP S-Test\n(91.6% Pass)\n\nAnisotropic Gain\nG05, G15",
+         "40 Rotated Fault\nLineaments + KDE\n\nExact Cond.-Normal\nCell & Disc Mass\n($<5\\times 10^{-5}$)\n\nForecast-Derived\nZechar S-Test\n\nAnisotropic Gain\nG05, G15",
          fc="white", ec=TEAL, title_fs=7.5, body_fs=6.3)
 
     _box(ax, 0.336, y_b, w_b, h_b, "L2 · Waveforms",
-         "Latent GM Field\n$(\\varepsilon, z_{\\mathrm{gm}})$\n\nBaker–Jayaram\n40×40 PCA\n\nExact $H_{\\mathrm{PSA}}(\\omega)$\nAfshari–Stewart\n$D_{5\\text{-}95}(M,R)$\n\nDefensive Girsanov\nG06–G08, G13–G14",
-         fc="white", ec="#0284C7", title_fs=7.5, body_fs=6.3)
+         "OpenQuake BSSA14\n(within $0.06\\%$)\n\nBaker–Jayaram 40×40\n+ Jayaram–Baker 09\nSpatial Corr. + $\\delta B$\n\nStoch. Phases, $S_a(T_1)$\nDynamic $D_{5\\text{-}95}$ (60s)\nDefensive Girsanov\nG06–G08, G13–G14",
+         fc="white", ec="#0284C7", title_fs=7.5, body_fs=6.2)
 
     _box(ax, 0.525, y_b, w_b, h_b, "L3 · SeisGNO",
-         "Frame Graph $G(V,E)$\n& $P\\text{-}\\Delta$ $K_G$\n\nResidual-on-Linear\nModal Op. (G16, G19)\n\nGSM-PICNN 2nd Law\nCitardauq Proj. (G18)\n\nConformal $\\eta\\to\\hat{Q}$\n+ NLTHA Oracle\nG09, G16–G21",
-         fc="white", ec=EMERALD, title_fs=7.5, body_fs=6.3)
+         "OpenSees-Verified\nFrame + ModIMK\n\nCausal Pole–Residue\n& $z_0$ Restart (T1-2)\n\nGSM-PICNN 2nd Law\nCitardauq Proj. (G18)\n\nGroup-Split Conformal\nG09, G16–21, G26–27",
+         fc="white", ec=EMERALD, title_fs=7.5, body_fs=6.2)
 
     _box(ax, 0.682, y_b, w_b, h_b, "L4 · Tail MFIS",
-         "4-Level Cornuet\nDM-AMIS ($W_{\\max}$)\n\n3-Tier Unbiased MFIS\nTier-A ($p=1$)\n+ Tier-B ($\\pi_i>0$)\n+ Tier-C Envelope\n\nZhang–Stephens\nPSIS $\\hat{k}_{\\mathrm{ZS}}<0.5$\nFissler–Ziegel (I3)\nG10–G11', G22",
-         fc="white", ec=AMBER, title_fs=7.5, body_fs=6.3)
+         "Zero-Leak Online VaR\nExact Truncated IS\n\n3-Tier HT MFIS\nTier-A + B + C\nDefensive CEM\n\nVehtari–ZS PSIS\n(= ArviZ $10^{-7}$)\nOOS Fissler–Ziegel\nG10–G11', G22",
+         fc="white", ec=AMBER, title_fs=7.5, body_fs=6.2)
 
     _box(ax, 0.839, y_b, w_b + 0.012, h_b, "L5 · POMDP-MPC",
-         "Bayes-Consistent\nParticle Belief $b(\\theta_a)$\n\nLiu–West Shrinkage\nTobit Visual + Freq.\nSHM ($f_1(\\theta)$, T1-3)\n\nKeyed CRN VoI\nExact MCKP DP\n$O(|E|)$ Retrofit\nG12, G23, G28–G29",
-         fc="white", ec=PURPLE, title_fs=7.4, body_fs=6.3)
+         "Hard CVaR Cap (0/16)\nLoss-Mixture CVaR\n\nLiu–West + Tobit\nFreq. SHM (T1-3)\n\nL4$\\to$L5 ESS / CI\nExact RU VoI & DP\nMulti-Step MPC\nG12, G23, G28–G29",
+         fc="white", ec=PURPLE, title_fs=7.4, body_fs=6.2)
 
     # Forward arrows
     ym = y_b + h_b * 0.52
@@ -204,14 +204,14 @@ def make_fig1() -> None:
     # Bottom Invariants Ribbon
     ax.add_patch(FancyBboxPatch((0.01, 0.02), 0.98, 0.18, boxstyle="round,pad=0.008,rounding_size=0.015",
                                 facecolor="#F1F5F9", edgecolor="#94A3B8", linewidth=1.0, zorder=2))
-    ax.text(0.50, 0.168, "FIVE NON-NEGOTIABLE ARCHITECTURAL INVARIANTS  (27 Falsifiable Gates: G01–G25, G28–G29 PASS)",
-            ha="center", va="center", fontsize=7.6, fontweight="bold", color=NAVY)
+    ax.text(0.50, 0.168, "FIVE NON-NEGOTIABLE ARCHITECTURAL INVARIANTS  (29 Gates G01–G29 + 89 Independent-Truth Audit Tests)",
+            ha="center", va="center", fontsize=7.5, fontweight="bold", color=NAVY)
     invs = [
         ("I1 · Exogeneity", "$\\partial\\lambda_{\\mathrm{eq}}/\\partial a = 0$\nZero hazard leakage"),
         ("I2 · Additivity", "$\\Lambda([0,\\Delta_1])+\\Lambda([\\Delta_1,\\Delta_1+\\Delta_2])$\n$= \\Lambda([0,\\Delta_1+\\Delta_2])$ (Volterra)"),
-        ("I3 · Properness", "Fissler–Ziegel joint\n$(\\mathrm{VaR}_\\alpha,\\mathrm{CVaR}_\\alpha)$ & PP LL"),
-        ("I4 · Unbiasedness", "Surrogate = CV/routing only;\nTier-A+B MFIS bias $< 1\\%$"),
-        ("I5 · Safety", "Analytic $W_{\\max}$, $\\hat{k}_{\\mathrm{ZS}}<0.5$,\nG16–G19 physics exact"),
+        ("I3 · Properness", "OOS Fissler–Ziegel\n$(\\mathrm{VaR}_\\alpha,\\mathrm{CVaR}_\\alpha)$ & PP LL"),
+        ("I4 · Unbiasedness", "Zero oracle leak; 2-phase\nHT MFIS bias $< 1\\%$"),
+        ("I5 · Safety", "Vehtari PSIS, OpenSees,\nG16–G19 & G26–G27 exact"),
     ]
     for idx, (tit, desc) in enumerate(invs):
         bx = 0.022 + idx * 0.193
@@ -257,13 +257,13 @@ def make_fig2() -> None:
     ax1.text(0.135, 0.525, "$M, K_L, K_G (P\\text{-}\\Delta), \\Phi_C$", ha="center", va="center", fontsize=6.4, color=SLATE, zorder=4)
 
     # Ground motion input box
-    _box(ax1, 0.03, 0.21, 0.21, 0.23, "Seismic Input",
-         "Acceleration $a_g(t)$\nBuckingham $(\\Pi_1,\\Pi_2,\\Pi_3)$\nNondim. $(u/u_y, t/T_1)$",
-         fc=ICE, ec="#0284C7", title_fs=6.9, body_fs=6.1)
+    _box(ax1, 0.03, 0.21, 0.21, 0.23, "Causal Input & $z_0$",
+         "Acceleration $a_g(t)$\n$z_0=(u_0,\\dot{u}_0,\\kappa_0^p,\\beta_0)$\nStruct.-only $h_e$ (G26–27)",
+         fc=ICE, ec="#0284C7", title_fs=6.9, body_fs=5.7)
 
     # Upper branch: Exact linear modal + cluster spectral projector
-    _box(ax1, 0.295, 0.58, 0.29, 0.30, "Linear + Spectral Op.",
-         "$u_{\\mathrm{lin}}(t) = \\sum_m \\phi_m q_m(t)$\nExact $P_C = \\sum_{m\\in C}\\phi_m\\phi_m^\\top M$\n\n$S_N\\times\\mathbb{Z}_2\\times SO(2)$\nEquivariance (Gate G19)",
+    _box(ax1, 0.295, 0.58, 0.29, 0.30, "Causal Modal & Poles",
+         "$u_{\\mathrm{lin}}(t;z_0)$ via $(K_L-K_G,M_L)$\nLHP Pole–Residue $P_C$ (G26)\n\n$S_N\\times\\mathbb{Z}_2\\times SO(2)$\nEquivariance (Gate G19)",
          fc="white", ec=TEAL, title_fs=6.9, body_fs=6.1)
 
     # Lower branch: GSM-PICNN hysteresis + hard elastic gate
@@ -313,9 +313,9 @@ def make_fig2() -> None:
          fc="#ECFDF5", ec=EMERALD, title_fs=6.7, body_fs=5.9)
 
     # Final unbiased CVaR estimator box
-    _box(ax2, 0.04, 0.05, 0.92, 0.19, "Certified Unbiased Cornuet DM-AMIS Tail Risk (Gates G11' & G22)",
-         "$\\widehat{\\mathrm{CVaR}}_\\alpha^{\\mathrm{A+B}} = \\hat{v} + \\frac{1}{(1-\\alpha)\\sum w_i} \\sum_i w_i [(\\hat{Y}_i - \\hat{v})^+ + \\frac{\\xi_i}{p_i}((Y_i - \\hat{v})^+ - (\\hat{Y}_i - \\hat{v})^+)]$\nBias: $-0.63\\%$ (vs. $-14.49\\%$ Det.-Only)  |  VRF: $8.32\\times$ MC  |  $w/\\bar{w} \\leq W_{\\max}$, $\\hat{k}_{\\mathrm{ZS}}=-1.66$",
-         fc="white", ec=NAVY, title_fs=6.7, body_fs=5.8)
+    _box(ax2, 0.04, 0.05, 0.92, 0.19, "Certified Cornuet DM-AMIS Tail Risk (Gates G11' & G22)",
+         "$\\widehat{\\mathrm{CVaR}}_\\alpha^{\\mathrm{A+B}} = \\hat{v} + \\frac{1}{(1-\\alpha)\\sum w_i} \\sum_i w_i [(\\hat{Y}_i - \\hat{v})^+ + \\frac{\\xi_i}{p_i}((Y_i - \\hat{v})^+ - (\\hat{Y}_i - \\hat{v})^+)]$\nBias: $-0.63\\%$ (vs. $-14.49\\%$ Det.)  |  VRF: $8.32\\times$ MC  |  $w/\\bar{w}\\leq W_{\\max}$, PSIS = ArviZ ($10^{-7}$)",
+         fc="white", ec=NAVY, title_fs=6.7, body_fs=5.5)
 
     _arrow(ax2, 0.18, 0.69, 0.18, 0.62, color=CRIMSON)
     _arrow(ax2, 0.50, 0.69, 0.50, 0.62, color=NAVY)
@@ -474,7 +474,7 @@ def make_fig3() -> dict:
     ax.scatter([5.0, 7.5], [d5, d75], color=CRIMSON, s=34, zorder=6, label=f"$R=20$ km: M5={d5:.2f} s $\\to$ M7.5={d75:.2f} s ({d75/d5:.1f}×)")
     ax.set_xlabel("Moment magnitude $M_w$")
     ax.set_ylabel("Significant duration $D_{5\\text{--}95}$ (s)")
-    ax.set_title("Gate G14 (A12): Afshari–Stewart duration scaling")
+    ax.set_title("Gate G14 (A12): Compact Brune duration scaling")
     ax.legend(loc="upper left", fontsize=6.9)
 
     fig.tight_layout(h_pad=1.6, w_pad=1.6)
@@ -643,9 +643,9 @@ def make_fig5(arr: dict, ver: dict) -> None:
     l4 = ver["l4_mfis"]
     ax.text(0.97, 0.96,
             f"VRF = {l4['vrf_vs_mc']:.2f}× MC / {l4['vrf_vs_disagg']:.2f}× Disagg\n"
-            f"PSIS $\\hat{{k}}_{{\\mathrm{{ZS}}}} = {l4['mean_k_hat_zs']:.2f} < 0.5$\n"
+            f"GPD MLE $\\hat{{k}} = {l4['mean_k_hat_mle']:.2f} < 0.5$ (PSIS=ArviZ)\n"
             f"$w/\\bar{{w}} = {l4['max_w_over_mean']:.1f} \\leq W_{{\\max}} = {l4['analytic_w_max']:.1f}$",
-            transform=ax.transAxes, ha="right", va="top", fontsize=7.0,
+            transform=ax.transAxes, ha="right", va="top", fontsize=6.9,
             bbox=dict(boxstyle="round,pad=0.3", fc=ICE, ec=NAVY, lw=0.9))
     ax.set_xticks(xs)
     ax.set_xticklabels(["Crude MC\n(HF only)", "Disagg. IS\n(Scalar)", "EQ-JEPA\nDM-AMIS MFIS"])
@@ -886,7 +886,7 @@ def make_fig6(arr: dict) -> dict:
     ax.set_xlabel("Prior mean asset damage $\\bar{D}$")
     ax.set_ylabel("Signed Value of Information (cost units)")
     ax.set_title("Signed Preposterior VoI under realistic SHM noise")
-    ax.legend(loc="upper right", fontsize=6.6)
+    ax.legend(loc="upper left", fontsize=6.6)
 
     # Panel d: O(|E|) Analytic Danskin Graph-Retrofit Sensitivities (6-Story RC Frame)
     ax = axes[1, 1]
@@ -1024,7 +1024,7 @@ def make_figS2(ver: dict) -> None:
     ax1.plot(mu_g, hat_m, color=NAVY, lw=2.2, label="Calibrated Hill proxy (T1-3)")
     ax1.fill_between(mu_g, np.maximum(np.array(hat_m) - 1.645 * np.array(hat_s), 0.0),
                      np.array(hat_m) + 1.645 * np.array(hat_s), color="#93C5FD", alpha=0.35, label="90% heteroscedastic band")
-    ax1.plot(mu_g, old_m, color=CRIMSON, lw=1.7, ls="--", label="Legacy uncalibrated proxy (~4× low)")
+    ax1.plot(mu_g, old_m, color=CRIMSON, lw=1.7, ls="--", label="Legacy uncalibrated proxy (under-predicts)")
     ax1.set_xlim(0, 6.0); ax1.set_ylim(-0.02, 0.60)
     ax1.set_xlabel("Strength-normalized shaking $\\mu = \\mathrm{IM}_{\\mathrm{eff}} / \\eta_{\\mathrm{eff}}$")
     ax1.set_ylabel("Single-event Park–Ang increment $\\Delta D$")

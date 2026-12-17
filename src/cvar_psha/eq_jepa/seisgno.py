@@ -3240,10 +3240,12 @@ def train_and_calibrate_seisgno(
     # Fit training modal descriptor distribution for Mahalanobis d_M
     model.error_monitor.fit_modal_distribution(train_graphs)
 
-    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1), eta_min=2e-4)
+    opt = torch.optim.AdamW(model.parameters(), lr=min(float(lr), 1.8e-3), weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1), eta_min=1.5e-4)
 
     history: list[dict[str, float]] = []
+    best_loss = float("inf")
+    best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
     model.train()
     for ep in range(epochs):
         ep_losses, ep_rrmses, ep_mind = [], [], []
@@ -3255,31 +3257,51 @@ def train_and_calibrate_seisgno(
             with torch.amp.autocast(device_type=dev.type, dtype=amp_dtype, enabled=amp_on):
                 out = model(g, ag_t, dt, apply_projection=False)
                 loss, stats = model.compute_loss(out, u_tgt, g, dt)
+            if not torch.isfinite(loss):
+                continue
             if scaler.is_enabled():
                 scaler.scale(loss).backward()
                 scaler.unscale_(opt)
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
                 scaler.step(opt)
                 scaler.update()
             else:
                 loss.backward()
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+                grads_ok = all((p.grad is None or bool(torch.isfinite(p.grad).all())) for p in model.parameters())
+                if not grads_ok:
+                    opt.zero_grad()
+                    continue
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
                 opt.step()
             ep_losses.append(stats["loss"])
             ep_rrmses.append(stats["rrmse"])
             ep_mind.append(stats["min_dissipation"])
         sched.step()
+        mean_ep_loss = float(np.mean(ep_losses)) if ep_losses else float("inf")
+        mean_ep_rrmse = float(np.mean(ep_rrmses)) if ep_rrmses else 1.0
+        min_ep_diss = float(np.min(ep_mind)) if ep_mind else 0.0
+        if mean_ep_loss < best_loss:
+            best_loss = mean_ep_loss
+            best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+        elif ep >= 5 and mean_ep_loss > best_loss * 1.08:
+            # Elastic yield-gate dead-zone rollback: restore best state and damp optimizer LR by 0.6x
+            model.load_state_dict({k: v.to(dev) for k, v in best_state.items()}, strict=True)
+            for pg in opt.param_groups:
+                pg["lr"] = max(float(pg["lr"]) * 0.6, 1.0e-4)
         history.append({
             "epoch": ep + 1,
-            "loss": float(np.mean(ep_losses)),
-            "rrmse": float(np.mean(ep_rrmses)),
-            "min_dissipation": float(np.min(ep_mind)),
+            "loss": mean_ep_loss,
+            "rrmse": mean_ep_rrmse,
+            "best_loss": best_loss,
+            "min_dissipation": min_ep_diss,
         })
         if (ep + 1) % 10 == 0 or ep == 0 or (ep + 1) == epochs:
             print(
-                f"    [SeisGNO] epoch {ep + 1}/{epochs} | loss={history[-1]['loss']:.4f} | rrmse={history[-1]['rrmse']:.4f} | min_diss={history[-1]['min_dissipation']:.2e}",
+                f"    [SeisGNO] epoch {ep + 1}/{epochs} | loss={history[-1]['loss']:.4f} (best={best_loss:.4f}) | rrmse={history[-1]['rrmse']:.4f} | min_diss={history[-1]['min_dissipation']:.2e}",
                 flush=True,
             )
+
+    model.load_state_dict({k: v.to(dev) for k, v in best_state.items()}, strict=True)
 
     # Calibrate online error indicator & conformalized monotone 8-knot quantile fit on disjoint cal_graphs!
     model.eval()

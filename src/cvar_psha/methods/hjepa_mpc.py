@@ -115,6 +115,9 @@ def _window_cdf_from_exceedance(p_single: np.ndarray, lam: float, r_disp: float 
     return np.exp(-lam * p_single)
 
 
+_np_trapezoid = getattr(np, "trapezoid", getattr(np, "trapz", None))
+
+
 def _window_risk_from_cdf(cdf_w: np.ndarray, grid: np.ndarray, alpha: float) -> tuple[float, float, float]:
     """(mean, VaR_alpha, CVaR_alpha) of a [0, 1]-valued W from its CDF on ``grid``.
 
@@ -122,12 +125,12 @@ def _window_risk_from_cdf(cdf_w: np.ndarray, grid: np.ndarray, alpha: float) -> 
     the arithmetic used inside ``compound_poisson_window_cvar``.
     """
     surv_w = 1.0 - cdf_w
-    mean_w = float(np.trapezoid(surv_w, grid))
+    mean_w = float(_np_trapezoid(surv_w, grid))
     idx_v = int(np.searchsorted(cdf_w, alpha, side="left"))
     if idx_v >= len(grid):
         return mean_w, 1.0, 1.0
     var_w = float(grid[idx_v])
-    cvar_w = float(min(1.0, var_w + float(np.trapezoid(surv_w[idx_v:], grid[idx_v:])) / (1.0 - alpha)))
+    cvar_w = float(min(1.0, var_w + float(_np_trapezoid(surv_w[idx_v:], grid[idx_v:])) / (1.0 - alpha)))
     return mean_w, var_w, cvar_w
 
 
@@ -172,7 +175,7 @@ def compound_poisson_window_cvar(
 
     # Mean of W in [0, 1] is int_0^1 P(W > g) dg
     dg = 1.0 / (n_grid - 1)
-    mean_w = float(np.trapezoid(surv_w, grid))
+    mean_w = float(_np_trapezoid(surv_w, grid))
 
     # VaR_alpha: inf { g : F_W(g) >= alpha } <=> P(W > g) <= 1 - alpha
     idx_var = int(np.searchsorted(cdf_w, alpha, side="left"))
@@ -182,7 +185,7 @@ def compound_poisson_window_cvar(
     else:
         var_w = float(grid[idx_var])
         # Rockafellar-Uryasev identity: CVaR_alpha(W) = var_w + (1/(1-alpha)) * int_{var_w}^1 P(W > g) dg
-        tail_integral = float(np.trapezoid(surv_w[idx_var:], grid[idx_var:]))
+        tail_integral = float(_np_trapezoid(surv_w[idx_var:], grid[idx_var:]))
         cvar_w = float(min(1.0, var_w + tail_integral / (1.0 - alpha)))
 
     if collapse_flags is not None:
@@ -217,7 +220,7 @@ def compound_poisson_window_cvar(
         cvar_como = 1.0
     else:
         v_c = float(grid[idx_c])
-        cvar_como = float(min(1.0, v_c + float(np.trapezoid(surv_como[idx_c:], grid[idx_c:])) / (1.0 - alpha)))
+        cvar_como = float(min(1.0, v_c + float(_np_trapezoid(surv_como[idx_c:], grid[idx_c:])) / (1.0 - alpha)))
 
     return {
         "mean_loss": mean_w,
@@ -1299,9 +1302,23 @@ class TwoTimescaleHJEPAMPC:
 
         n_grid_fast = 201
         grid_fast = np.linspace(0.0, 1.0, n_grid_fast)
-        l3_cache: dict[tuple[int, float, float, float, bool], tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+        dg_fast = 1.0 / (n_grid_fast - 1)
+        cdf_cache: dict[tuple[int, float, float, float, bool], np.ndarray] = {}
         step_risk_cache: dict[tuple[int, tuple, int], tuple[float, float, float]] = {}
         dp_memo: dict[tuple[int, tuple], tuple[float, list[int]]] = {}
+
+        def _fast_risk_uniform(cdf_arr: np.ndarray) -> tuple[float, float]:
+            surv = 1.0 - cdf_arr
+            mean_v = float((surv.sum() - 0.5 * (surv[0] + surv[-1])) * dg_fast)
+            idx_v = int(np.searchsorted(cdf_arr, self.cfg.alpha, side="left"))
+            if idx_v >= n_grid_fast:
+                return mean_v, 1.0
+            var_v = float(grid_fast[idx_v])
+            if idx_v == n_grid_fast - 1:
+                return mean_v, var_v
+            s_tail = surv[idx_v:]
+            tail_int = float((s_tail.sum() - 0.5 * (s_tail[0] + s_tail[-1])) * dg_fast)
+            return mean_v, float(min(1.0, var_v + tail_int / (1.0 - self.cfg.alpha)))
 
         def _rep_particles(bel: ParticleBeliefState) -> tuple[list[int], np.ndarray]:
             w_p = bel.weights / max(float(bel.weights.sum()), 1e-30)
@@ -1330,11 +1347,11 @@ class TwoTimescaleHJEPAMPC:
             )
 
         def _fast_eval(step_t: int, bel: ParticleBeliefState, act_id: int) -> tuple[float, float, float]:
+            hc = caches[step_t]
             b_key = _bel_key(bel)
-            ck = (step_t, b_key, act_id)
+            ck = (id(hc), b_key, act_id)
             if ck in step_risk_cache:
                 return step_risk_cache[ck]
-            hc = caches[step_t]
             lam = max(float(hc.expected_count), 0.0)
             direct_c = ACTIONS[act_id].direct_cost
             w_haz = np.maximum(np.asarray(hc.weights, dtype=np.float64), 0.0)
@@ -1358,18 +1375,17 @@ class TwoTimescaleHJEPAMPC:
                     round(float(st_post.damage), 5),
                     bool(st_post.closed),
                 )
-                if pk not in l3_cache:
-                    l3_cache[pk] = event_loss_mixture(self.l3_eval.evaluate(hc.sa_g, st_post, fidelity=0))
-                y_i, m_i, _ = l3_cache[pk]
-                w_i = np.tile(w_haz, len(y_i) // len(w_haz)) * m_i
-                idx_bin = np.searchsorted(grid_fast, y_i, side="left")
-                hist = np.bincount(idx_bin, weights=w_i, minlength=n_grid_fast + 1)
-                p_exc = np.maximum(0.0, float(w_i.sum()) - np.cumsum(hist[:-1])) / w_haz_sum
-                cdf_i = _window_cdf_from_exceedance(p_exc, lam, hc.r_disp)
-                cdf_mix += float(pw) * cdf_i
+                if pk not in cdf_cache:
+                    y_i, m_i, _ = event_loss_mixture(self.l3_eval.evaluate(hc.sa_g, st_post, fidelity=0))
+                    w_i = np.tile(w_haz, len(y_i) // len(w_haz)) * m_i
+                    idx_bin = np.searchsorted(grid_fast, y_i, side="left")
+                    hist = np.bincount(idx_bin, weights=w_i, minlength=n_grid_fast + 1)
+                    p_exc = np.maximum(0.0, float(w_i.sum()) - np.cumsum(hist[:-1])) / w_haz_sum
+                    cdf_cache[pk] = _window_cdf_from_exceedance(p_exc, lam, hc.r_disp)
+                cdf_mix += float(pw) * cdf_cache[pk]
                 pw_tot += float(pw)
             cdf_mix = np.clip(cdf_mix / max(pw_tot, 1e-15), 0.0, 1.0)
-            mean_w, _, cvar_w = _window_risk_from_cdf(cdf_mix, grid_fast, self.cfg.alpha)
+            mean_w, cvar_w = _fast_risk_uniform(cdf_mix)
             etc = direct_c + mean_w
             obj = self._penalized_objective(etc, cvar_w, cap)
             res = (etc, cvar_w, obj)
@@ -1479,14 +1495,14 @@ class TwoTimescaleHJEPAMPC:
                             round(float(st_post.damage), 5),
                             bool(st_post.closed),
                         )
-                        if pk not in l3_cache:
-                            l3_cache[pk] = event_loss_mixture(self.l3_eval.evaluate(hc0.sa_g, st_post, fidelity=0))
-                        y_i, m_i, _ = l3_cache[pk]
-                        w_i = np.tile(w_haz0, len(y_i) // len(w_haz0)) * m_i
-                        idx_bin = np.searchsorted(grid_fast, y_i, side="left")
-                        hist = np.bincount(idx_bin, weights=w_i, minlength=n_grid_fast + 1)
-                        p_exc = np.maximum(0.0, float(w_i.sum()) - np.cumsum(hist[:-1])) / w_haz_sum0
-                        c_mat[i_p] = _window_cdf_from_exceedance(p_exc, lam0, hc0.r_disp)
+                        if pk not in cdf_cache:
+                            y_i, m_i, _ = event_loss_mixture(self.l3_eval.evaluate(hc0.sa_g, st_post, fidelity=0))
+                            w_i = np.tile(w_haz0, len(y_i) // len(w_haz0)) * m_i
+                            idx_bin = np.searchsorted(grid_fast, y_i, side="left")
+                            hist = np.bincount(idx_bin, weights=w_i, minlength=n_grid_fast + 1)
+                            p_exc = np.maximum(0.0, float(w_i.sum()) - np.cumsum(hist[:-1])) / w_haz_sum0
+                            cdf_cache[pk] = _window_cdf_from_exceedance(p_exc, lam0, hc0.r_disp)
+                        c_mat[i_p] = cdf_cache[pk]
                 pre_cdf0[a0] = c_mat
 
             prior_step0_objs = {a0: table[ACTIONS[a0].name]["step0_objective"] for a0 in direct_actions}
@@ -1494,7 +1510,9 @@ class TwoTimescaleHJEPAMPC:
             best_prior_obj0 = prior_step0_objs[best_prior_a0]
             cont_by_follow = {a0: table[ACTIONS[a0].name]["continuation_value"] for a0 in direct_actions}
 
+            orig_rep_w = rep_bel.weights.copy()
             for insp_id in (ACTION_NAME_TO_ID["inspect_visual"], ACTION_NAME_TO_ID["inspect_shm_ndt"]):
+                rep_bel.weights = orig_rep_w.copy()
                 obs_nodes, q_w, obs_mode, obs_sigma = self.build_preposterior_quadrature(rep_bel, insp_id)
                 node_rows = []
                 for o_val, w_node in zip(obs_nodes, q_w):
@@ -1502,19 +1520,19 @@ class TwoTimescaleHJEPAMPC:
                     if w_f <= 1e-15:
                         continue
                     o_f = float(o_val)
-                    b_post = rep_bel.copy()
+                    rep_bel.weights = orig_rep_w.copy()
                     if obs_mode == "modal_frequency":
-                        b_post.assimilate_modal_frequency(o_f, obs_sigma, resample=False)
+                        rep_bel.assimilate_modal_frequency(o_f, obs_sigma, resample=False)
                     else:
-                        b_post.assimilate_inspection(o_f, obs_sigma, resample=False)
-                    w_n = b_post.weights / max(float(b_post.weights.sum()), 1e-30)
+                        rep_bel.assimilate_inspection(o_f, obs_sigma, resample=False)
+                    w_n = rep_bel.weights / max(float(rep_bel.weights.sum()), 1e-30)
                     nb_obj = float("inf")
                     nb_a = best_prior_a0
                     nb_etc = 0.0
                     nb_cdf = np.ones(n_grid_fast, dtype=np.float64)
                     for a0 in direct_actions:
                         cdf_p = np.clip(w_n @ pre_cdf0[a0], 0.0, 1.0)
-                        mean_p, _, cv_p = _window_risk_from_cdf(cdf_p, grid_fast, self.cfg.alpha)
+                        mean_p, cv_p = _fast_risk_uniform(cdf_p)
                         etc_p = ACTIONS[a0].direct_cost + mean_p
                         obj_p = self._penalized_objective(etc_p, cv_p, cap)
                         if obj_p < nb_obj:
@@ -1533,7 +1551,7 @@ class TwoTimescaleHJEPAMPC:
                 for r in node_rows:
                     cdf_pol += r[0] * r[4]
                 cdf_pol = np.clip(cdf_pol / w_tot, 0.0, 1.0)
-                _, _, pol_cvar = _window_risk_from_cdf(cdf_pol, grid_fast, self.cfg.alpha)
+                _, pol_cvar = _fast_risk_uniform(cdf_pol)
                 insp_cost = ACTIONS[insp_id].direct_cost
                 pol_etc = insp_cost + exp_post_etc
                 step0_insp_obj = self._penalized_objective(pol_etc, pol_cvar, cap)

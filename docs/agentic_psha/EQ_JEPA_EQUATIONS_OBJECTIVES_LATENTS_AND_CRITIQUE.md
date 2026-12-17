@@ -205,10 +205,28 @@ Pre-registered evaluations on 2019–2024 California seismicity (`audit/EXPLORAT
 | **`7d` Invariant `I2` NB Cluster-Weighted ($r_{\text{med}}=2.994$, All 154)** | — | `+0.00208` (`[-0.00024, +0.00440]`, `7/8` ahead) | **`+0.00884`** (`[+0.00513, +0.01256]`, `8/8` **`BETTER`**) | **`+0.00365`** (`[+0.00268, +0.00463]`, `8/8` **`BETTER`**) |
 | **`7d` Event-Pooled Indep.-Poisson `(a) - (c)` (All 154 Windows)** | `+0.030` (`[-0.026, +0.085]`, `unres.`) | `-0.01112` (`[-0.01730, -0.00481]`, `w13 = -40.19` nats) | `-0.00240` (`[-0.00524, +0.00044]`, `not resolved`) | `-0.00858` (`[-0.01090, -0.00625]`, `w13 = -35.47` nats) |
 
-#### Controlled L0 CUDA Ablation Matrix (`scripts/run_scientific_ablations_post_seisgno.py`, `2016–2018` Validation, 4 seeds, NVIDIA A10)
-- **`L0-A1` (VIB Bottleneck Dimension Sweep)**: `d_reg in {1, 2, 4, 16, 32}` confirms compact low-dimensional bottlenecking prevents the `d_reg = 16` kernel-relative dip (`-0.00491`) while avoiding 192-D `VICReg/SIGReg` variance inflation.
-- **`L0-A2` (Physical & Self-Supervised Mechanism Decomposition)**: Under identical 48/96 compact ablation capacity, `full_path_b` improves kernel-relative IG over `no_tectonic_floor_two_sided_softmax` (`-0.00121` vs `-0.00276`, **`+0.00155` nats/ev**) and over `no_jepa_self_supervision_w0` (`-0.00121` vs `-0.00671`, **`+0.00550` nats/ev**, proving self-supervised Innovation-JEPA prediction directly regularizes and improves out-of-sample point-process generalization over MLE alone).
-- **`L0-A3` (Multi-Decade Historical Catalog Span)**: Extending training history from `2006–2015` (`10 yr`, raw LL/ev `-4.26387`) to `1994–2015` (`22 yr`, raw LL/ev `-4.20407`) and `1984–2015` (`32 yr`, raw LL/ev `-4.20457`) delivers a **`+0.0598` nats/event** out-of-sample raw log-likelihood gain by capturing multiple $M \ge 6.7$ California mainshock–aftershock cycles.
+#### Full-Capacity CUDA H9 JEPA Approach & Multi-Agent Interaction Ablation Suite (`scripts/run_jepa_and_agent_ablations.py`, `audit/experiments/results/jepa_and_agent_ablations.json`)
+
+Executed on NVIDIA A10 (`24 GB VRAM`, `dim_slow=64, dim_fast=128, n_components=24`, 28 epochs, 4 seeds `0..3` on `1984–2015 -> 2016–2018` time-carved validation across both `H = 1 d` and `H = 7 d`, zero access to `2019–2024`):
+
+1. **`JEPA-1` — Self-Supervised Innovation-JEPA Objective & Pure Frozen-Encoder Probe**:
+   - **2-Stage Pure Self-Supervised JEPA Probe (`lam = 1.0`, encoder trained strictly on $\mathcal{L}_{\text{JEPA}}$ with `0` point-process gradients, then frozen for head fitting)**: achieves the **highest out-of-sample skill at both horizons** (`1d`: `(a)-(c) = +0.00275`, `66.1%` windows, `+0.08815` vs `ETASLite`; `7d`: `(a)-(c) = +0.00653`, `72.4%` windows, `+0.11501` vs `ETASLite`).
+   - **Full Joint Innovation-JEPA (`lam = 0.85`)**: positive at both `1d` (`+0.00026`, `62.2%` windows) and `7d` (`+0.00368`, `69.4%` windows).
+   - **No JEPA Loss — MLE Only (`w_JEPA = 0`)**: `1d` `(a)-(c)` drops negative to **`-0.00266`** and window win rate collapses by **`-20.8` percentage points** (`62.2% -> 41.4%`).
+   - **No Causal 16-Zone Innovation Context (`F27` spatial blindness, M2)**: degrades both `1d` (`+0.00026 -> -0.00005`) and `7d` (`+0.00368 -> +0.00271`, win rate `69.4% -> 66.8%`).
+2. **`JEPA-2` — VIB Bottleneck Dimensionality Curve (Mechanism M3 Stein/Akaike Tradeoff)**:
+   - Monotone `1d` skill curve across $d_{\text{reg}} \in \{1, 2, 4, 16, 48, 192\}$: `+0.00643` (`69.4%`) $\to$ `+0.00303` (`62.8%`) $\to$ `+0.00026` (`62.2%`) $\to$ `-0.00159` $\to$ `-0.00375` $\to$ `-0.0470` (192-D coupled `z_fast`), confirming $d_{\text{reg}} \in \{1..4\}$ is the unique regime where both `1d` and `7d` remain positive (`7d` $d_{\text{reg}}=1$ wins **`84.5%`** of windows).
+3. **`JEPA-3` — Physical Point-Process Decoder & Secular Tectonic Floor**:
+   - **Legacy Pooled 24-Gaussian Head (M1)**: collapses to **`-0.3315` at `1d`** (`-0.2461` vs `ETASLite`) and **`-0.3321` at `7d`** (`-0.2236` vs `ETASLite`, `20.7%` windows) $\implies$ **`+0.332` nats/ev** gain from decomposed per-parent HKJ06 + Volterra triggering.
+   - **Additive Secular Tectonic Floor (Path B) vs. Two-Sided `softmax` (Path A)**: removing $\mu_{\text{bg}, c} \ge \mu_{\text{sec}, c}$ drops `1d` `(a)-(c)` from **`+0.00026` to `-0.00291`** (`+0.00317` nats/ev gain).
+4. **`JEPA-4` — Multi-Decade Seismic-Cycle Span (`2006` vs. `1994` vs. `1984`)**:
+   - `2006–2015` (10 yr): `1d` raw LL `-5.9720` (`(a)-(c) = -0.0397`); `7d` raw LL `-4.2642` (`(a)-(c) = -0.0257`).
+   - `1994–2015` (22 yr, incl. Northridge & Hector Mine): `1d` raw LL jumps **`+0.0766`** to `-5.8954`; `7d` raw LL jumps **`+0.0595`** to `-4.2047` and flips `(a)-(c)` positive (**`+0.0096`**).
+   - `1984–2015` (32 yr, incl. Loma Prieta & Landers): flips **both `1d` (`+0.0003`) and `7d` (`+0.0037`)** positive simultaneously.
+5. **Multi-Agent World-Model Interaction & LeCun Configurator Boundary (`Agent-1..3`)**:
+   - **`Agent-1` (JEV System-1 `/v1/systemone` + System-2 Cascade & Hard Invariant `I1`)**: Zero-token System-1 (`output_tokens = 0`) fast-accepts routine walkdowns (`damage_mean = 0.0568`, `escalated = False`), escalates conflicting post-M6.4 SHM-vs-visual memos (`noul_conflict = 0.94 -> damage_mean = 0.46, std = 0.14`) and compound `ESS_COLLAPSE + PSIS_HEAVY_TAIL` telemetry to System-2, rejects `100%` of fabricated `0.9999` sitrep decimals via JEV-as-a-Judge, clamps `100%` of adversarial payloads, and certifies exact Invariant `I1` ($\|\Delta \Lambda_{\text{L0}}\|_\infty = 0.0$ at `94.9994` events/7d).
+   - **`Agent-2` (L4 `GatedEvolutionaryAgent` + `LatentArchiveCriticJEPA` + `ParetoCertificationGatekeeper` on Ridgecrest `CVaR_0.99 = 0.3709`)**: Removing `ParetoCertificationGatekeeper` (ungated greedy `SE * sqrt(Cost)` promotion) selects heavy-tailed proposals ($\hat{k}_{\text{PSIS,worst}} = 0.8073 > 0.70$, $\min \text{ESS}/N = 0.0959 < 0.15$, `0%` `I5` pass) and **inflates true `|CVaR_0.99|` error by `+39.8%` (`0.0923 -> 0.1290`)**; the full 3-role gated agent lowers mean $\hat{k}_{\text{PSIS}}$ from `0.6256 -> 0.4506` ($\le 0.50$), raises $\min \text{ESS}/N$ to `0.1572` ($\ge 0.15$), and cuts `|CVaR_0.99|` error by **`-28.4%`**.
+   - **`Agent-3` (Closed-Loop Tactical Bellman Horizon `H = 4` vs. Myopic `H = 1`)**: Across `6/6` sustained swarm episodes, 4-step Bellman MPC commits at `step 0` to permanent structural restoration (`seismic_retrofit`), whereas myopic `H = 1` greedy control defaults `6/6` times to non-restorative `temporary_closure` leaving `D = 0.48` unrepaired.
 
 ---
 

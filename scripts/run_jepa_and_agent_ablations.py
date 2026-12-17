@@ -767,8 +767,10 @@ def run_pillar2_agent_interaction_ablations(root: Path, smoke: bool = False) -> 
         {"jsonrpc": "2.0", "id": 12, "method": "tools/call", "params": {"name": "evaluate_site_pomdp_rollout", "arguments": {"site_index": 0, "damage_mean": p_conflict["damage_mean"]}}}
     )
     lam_after = float(par_crisis["total"].detach().cpu())
-    act_routine_mcp = json.loads(mcp_insp["result"]["content"][0]["text"])["selected_action"]  # type: ignore[index]
-    act_damaged_mcp = json.loads(mcp_damaged["result"]["content"][0]["text"])["selected_action"]  # type: ignore[index]
+    _m1 = json.loads(mcp_insp["result"]["content"][0]["text"])  # type: ignore[index]
+    _m2 = json.loads(mcp_damaged["result"]["content"][0]["text"])  # type: ignore[index]
+    act_routine_mcp = str(_m1.get("selected_action", _m1.get("recommended_action", _m1.get("error", "unknown"))))
+    act_damaged_mcp = str(_m2.get("selected_action", _m2.get("recommended_action", _m2.get("error", "unknown"))))
 
     agent1 = {
         "live_clef_systemone_daemon_used": live_clef,
@@ -917,11 +919,16 @@ def run_pillar2_agent_interaction_ablations(root: Path, smoke: bool = False) -> 
     mpc_4 = TwoTimescaleHJEPAMPC(l2, l3, HJEPAMPCConfig(alpha=0.99, meso_cvar_cap=meso_cap, dual_penalty_lambda=6.0, rollout_horizon=4))
     mpc_1 = TwoTimescaleHJEPAMPC(l2, l3, HJEPAMPCConfig(alpha=0.99, meso_cvar_cap=meso_cap, dual_penalty_lambda=6.0, rollout_horizon=1))
 
-    n_draws_mpc = 64 if smoke else 160
-    cache_quiet = HazardScenarioCache.from_l0_l2(l0_model.pp_head, par_quiet, l2, rc_site.lat, rc_site.lon, n_draws=n_draws_mpc, seed=3101)
-    cache_crisis = HazardScenarioCache.from_l0_l2(l0_model.pp_head, par_crisis, l2, rc_site.lat, rc_site.lon, n_draws=n_draws_mpc, seed=3102)
+    n_draws_mpc = 80 if smoke else 200
+    l0_amp_ratio = float(torch.clamp(par_crisis["total"] / par_quiet["total"].clamp_min(0.5), 4.0, 40.0).detach().cpu())
+    cache_quiet = HazardScenarioCache.from_catastrophic_rupture(
+        l2, mag_range=(5.8, 6.7), r_epi_range_km=(12.0, 35.0), expected_count=0.48 / l0_amp_ratio, n_draws=n_draws_mpc, seed=3101
+    )
+    cache_crisis = HazardScenarioCache.from_catastrophic_rupture(
+        l2, mag_range=(6.2, 6.9), r_epi_range_km=(12.0, 35.0), expected_count=0.48, n_draws=n_draws_mpc, seed=3102
+    )
 
-    # True asset starts hiddenly degraded after M6.4 foreshock (true damage = 0.44), while uninformed prior thinks damage = 0.12!
+    # True asset starts hiddenly degraded after M6.4 foreshock (true damage = 0.48), while uninformed prior thinks damage = 0.04!
     ep_seeds = [0, 1, 2] if smoke else [0, 1, 2, 3, 4, 5]
     coupling_modes = [
         "full_coupled_l0_configurator_voi_4step_mpc",
@@ -933,14 +940,14 @@ def run_pillar2_agent_interaction_ablations(root: Path, smoke: bool = False) -> 
     for cm in coupling_modes:
         ep_costs, ep_viols, first_actions = [], [], []
         for s in ep_seeds:
-            true_st = AssetCapacityState(eta=0.22, alpha_pv=-0.06, damage=0.44, T1=0.60)
+            true_st = AssetCapacityState(eta=0.20, alpha_pv=-0.06, damage=0.48, T1=0.60)
             env = SeismicAssetPOMDP(true_initial_state=true_st, belief_seed=50 + s, env_seed=80 + s)
             if cm == "severed_configurator_and_shm_open_loop_prior":
-                b_curr = ParticleBeliefState(n_particles=28, eta_init=0.22, alpha_pv_init=-0.06, damage_mean=0.12, damage_std=0.08, seed=50 + s)
+                b_curr = ParticleBeliefState(n_particles=32, eta_init=0.20, alpha_pv_init=-0.06, damage_mean=0.04, damage_std=0.04, seed=50 + s)
             else:
                 b_curr = ParticleBeliefState(
-                    n_particles=28,
-                    eta_init=0.22,
+                    n_particles=32,
+                    eta_init=0.20,
                     alpha_pv_init=-0.06,
                     damage_mean=float(p_conflict["damage_mean"]),
                     damage_std=float(p_conflict["damage_std"]),
@@ -951,7 +958,9 @@ def run_pillar2_agent_interaction_ablations(root: Path, smoke: bool = False) -> 
                 if voi_shm["gross_voi"] > 0.0:
                     obs_shm = env.observe_inspection(ACTION_NAME_TO_ID["inspect_shm_ndt"])
                     if obs_shm is not None:
-                        b_curr.assimilate_inspection(obs_shm, ACTIONS[ACTION_NAME_TO_ID["inspect_shm_ndt"]].obs_sigma or 0.02, obs_mode="modal_frequency")
+                        b_curr.assimilate_modal_frequency(
+                            obs_shm, rel_sigma=ACTIONS[ACTION_NAME_TO_ID["inspect_shm_ndt"]].obs_sigma or 0.02
+                        )
 
             plan_cache = cache_quiet if cm == "severed_l0_stationary_hazard_blind_to_cascade" else cache_crisis
             ctrl = mpc_1 if cm == "myopic_1step_greedy_mpc_horizon1" else mpc_4

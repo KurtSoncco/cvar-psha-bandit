@@ -1,0 +1,53 @@
+{
+  "timestamp": "2026-12-17T21:44:39.133285+00:00",
+  "smoke_test": false,
+  "gpu_info": {
+    "device": "cuda",
+    "cuda_available": true,
+    "gpu_name": "NVIDIA A10",
+    "total_vram_mib": 22587.6,
+    "cuda_version": "12.8",
+    "bf16_supported": true
+  },
+  "l0_checkpoint": "/home/ubuntu/eqjepa_unified/results/l0_l3/checkpoints/l0_hjepa_v5_unified.pt",
+  "l0_train_time_s": 0.01,
+  "l0_epochs": 32,
+  "l0_final_loss": 4.85099,
+  "l0_a5_bg_additivity_err": 0.0,
+  "l0_tjepa_slow_shortcut_err": 0.0,
+  "l0_oof_dispersion": {
+    "oof_mean_pred": 15.029828071594238,
+    "train_r_median": 2.9944591522216797,
+    "train_r_min": 0.6857020258903503,
+    "train_r_max": 3.9241514205932617
+  },
+  "seisgno_checkpoint": "/home/ubuntu/eqjepa_unified/results/l0_l3/checkpoints/seisgno_v1_unified.pt",
+  "seisgno_train_time_s": 5234.46,
+  "seisgno_epochs": 32,
+  "seisgno_final_rrmse": 0.45581,
+  "seisgno_cal_stats": {
+    "pearson_r_cal": 0.6715972219988123,
+    "empirical_coverage_cal": 0.9166666666666666,
+    "empirical_coverage_conf": 0.9375,
+    "conformal_mult": 1.0,
+    "eta_star": 0.16067089485914376,
+    "gamma_refit_0": 0.25458710086581393,
+    "gamma_refit_1": 0.6654128991341849,
+    "gamma_refit_2": 0.0800000000000013
+  },
+  "seisgno_zero_shot": {
+    "zs_10S": {
+      "rrmse_pct": 37.1,
+      "egr_median_pct": 0.0,
+      "min_dissipation": -1.9065154796137247e-14,
+      "mean_q_loss_bound": 0.9189
+    },
+    "zs_12S": {
+      "rrmse_pct": 27.06,
+      "egr_median_pct": 0.01,
+      "min_dissipation": -1.3882647920127056e-07,
+      "mean_q_loss_bound": 0.9687
+    }
+  },
+  "total_runtime_s": 5442.04
+}

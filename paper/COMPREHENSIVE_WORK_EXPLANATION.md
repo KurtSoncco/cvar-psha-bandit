@@ -215,7 +215,8 @@ In addition, `src/cvar_psha/mcp_server.py` exposes the stack through **five cert
 - **Pre-Registered H9 Forensics & CUDA Ablation Runners:** `audit/experiments/analyze.py`, `audit/experiments/forensic_ridgecrest_w13.py`, `scripts/run_jepa_and_agent_ablations.py`
 - **Archived Certified Results & Checkpoints:**
   - `experiments/iter3/california_1981_2024_m2_catalog.csv` & `california_1981_2024_mc_audit.json`
-  - `results/l0_l3/checkpoints/l0_hjepa_v5_unified.pt`
+  - `results/l0_l3/checkpoints/l0_hjepa_v5_unified.pt` (Unified 1981–2024 ComCat L0 CUDA checkpoint, `A5 err = 0.0`, OOF `r_med = 2.994`)
+  - `results/l0_l3/checkpoints/seisgno_v1_unified.pt` & `results/agentic_psha/gpu_training_manifest.json` (Unified 32-epoch coarse-to-fine CUDA `SeisGNO` checkpoint on 64 OpenSees-verified 3–8S frames + 18 calibration frames: train `rrmse = 0.4558`, disjoint conformal coverage `93.75%`, zero-shot 10S `rrmse = 37.1%` / `0.00%` energy gap, zero-shot 12S `rrmse = 27.1%` / `0.01%` energy gap)
   - `audit/experiments/results/h9_decomposed_1984_s7_lam085_2019_2024.jsonl` (Untouched Locked `Look #1`)
   - `audit/experiments/results/h9_tectonic_floor_1984_s7_2019_2024.jsonl` (Tectonic-Floor `Look #2`)
   - `audit/experiments/results/forensic_ridgecrest_w13_summary.json`

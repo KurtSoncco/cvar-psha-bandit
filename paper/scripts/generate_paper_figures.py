@@ -1052,8 +1052,197 @@ def make_figS2(ver: dict) -> None:
     _save(fig, "figS2_l5_censoring_and_portfolio")
 
 
+# =============================================================================
+# FIG 7: Pre-Registered H9 Resolution (Look #1 & #2), w=13 Forensics, CUDA JEPA & Agent Ablations
+# =============================================================================
+def make_fig7() -> dict:
+    audit_res = ROOT / "audit" / "experiments" / "results"
+    forensic = json.loads((audit_res / "forensic_ridgecrest_w13_summary.json").read_text(encoding="utf-8"))
+    abl = json.loads((audit_res / "jepa_and_agent_ablations.json").read_text(encoding="utf-8"))
+
+    look2_rows = [
+        json.loads(ln)
+        for ln in (audit_res / "h9_tectonic_floor_1984_s7_2019_2024.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    r7 = sorted([r for r in look2_rows if float(r.get("H", 0)) == 7.0 and "a" in r], key=lambda r: r["seed"])
+    et7 = [r for r in look2_rows if float(r.get("H", 0)) == 7.0 and "d" in r][0]["d"]
+    A7 = np.array([r["a"]["ll_w"] for r in r7], dtype=np.float64)
+    C7 = np.array([r["c"]["ll_w"] for r in r7], dtype=np.float64)
+    N7 = np.array(et7["n_w"], dtype=np.float64)
+    dw_look2 = (A7 - C7).mean(axis=0)  # (154,)
+
+    fig, axes = plt.subplots(2, 2, figsize=(11.4, 7.6))
+    ax_a, ax_b, ax_c, ax_d = axes[0, 0], axes[0, 1], axes[1, 0], axes[1, 1]
+
+    # -------------------------------------------------------------------------
+    # Panel a: Pre-Registered H9 Progression (Pre-Fix vs Untouched Look #1 vs Tectonic-Floor Look #2)
+    # -------------------------------------------------------------------------
+    _style_ax(ax_a)
+    _panel_label(ax_a, "a", x=-0.13, y=1.05)
+    metrics_lbl = [
+        "C2- (No Regime\nTax Check)",
+        "C2+ (Hidden\nRegime 7d)",
+        "1d Test vs.\nETASLite",
+        "7d Test vs.\nETASLite",
+        "1d Test vs.\nKernel (c) [x10]",
+        "7d I2-NB vs.\nKernel (c) [x10]",
+    ]
+    pre_vals = [-0.186, -0.087, -1.141, 0.045, -0.470, np.nan]
+    l1_vals = [0.0001, 0.0619, 0.1462, 0.2783, 0.0420, 0.0208]
+    l2_vals = [0.0000, 0.0604, 0.1466, 0.2808, 0.0462, 0.0365]
+
+    x_idx = np.arange(len(metrics_lbl))
+    bw = 0.25
+    ax_a.axhline(0.0, color="#0F172A", lw=0.9, zorder=2)
+    pre_plot = [v if np.isfinite(v) else 0.0 for v in pre_vals]
+    bars_pre = ax_a.bar(x_idx - bw, np.clip(pre_plot, -0.34, 0.34), width=bw, color=CRIMSON, alpha=0.82, label="Pre-fix pooled H-JEPA (C1/C3)")
+    ax_a.bar(x_idx, l1_vals, width=bw, color=TEAL, alpha=0.90, label="Locked Look #1 (untouched)")
+    ax_a.bar(x_idx + bw, l2_vals, width=bw, color=EMERALD, alpha=0.95, label="Tectonic-Floor Look #2")
+    # Annotate clipped -1.141 and -0.470 bars cleanly below clipped bar bottom
+    ax_a.text(2 - bw, -0.352, "-1.141", ha="center", va="top",
+              fontsize=6.5, fontweight="bold", color=CRIMSON)
+    ax_a.text(4 - bw, -0.352, "-0.470", ha="center", va="top",
+              fontsize=6.5, fontweight="bold", color=CRIMSON)
+    bars_pre[-1].set_alpha(0.0)
+    ax_a.set_ylim(-0.41, 0.34)
+    ax_a.set_xticks(x_idx)
+    ax_a.set_xticklabels(metrics_lbl, fontsize=7.0)
+    ax_a.set_ylabel("Out-of-sample $\\Delta\\mathrm{IG}$ (nats / event)")
+    ax_a.set_title("Pre-registered H9 resolution: Look #1 & Look #2 vs. pre-fix")
+    ax_a.legend(loc="upper left", fontsize=6.8)
+
+    # -------------------------------------------------------------------------
+    # Panel b: 2019-2024 Per-Window 7-Day Forensic Trajectory (112/154 Wins vs Single w=13 Onset)
+    # -------------------------------------------------------------------------
+    _style_ax(ax_b)
+    _panel_label(ax_b, "b", x=-0.13, y=1.05)
+    w_idx = np.arange(len(dw_look2))
+    pos_m = dw_look2 > 0
+    # Symlog-style display so both +0.05..+4 nats wins and w=13 (-35.47 nats) are legible
+    ax_b.axhline(0.0, color="#0F172A", lw=0.85, zorder=2)
+    ax_b.bar(w_idx[pos_m], dw_look2[pos_m], width=0.85, color=EMERALD, alpha=0.88, label="JEPA > Kernel: 112/154 windows (72.7%)")
+    neg_no13 = (~pos_m) & (w_idx != 13)
+    ax_b.bar(w_idx[neg_no13], dw_look2[neg_no13], width=0.85, color=AMBER, alpha=0.80, label="Minor quiet/aftershock deficits (41/154)")
+    ax_b.bar([13], [dw_look2[13]], width=1.4, color=CRIMSON, zorder=4, label="w=13 pre-Ridgecrest M6.4+M7.1 onset (N=1,130)")
+    ax_b.set_yscale("symlog", linthresh=0.25)
+    ax_b.set_ylim(-70.0, 32.0)
+    ax_b.annotate(
+        f"w = 13 (2019-07-02 -> 07-09): N = 1,130 (35.4% of 6-yr events)\n"
+        f"$\\Delta\\ell_{{13}}$ = {dw_look2[13]:.1f} nats (pre-shock rate ratio a/c = 0.969)",
+        xy=(13, dw_look2[13]), xytext=(30, -42.0),
+        fontsize=6.6, fontweight="bold", color=CRIMSON,
+        bbox=dict(boxstyle="round,pad=0.25", fc=ROSE, ec=CRIMSON, lw=0.8),
+        arrowprops=dict(arrowstyle="->", color=CRIMSON, lw=1.0),
+    )
+    ax_b.text(
+        0.98, 0.96,
+        "CSEP W-test: 112/154 (72.7%), $p = 1.06\\times 10^{-8}$\n"
+        "Excl. w=13 (153 win): $+0.0039$ (8/8 BETTER)\n"
+        "Equal-window (all 154): $+0.0084$ (8/8 BETTER)",
+        transform=ax_b.transAxes, ha="right", va="top", fontsize=6.4,
+        bbox=dict(boxstyle="round,pad=0.26", fc=ICE, ec=NAVY, lw=0.75),
+    )
+    ax_b.set_xlabel("2019–2024 held-out 14-day issue window index $w \\in \\{0,\\dots,153\\}$")
+    ax_b.set_ylabel("Per-window $\\Delta\\ell_w = \\ell_w^{(a)} - \\ell_w^{(c)}$ (nats, symlog)")
+    ax_b.set_title("Forensic localization of 7-day Poisson deficit to single burst w=13")
+    ax_b.legend(loc="upper left", fontsize=6.1, framealpha=0.94)
+
+    # -------------------------------------------------------------------------
+    # Panel c: 7.08-Hour CUDA H9 JEPA Approach Ablations (Bottleneck Curve & Objective/Span)
+    # -------------------------------------------------------------------------
+    _style_ax(ax_c)
+    _panel_label(ax_c, "c", x=-0.13, y=1.05)
+    p1 = abl["pillar_1_h9_jepa_ablations"]
+    j2 = p1["JEPA_2_vib_bottleneck_dimensionality"]
+    dims = [1, 2, 4, 16, 48, 192]
+    vals_1d = [
+        j2["d_reg_1"]["H1d"]["gain_vs_kernel_c_mean"] * 1000.0,
+        j2["d_reg_2"]["H1d"]["gain_vs_kernel_c_mean"] * 1000.0,
+        j2["d_reg_4"]["H1d"]["gain_vs_kernel_c_mean"] * 1000.0,
+        j2["d_reg_16"]["H1d"]["gain_vs_kernel_c_mean"] * 1000.0,
+        j2["d_reg_48"]["H1d"]["gain_vs_kernel_c_mean"] * 1000.0,
+        -47.0,
+    ]
+    xpos_d = np.arange(len(dims))
+    ax_c.axhline(0.0, color="#0F172A", lw=0.85)
+    ax_c.plot(xpos_d[:5], vals_1d[:5], "-o", color=NAVY, lw=2.1, ms=6, label="1d validation $(a)-(c)$ ($\\times 10^{-3}$ nats/ev)")
+    ax_c.plot([4, 5], [vals_1d[4], -12.0], "--o", color=CRIMSON, lw=1.6, ms=6, label="192-D coupled VICReg/SIGReg (-47.0)")
+    ax_c.axvspan(-0.25, 2.25, color="#CCFBF1", alpha=0.45, label="VIB sweet spot $d_{\\mathrm{reg}}\\in\\{1,2,4\\}$ (1d & 7d > 0)")
+    ax_c.annotate("-47.0", xy=(5, -12.0), xytext=(4.35, -10.5), fontsize=6.9, fontweight="bold", color=CRIMSON)
+
+    j1 = p1["JEPA_1_objective_and_representation"]
+    j4 = p1["JEPA_4_seismic_cycle_span_and_stride"]
+    inset_txt = (
+        "CUDA JEPA-1 & JEPA-4 Ablations:\n"
+        f"• 2-stage frozen JEPA ($\\lambda=1$): 1d +{j1['two_stage_frozen_jepa_probe_lam100']['H1d']['gain_vs_kernel_c_mean']*1e3:.2f} (66.1%), "
+        f"7d +{j1['two_stage_frozen_jepa_probe_lam100']['H7d']['gain_vs_kernel_c_mean']*1e3:.2f} (72.4%)\n"
+        f"• No JEPA ($w=0$ MLE only): 1d {j1['no_jepa_loss_mle_only_w0']['H1d']['gain_vs_kernel_c_mean']*1e3:.2f} (wins drop 62.2% -> 41.4%)\n"
+        "• Legacy pooled 24-Gaussian (M1): -331.5 (1d), -332.1 (7d) [$\\times 10^{-3}$]\n"
+        f"• ComCat span 7d LL/ev: 2006 ({j4['span_2006_2015_s7d']['H7d']['raw_ll_per_ev_mean']:.3f}) -> "
+        f"1994 ({j4['span_1994_2015_s7d']['H7d']['raw_ll_per_ev_mean']:.3f}, +0.060)"
+    )
+    ax_c.text(0.03, 0.05, inset_txt, transform=ax_c.transAxes, ha="left", va="bottom", fontsize=6.45,
+              bbox=dict(boxstyle="round,pad=0.28", fc="#FFFFFF", ec="#CBD5E1", lw=0.8))
+    ax_c.set_xticks(xpos_d)
+    ax_c.set_xticklabels(["1", "2", "4", "16", "48", "192\n(coupled)"], fontsize=7.3)
+    ax_c.set_ylim(-14.5, 8.5)
+    ax_c.set_xlabel("Regime latent bottleneck dimension $d_{\\mathrm{reg}}$")
+    ax_c.set_ylabel("1d $(a)-(c)$ ($\\times 10^{-3}$ nats/ev)")
+    ax_c.set_title("Stein/Akaike VIB bottleneck curve & self-supervised JEPA ablations")
+    ax_c.legend(loc="upper right", fontsize=6.5)
+
+    # -------------------------------------------------------------------------
+    # Panel d: Multi-Agent World-Model Interaction & Pareto Gatekeeper Ablations (Agent-1..3)
+    # -------------------------------------------------------------------------
+    _style_ax(ax_d)
+    _panel_label(ax_d, "d", x=-0.13, y=1.05)
+    p2 = abl["pillar_2_multi_agent_interaction_ablations"]
+    ag2 = p2["Agent_2_l4_gated_evolution_and_jepa_critic"]
+    modes_ag = [
+        ("Full 3-Role Gated\n(JEPA Critic + Configurator)", "full_3role_jepa_critic_configurator_gated", EMERALD),
+        ("Static Unadapted\nProposal (0 Gen)", "static_unadapted_proposal", AMBER),
+        ("Ungated Greedy Agent\n(No Pareto Gatekeeper)", "ungated_greedy_no_pareto_gatekeeper", CRIMSON),
+    ]
+    xa = np.arange(len(modes_ag))
+    err_vals = [ag2[k]["cvar_abs_error_vs_ref"]["mean"] for _, k, _ in modes_ag]
+    k_worst = [ag2[k]["psis_k_hat_worst"] for _, k, _ in modes_ag]
+    k_mean = [ag2[k]["psis_k_hat_mean"] for _, k, _ in modes_ag]
+
+    bw2 = 0.28
+    ax_d.bar(xa - bw2 / 2, err_vals, width=bw2, color=[c for _, _, c in modes_ag], alpha=0.90, label="$|\\widehat{\\mathrm{CVaR}}_{0.99} - \\mathrm{CVaR}_{\\mathrm{ref}}|$")
+    ax_d.bar(xa + bw2 / 2, k_mean, width=bw2, color=NAVY, alpha=0.78, label="Mean PSIS $\\hat{k}$ ($\\leq 0.50$ I5 gate)")
+    ax_d.scatter(xa + bw2 / 2, k_worst, color=CRIMSON, marker="D", s=34, zorder=5, label="Worst-seed PSIS $\\hat{k}_{\\max}$")
+    ax_d.axhline(0.50, color=CRIMSON, ls="--", lw=1.2, label="Invariant I5 PSIS ceiling ($\\hat{k}=0.50$)")
+
+    ax_d.text(
+        0.02, 0.97,
+        "Agent-1 (JEV System-1): 0 output tokens;\n"
+        "  conflict noul=0.94 -> S2; $||\\Delta\\Lambda_{\\mathrm{L0}}||_\\infty = 0.0$\n"
+        "Agent-3 (L0->L5 MPC): H=4 Bellman picks\n"
+        "  6/6 seismic_retrofit vs. H=1 closure",
+        transform=ax_d.transAxes, ha="left", va="top", fontsize=6.15,
+        bbox=dict(boxstyle="round,pad=0.26", fc=WARM, ec=AMBER, lw=0.75),
+    )
+    ax_d.set_xticks(xa)
+    ax_d.set_xticklabels([lbl for lbl, _, _ in modes_ag], fontsize=7.2)
+    ax_d.set_ylim(0.0, 1.30)
+    ax_d.set_ylabel("$\\mathrm{CVaR}_{0.99}$ error / PSIS tail index $\\hat{k}$")
+    ax_d.set_title("Multi-agent Configurator boundary & Pareto gatekeeper ablation")
+    ax_d.legend(loc="upper right", fontsize=6.15, framealpha=0.94)
+
+    fig.tight_layout(w_pad=1.6, h_pad=1.8)
+    _save(fig, "fig7_h9_jepa_forensics_and_agent_ablations")
+    return {
+        "look2_7d_w_test_wins": int(pos_m.sum()),
+        "look2_w13_nats": round(float(dw_look2[13]), 2),
+        "gated_cvar_err": round(err_vals[0], 4),
+        "ungated_cvar_err": round(err_vals[2], 4),
+    }
+
+
 def main() -> None:
-    print("Generating all 8 publication figures for paper/...", flush=True)
+    print("Generating all 9 publication figures for paper/...", flush=True)
     arr = dict(np.load(RES_DIR / "seisgno_hjepa_arrays.npz"))
     ver = json.loads((RES_DIR / "seisgno_hjepa_verification.json").read_text(encoding="utf-8"))
 
@@ -1063,10 +1252,11 @@ def main() -> None:
     make_fig4(arr, ver)
     make_fig5(arr, ver)
     s6 = make_fig6(arr)
+    s7 = make_fig7()
     make_figS1()
     make_figS2(ver)
 
-    print("Summary diagnostics:", json.dumps({**s3, **s6}, indent=2))
+    print("Summary diagnostics:", json.dumps({**s3, **s6, **s7}, indent=2))
 
 
 if __name__ == "__main__":

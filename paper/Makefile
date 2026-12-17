@@ -1,5 +1,5 @@
 # Makefile for EQ-JEPA + SeisGNO Nature npj Manuscript & Supplementary Information
-PYTHON ?= /lus/work/CT10/cad17607/SHARED/AL/venv/bin/python
+PYTHON ?= python3
 PDFLATEX ?= pdflatex -interaction=nonstopmode -halt-on-error
 BIBTEX ?= bibtex
 

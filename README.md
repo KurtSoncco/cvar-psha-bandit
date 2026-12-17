@@ -25,7 +25,8 @@ Neither paper addresses CVaR, portfolio risk, or reward-driven agents. The CVaR 
 | [`docs/`](docs/agentic_psha/) | Architecture specs, L0–L3 verification reports, and presentation decks |
 | [`data/`](data/README.md) | Catalog notes and synthetic DGP documentation |
 | [`scripts/`](scripts/README.md) | CLI wrappers, end-to-end L0→L5 audit/benchmark runners, and plotting scripts |
-| [`tests/`](tests/test_hjepa_g01_g05_and_ingestion.py) | Unit tests for ingestion, L0–L5 invariants, and gate checks |
+| [`tests/`](tests/test_hjepa_g01_g05_and_ingestion.py) | Unit tests for ingestion, L0–L5 invariants, H9 tectonic floor, and multi-agent checks |
+| [`paper/`](paper/README.md) | Self-contained *npj Natural Hazards* manuscript (`main.pdf`, `supplementary.pdf`), 9 figures, and [`COMPREHENSIVE_WORK_EXPLANATION.md`](paper/COMPREHENSIVE_WORK_EXPLANATION.md) |
 
 Library internals:
 

@@ -1,0 +1,61 @@
+{
+  "locked_winner": "1984_s7_lam085",
+  "ranking": [
+    {
+      "config": "1984_s7_lam085",
+      "mean_ll_per_event": -5.08198,
+      "ll_per_ev_H1": -5.9121,
+      "ll_per_ev_H7": -4.25186,
+      "a_minus_c_H1": 0.01219,
+      "a_minus_c_H7": 0.01323
+    },
+    {
+      "config": "1984_s7_w020",
+      "mean_ll_per_event": -5.09104,
+      "ll_per_ev_H1": -5.92381,
+      "ll_per_ev_H7": -4.25826,
+      "a_minus_c_H1": 0.00062,
+      "a_minus_c_H7": 0.00691
+    },
+    {
+      "config": "1984_s14_lam085",
+      "mean_ll_per_event": -5.09129,
+      "ll_per_ev_H1": -5.91589,
+      "ll_per_ev_H7": -4.26669,
+      "a_minus_c_H1": 0.00711,
+      "a_minus_c_H7": 0.00705
+    },
+    {
+      "config": "1984_s14_w020",
+      "mean_ll_per_event": -5.0958,
+      "ll_per_ev_H1": -5.92446,
+      "ll_per_ev_H7": -4.26714,
+      "a_minus_c_H1": -0.00135,
+      "a_minus_c_H7": 0.00661
+    },
+    {
+      "config": "2006_s14_lam085",
+      "mean_ll_per_event": -5.14007,
+      "ll_per_ev_H1": -6.00107,
+      "ll_per_ev_H7": -4.27906,
+      "a_minus_c_H1": -0.00694,
+      "a_minus_c_H7": 0.01102
+    },
+    {
+      "config": "2006_s14_w020",
+      "mean_ll_per_event": -5.14817,
+      "ll_per_ev_H1": -5.98934,
+      "ll_per_ev_H7": -4.307,
+      "a_minus_c_H1": 0.00463,
+      "a_minus_c_H7": -0.01656
+    },
+    {
+      "config": "2006_s14_lam050",
+      "mean_ll_per_event": -5.149,
+      "ll_per_ev_H1": -5.99708,
+      "ll_per_ev_H7": -4.30092,
+      "a_minus_c_H1": -0.00301,
+      "a_minus_c_H7": -0.01055
+    }
+  ]
+}

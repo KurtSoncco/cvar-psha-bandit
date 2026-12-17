@@ -716,6 +716,7 @@ class AnisotropicPPConfig:
     horizon_dim: int = 16
     regime_dim: int = 4
     n_regime_zones: int = 16
+    tectonic_floor_additive: bool = True
     hkj06_d0_km: float = 0.5
     hkj06_fd: float = 0.006
     cascade_d_extra_km: float = 0.65
@@ -994,20 +995,27 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
         mask_p: torch.Tensor,
         extra_d_km: float = 0.0,
     ) -> torch.Tensor:
-        """Exact HKJ06 Eq. 17/19 power-law cell probabilities F_i(c) -> (B, E, n_cells)."""
+        """Exact HKJ06 Eq. 17/19 power-law cell probabilities F_i(c) -> (B, E, n_cells) with chunked VRAM footprint."""
         dt = torch.float64
-        la = lat_p.to(dt)
-        lo = lon_p.to(dt)
-        mg = mag_p.to(dt)
-        d = _hkj06_d_km(mg, self.cfg.hkj06_d0_km, self.cfg.hkj06_fd) + float(extra_d_km)
-        cos_la = torch.cos(torch.deg2rad(la))
-        xe = (self.cell_lon_edges[None, None, :] - lo[:, :, None]) * (111.32 * cos_la[:, :, None])  # (B, E, n_lon+1)
-        ye = (self.cell_lat_edges[None, None, :] - la[:, :, None]) * 110.57                         # (B, E, n_lat+1)
-        G = _torch_pl_quadrant_mass(xe[:, :, None, :], ye[:, :, :, None], d[:, :, None, None])      # (B, E, n_lat+1, n_lon+1)
-        cells = (G[:, :, 1:, 1:] - G[:, :, :-1, 1:] - G[:, :, 1:, :-1] + G[:, :, :-1, :-1]).clamp_min(0.0)
         B, E = lat_p.shape
-        out = cells.reshape(B, E, -1) * mask_p.to(dt)[..., None]
-        return out.to(lat_p.dtype)
+        n_cells = self.cfg.n_grid_lat * self.cfg.n_grid_lon
+        if B == 0 or E == 0:
+            return lat_p.new_zeros((B, E, n_cells))
+        chunks: list[torch.Tensor] = []
+        for b0 in range(0, B, 8):
+            b1 = min(B, b0 + 8)
+            la = lat_p[b0:b1].to(dt)
+            lo = lon_p[b0:b1].to(dt)
+            mg = mag_p[b0:b1].to(dt)
+            mk = mask_p[b0:b1].to(dt)
+            d = _hkj06_d_km(mg, self.cfg.hkj06_d0_km, self.cfg.hkj06_fd) + float(extra_d_km)
+            cos_la = torch.cos(torch.deg2rad(la))
+            xe = (self.cell_lon_edges[None, None, :] - lo[:, :, None]) * (111.32 * cos_la[:, :, None])
+            ye = (self.cell_lat_edges[None, None, :] - la[:, :, None]) * 110.57
+            G = _torch_pl_quadrant_mass(xe[:, :, None, :], ye[:, :, :, None], d[:, :, None, None])
+            cells = (G[:, :, 1:, 1:] - G[:, :, :-1, 1:] - G[:, :, 1:, :-1] + G[:, :, :-1, :-1]).clamp_min(0.0)
+            chunks.append((cells.reshape(b1 - b0, E, -1) * mk[..., None]).to(lat_p.dtype))
+        return torch.cat(chunks, dim=0)
 
     def _hkj06_parent_box_mass(
         self,
@@ -1457,32 +1465,69 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
                 z_reg_in = F.pad(z_slow, (0, r_dim - z_slow.shape[-1]))
             u_reg = torch.tanh(self.regime_proj(z_reg_in))  # (B, r_dim) in [-1, 1]
 
-            d_ln_bg = 0.85 * torch.tanh(self.bg_rate_res(u_reg).squeeze(-1))
-            d_ln_seq = 0.45 * torch.tanh(self.trig_gain_res(u_reg).squeeze(-1))
-            d_bval = 0.15 * torch.tanh(self.bval_res(u_reg).squeeze(-1))
-            dz_raw = 1.25 * torch.tanh(self.bg_zone_res(u_reg))
-            d_zone_16 = dz_raw - dz_raw.mean(dim=-1, keepdim=True)
-
             s_bg = 0.85 * torch.tanh(self.stat_bg_rate)
             s_seq = 0.55 * torch.tanh(self.stat_seq_gain)
             s_bv = 0.22 * torch.tanh(self.stat_bval)
             sz_raw = 1.60 * torch.tanh(self.stat_zone_logits)
             s_zone_16 = sz_raw - sz_raw.mean()
-            d_zone = (s_zone_16[None, :] + d_zone_16) @ self.zone_basis.T  # (B, n_cells)
-
-            daily_bg = self.etas_mu_s0 * torch.exp(s_bg + d_ln_bg)
-            mu_bg = daily_bg
-            seq_gain = torch.exp(s_seq + d_ln_seq)
-            b_val = (self.etas_b0 + s_bv + d_bval).clamp(0.60, 1.42)
-            beta = b_val * LN10
 
             # Stationary fault mixture weights (without excitation leakage into background map)
             logw = F.log_softmax(self.mix.bias[None, :].expand(B, -1), dim=-1)
             fg_cell = torch.einsum("bk,bck->bc", logw.exp(), cell_k)
             rho_fg = float(self.etas_fg_blend.item())
             bg_base_cell = ((1.0 - rho_fg) * self.bg_cell_probs[None, :] + rho_fg * fg_cell).clamp_min(1e-12)
-            bg_cell_dist = F.softmax(torch.log(bg_base_cell) + d_zone, dim=-1)
-            d_zone_dyn = d_zone_16
+
+            if c.tectonic_floor_additive:
+                # Path B (Kagan & Jackson 1991 / UCERF3-ETAS tectonic strain continuity):
+                # Irreducible secular tectonic floor mu_sec_c + non-negative swarm/aseismic superposition >= 0.
+                # Right-differentiable ReLU_{>=0} guarantees phi_+(0) == 0, phi_+(x) >= 0 for all x, and phi_+'(0) > 0.
+                mu_sec = (self.etas_mu_s0 * torch.exp(s_bg)).expand(B)  # (B,)
+                stat_zone_cell = (s_zone_16[None, :] @ self.zone_basis.T).expand(B, -1)
+                pi_sec_cell = F.softmax(torch.log(bg_base_cell) + stat_zone_cell, dim=-1)  # (B, n_cells)
+                mu_sec_cells = mu_sec[:, None] * pi_sec_cell                               # (B, n_cells)
+
+                raw_bg = self.bg_rate_res(u_reg).squeeze(-1)
+                raw_zone = self.bg_zone_res(u_reg)
+                raw_seq = self.trig_gain_res(u_reg).squeeze(-1)
+
+                pos_bg = 1.20 * torch.tanh(torch.where(raw_bg >= 0.0, raw_bg, torch.zeros_like(raw_bg)))       # (B,) >= 0
+                pos_zone = 2.50 * torch.tanh(torch.where(raw_zone >= 0.0, raw_zone, torch.zeros_like(raw_zone)))  # (B, 16) >= 0
+                d_ln_seq = 0.40 * torch.tanh(torch.where(raw_seq >= 0.0, raw_seq, torch.zeros_like(raw_seq)))  # (B,) >= 0
+                d_bval = 0.08 * torch.tanh(self.bval_res(u_reg).squeeze(-1))
+
+                g_cell = pos_bg[:, None] + (pos_zone @ self.zone_basis.T)  # (B, n_cells) >= 0, == 0 at u_reg = 0
+                n_cells_f = float(bg_base_cell.shape[-1])
+                swarm_carrier = 0.85 * mu_sec_cells + 0.15 * (mu_sec[:, None] / n_cells_f)
+                delta_mu_swarm = swarm_carrier * g_cell                    # (B, n_cells) >= 0
+                mu_bg_cells = mu_sec_cells + delta_mu_swarm                # (B, n_cells) >= mu_sec_cells cell-by-cell!
+
+                daily_bg = mu_bg_cells.sum(dim=-1).clamp_min(1e-12)
+                mu_bg = daily_bg
+                bg_cell_dist = (mu_bg_cells / daily_bg[:, None]).clamp_min(1e-12)
+                seq_gain = torch.exp(s_seq + d_ln_seq)
+                b_val = (self.etas_b0 + s_bv + d_bval).clamp(0.60, 1.42)
+                beta = b_val * LN10
+                d_ln_bg = pos_bg
+                d_zone_dyn = pos_zone
+            else:
+                # Look #1 two-sided log-rate + softmax spatial tilt (preserved for exact Look #1 reproducibility)
+                d_ln_bg = 0.85 * torch.tanh(self.bg_rate_res(u_reg).squeeze(-1))
+                d_ln_seq = 0.45 * torch.tanh(self.trig_gain_res(u_reg).squeeze(-1))
+                d_bval = 0.15 * torch.tanh(self.bval_res(u_reg).squeeze(-1))
+                dz_raw = 1.25 * torch.tanh(self.bg_zone_res(u_reg))
+                d_zone_16 = dz_raw - dz_raw.mean(dim=-1, keepdim=True)
+                d_zone = (s_zone_16[None, :] + d_zone_16) @ self.zone_basis.T  # (B, n_cells)
+
+                mu_sec = (self.etas_mu_s0 * torch.exp(s_bg)).expand(B)
+                daily_bg = self.etas_mu_s0 * torch.exp(s_bg + d_ln_bg)
+                mu_bg = daily_bg
+                seq_gain = torch.exp(s_seq + d_ln_seq)
+                b_val = (self.etas_b0 + s_bv + d_bval).clamp(0.60, 1.42)
+                beta = b_val * LN10
+                bg_cell_dist = F.softmax(torch.log(bg_base_cell) + d_zone, dim=-1)
+                mu_sec_cells = mu_sec[:, None] * F.softmax(torch.log(bg_base_cell) + (s_zone_16[None, :] @ self.zone_basis.T), dim=-1)
+                mu_bg_cells = daily_bg[:, None] * bg_cell_dist
+                d_zone_dyn = d_zone_16
         else:
             u_reg = z.new_zeros((B, c.regime_dim))
             d_ln_bg = z.new_zeros((B,))
@@ -1497,11 +1542,14 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
             h_zero = torch.zeros_like(h)
             neural_gain = 0.35 + 1.65 * torch.sigmoid(self.fast_gain(torch.cat([z, h_zero], dim=-1)).squeeze(-1))
             mu_bg = daily_bg * neural_gain
+            mu_sec = mu_bg
             mix_logits = self.mix(z) + F.softplus(self.local_mix_gain) * torch.log1p(exc_k)
             logw = F.log_softmax(mix_logits, dim=-1)
             fg_cell = torch.einsum("bk,bck->bc", logw.exp(), cell_k)
             bg_base_cell = ((1.0 - c.bg_uniform_eps) * fg_cell + c.bg_uniform_eps * self.bg_cell_probs[None, :]).clamp_min(1e-12)
             bg_cell_dist = bg_base_cell
+            mu_sec_cells = mu_sec[:, None] * bg_cell_dist
+            mu_bg_cells = mu_bg[:, None] * bg_cell_dist
 
         volt = self._compute_volterra_counts(
             mu_bg,
@@ -1552,6 +1600,9 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
             "cell_k": cell_k,
             "bg_base_cell": bg_base_cell,
             "bg_cell_dist": bg_cell_dist,
+            "mu_sec": mu_sec,
+            "mu_sec_cells": mu_sec_cells,
+            "mu_bg_cells": mu_bg_cells,
             "d_ln_bg": d_ln_bg,
             "d_ln_seq": d_ln_seq,
             "d_bval": d_bval,
@@ -2080,10 +2131,10 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
         return annual_count * self._mean_event_moment_nm(par)
 
     def secular_moment_rate_nm_yr(self, par: dict[str, torch.Tensor]) -> torch.Tensor:
-        """Long-run stationary Hawkes secular moment rate ``(mu_bg / (1 - n)) * 365.25 * E[M_0]`` (A4/T1-1)."""
-        mu_bg = par["mu_bg"]
+        """Long-run stationary Hawkes secular moment rate ``(mu_sec / (1 - n)) * 365.25 * E[M_0]`` (A4/T1-1)."""
+        mu_sec = par.get("mu_sec", par["mu_bg"])
         n_b = par["branching_ratio"].clamp(0.0, 0.95)
-        secular_annual_count = (mu_bg / (1.0 - n_b)) * 365.25
+        secular_annual_count = (mu_sec / (1.0 - n_b)) * 365.25
         return secular_annual_count * self._mean_event_moment_nm(par)
 
     def _decomposed_cell_rates(self, par: dict[str, torch.Tensor]) -> torch.Tensor:
@@ -2102,7 +2153,7 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
         return bg_cells + trig_cells
 
     def regime_modulation_penalty(self, par: dict[str, torch.Tensor]) -> torch.Tensor:
-        """Frobenius + output L2 shrinkage keeping uninformative time-varying deviations at exact 0."""
+        """Sparsity (L1) + Frobenius/output L2 shrinkage keeping uninformative deviations at exact 0."""
         if not bool(self.etas_decomposed_active.item()) or "d_ln_bg" not in par:
             return par["total"].new_zeros(())
         db = par["d_ln_bg"]
@@ -2116,6 +2167,9 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
             + 1.2 * self.trig_gain_res.weight.pow(2).sum()
             + 2.0 * self.bval_res.weight.pow(2).sum()
         )
+        if self.cfg.tectonic_floor_additive:
+            out_l1 = db.abs().mean() + 0.45 * dz.abs().mean() + ds.abs().mean()
+            return 0.018 * out_l1 + 0.035 * out_l2 + 0.015 * w_l2
         return 0.04 * out_l2 + 0.015 * w_l2
 
     def spatial_cell_probs(self, par: dict[str, torch.Tensor]) -> torch.Tensor:

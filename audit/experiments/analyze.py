@@ -75,3 +75,43 @@ for H in (7.0, 1.0):
     lo, hi = np.percentile(bs, [2.5, 97.5])
     verdict = "BETTER" if lo > 0 else ("WORSE" if hi < 0 else "not resolved")
     print(f"  {H:g} d, JEPA - ETASLite: {point:+.3f}, block-bootstrap 95% [{lo:+.3f}, {hi:+.3f}] -> {verdict}")
+
+# ---- Post-Diagnosis Decomposed Hawkes-Volterra + VIB Innovation-JEPA Pre-Registered Suite ----
+if (RES / "c2_synthetic_positive_decomposed.jsonl").exists():
+    print("\n=== POST-DIAGNOSIS DECOMPOSED HAWKES-VOLTERRA + VIB INNOVATION-JEPA ===")
+    for name, label in (
+        ("c2_synthetic_positive_decomposed.jsonl", "Gate A C2+ synthetic, hidden regime ON (VIB z_reg + step-invariant EMA)"),
+        ("c2_synthetic_negative_decomposed.jsonl", "Gate A C2- synthetic, hidden regime OFF (overfitting tax check)"),
+    ):
+        print(label + ":")
+        rows_d = load(name)
+        R = sorted([r for r in rows_d if "a" in r], key=lambda r: r["seed"])
+        paired(np.array([r["a"]["ig_per_event"] for r in R]), np.array([r["c"]["ig_per_event"] for r in R]), "7 d, JEPA - kernel")
+        d = [r["d"]["ig_per_event"] for r in rows_d if "d" in r]
+        if d:
+            print(f"    fitted ETASLite IG {d[0]:.4f} vs JEPA mean {np.mean([r['a']['ig_per_event'] for r in R]):.4f}")
+
+for fname, title in (
+    ("h9_decomposed_1984_s7_lam085_2019_2024.jsonl", "Gate C Primary Locked Validation Winner (1984-2018 ComCat, s=7d, lam=0.85) on 2019-2024"),
+    ("h9_decomposed_locked_2019_2024.jsonl", "Gate C 2006-Split Tuned Ablation (2006-2018, s=14d, lam=0.85) on 2019-2024"),
+    ("h9_decomposed_repo2006_w020_2019_2024.jsonl", "Gate C 2006-Split Repo-Weight Ablation (2006-2018, s=14d, w=0.20) on 2019-2024"),
+):
+    if not (RES / fname).exists():
+        continue
+    print("\n" + title + ":")
+    rows_c = load(fname)
+    rng_c = np.random.default_rng(20261216)
+    for H in (1.0, 7.0):
+        R = sorted([r for r in rows_c if r.get("H") == H and "a" in r], key=lambda r: r["seed"])
+        et = [r for r in rows_c if r.get("H") == H and "d" in r][0]["d"]
+        A = np.array([r["a"]["ll_w"] for r in R]); D = np.array(et["ll_w"]); N = np.array(et["n_w"]); n_win = len(N)
+        paired(np.array([r["a"]["ig_per_event"] for r in R]), np.array([r["c"]["ig_per_event"] for r in R]), f"{H:g} d, JEPA - kernel")
+        point = ((A - D[None]).sum(1) / N.sum()).mean()
+        L = 4; nb = int(np.ceil(n_win / L)); starts = np.arange(n_win - L + 1); bs = []
+        for _ in range(10000):
+            st = rng_c.choice(starts, nb); idx = (st[:, None] + np.arange(L)[None]).ravel()[:n_win]
+            ss = rng_c.integers(0, len(R), len(R))
+            bs.append(((A[ss][:, idx] - D[idx][None]).sum(1) / N[idx].sum()).mean())
+        lo, hi = np.percentile(bs, [2.5, 97.5])
+        verdict = "BETTER" if lo > 0 else ("WORSE" if hi < 0 else "not resolved")
+        print(f"  {H:g} d, JEPA - ETASLite: {point:+.4f} (JEPA {np.mean([r['a']['ig_per_event'] for r in R]):.4f} vs ETAS {et['ig_per_event']:.4f}), block-bootstrap 95% [{lo:+.4f}, {hi:+.4f}] -> {verdict}")

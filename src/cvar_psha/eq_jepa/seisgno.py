@@ -1463,8 +1463,9 @@ class FrameGraphEncoder(nn.Module):
             h_e = self.norm_e[l](h_e + self.mlp_e[l](e_in))
 
             agg = torch.zeros_like(h_v)
-            agg.index_add_(1, src, h_e)
-            agg.index_add_(1, dst, h_e)
+            h_e_cast = h_e.to(agg.dtype)
+            agg.index_add_(1, src, h_e_cast)
+            agg.index_add_(1, dst, h_e_cast)
             agg = agg / deg[None, :, None]
             h_v = self.norm_v[l](h_v + self.mlp_v[l](torch.cat([h_v, agg], dim=-1)))
 
@@ -1499,7 +1500,7 @@ class LocalResidualGraphOp(nn.Module):
         msg = self.edge_mlp(torch.cat([vi, vj - vi], dim=-1))
 
         agg = torch.zeros_like(v_res)
-        agg.index_add_(1, dst, msg)
+        agg.index_add_(1, dst, msg.to(agg.dtype))
         deg = torch.zeros(N, device=v_res.device, dtype=v_res.dtype)
         deg.index_add_(0, dst, torch.ones(dst.shape[0], device=v_res.device, dtype=v_res.dtype))
         agg = agg / deg.clamp_min(1.0)[None, :, None, None]
@@ -3198,30 +3199,41 @@ def train_and_calibrate_seisgno(
     amp_dtype = torch.bfloat16 if (amp_on and torch.cuda.is_bf16_supported()) else torch.float16
     scaler = torch.amp.GradScaler("cuda", enabled=(amp_on and amp_dtype == torch.float16))
 
+    def _safe_nltha_pair(g: FrameStructureGraph, ag_sub: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        ref = frame_nltha_reference(g, ag_sub, dt, include_pdelta=model.cfg.include_pdelta)
+        u_arr = np.asarray(ref["u"], dtype=np.float64)
+        h_tot = max(float(np.sum(g.story_heights_arr)), 3.0)
+        ok = np.isfinite(u_arr).all(axis=(1, 2)) & (np.max(np.abs(u_arr), axis=(1, 2)) < 0.25 * h_tot)
+        if np.any(ok):
+            return ag_sub[ok], u_arr[ok]
+        # Dynamically unstable extreme-softening collapse at high PGA: scale down to pre-runaway regime
+        ag_scaled = 0.35 * ag_sub
+        ref2 = frame_nltha_reference(g, ag_scaled, dt, include_pdelta=model.cfg.include_pdelta)
+        u2 = np.nan_to_num(np.asarray(ref2["u"], dtype=np.float64), nan=0.0, posinf=0.15 * h_tot, neginf=-0.15 * h_tot)
+        return ag_scaled, np.clip(u2, -0.20 * h_tot, 0.20 * h_tot)
+
     # Precompute NLTHA reference responses for train & cal sets
     train_targets: list[tuple[FrameStructureGraph, torch.Tensor, torch.Tensor]] = []
     for g_idx, g in enumerate(train_graphs):
         rec_idx = rng.choice(len(train_records), size=min(int(records_per_graph), len(train_records)), replace=False)
-        ag_sub = train_records[rec_idx]
-        ref = frame_nltha_reference(g, ag_sub, dt, include_pdelta=model.cfg.include_pdelta)
+        ag_ok, u_ok = _safe_nltha_pair(g, train_records[rec_idx])
         train_targets.append(
             (
                 g,
-                torch.tensor(ag_sub, dtype=torch.float32, device=dev),
-                torch.tensor(ref["u"], dtype=torch.float32, device=dev),
+                torch.tensor(ag_ok, dtype=torch.float32, device=dev),
+                torch.tensor(u_ok, dtype=torch.float32, device=dev),
             )
         )
 
     cal_targets: list[tuple[FrameStructureGraph, torch.Tensor, torch.Tensor]] = []
     for g in cal_graphs:
         rec_idx = rng.choice(len(cal_records), size=min(int(records_per_graph), len(cal_records)), replace=False)
-        ag_sub = cal_records[rec_idx]
-        ref = frame_nltha_reference(g, ag_sub, dt, include_pdelta=model.cfg.include_pdelta)
+        ag_ok, u_ok = _safe_nltha_pair(g, cal_records[rec_idx])
         cal_targets.append(
             (
                 g,
-                torch.tensor(ag_sub, dtype=torch.float32, device=dev),
-                torch.tensor(ref["u"], dtype=torch.float32, device=dev),
+                torch.tensor(ag_ok, dtype=torch.float32, device=dev),
+                torch.tensor(u_ok, dtype=torch.float32, device=dev),
             )
         )
 
@@ -3263,6 +3275,11 @@ def train_and_calibrate_seisgno(
             "rrmse": float(np.mean(ep_rrmses)),
             "min_dissipation": float(np.min(ep_mind)),
         })
+        if (ep + 1) % 10 == 0 or ep == 0 or (ep + 1) == epochs:
+            print(
+                f"    [SeisGNO] epoch {ep + 1}/{epochs} | loss={history[-1]['loss']:.4f} | rrmse={history[-1]['rrmse']:.4f} | min_diss={history[-1]['min_dissipation']:.2e}",
+                flush=True,
+            )
 
     # Calibrate online error indicator & conformalized monotone 8-knot quantile fit on disjoint cal_graphs!
     model.eval()

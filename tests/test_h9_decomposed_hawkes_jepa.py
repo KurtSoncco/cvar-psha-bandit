@@ -194,3 +194,64 @@ def test_strict_causality_zero_future_leakage_and_loss_backward():
     assert float(model.reg_head.weight.grad.abs().sum()) > 0.0
     assert model.pp_head.bg_zone_res.weight.grad is not None
     assert float(model.pp_head.bg_zone_res.weight.grad.abs().sum()) > 0.0
+
+
+def test_additive_tectonic_floor_cellwise_monotonicity():
+    """Path B: prove mu_bg_c(u_reg) >= mu_bg_c(0) == mu_sec_c for all 440 cells and arbitrary u_reg."""
+    events, t0 = _make_clustered_synth_catalog(seed=77, n_days=180)
+    ds = MultiScaleCatalogDataset(events, [t0 + timedelta(days=120.0)], horizons_days=7.0)
+    item = ds[0]
+
+    pp_cfg = AnisotropicPPConfig(
+        dim_slow=16,
+        dim_fast=32,
+        n_components=8,
+        n_grid_lat=20,
+        n_grid_lon=22,
+        tectonic_floor_additive=True,
+    )
+    head = AnisotropicPointProcessHead(pp_cfg)
+    head.fit_etas_anchor([item], [0])
+
+    # Populate non-trivial readout & stationary weights (including strong negative entries)
+    gen = torch.Generator().manual_seed(2026)
+    with torch.no_grad():
+        head.stat_bg_rate.fill_(-0.25)
+        head.stat_zone_logits.copy_(torch.randn(pp_cfg.n_regime_zones, generator=gen) * 0.6)
+        head.bg_rate_res.weight.copy_(torch.randn_like(head.bg_rate_res.weight, generator=gen) * 1.5)
+        head.bg_zone_res.weight.copy_(torch.randn_like(head.bg_zone_res.weight, generator=gen) * 2.0)
+        head.trig_gain_res.weight.copy_(torch.randn_like(head.trig_gain_res.weight, generator=gen) * 1.2)
+        head.bval_res.weight.fill_(0.0)  # isolate total cell rate (mag-summed) monotonicity
+
+    B = 128
+    z_zero_s = torch.zeros(1, 16)
+    z_zero_f = torch.zeros(1, 32)
+    z_arb_s = torch.randn(B, 16, generator=gen) * 4.0
+    z_arb_f = torch.randn(B, 32, generator=gen) * 4.0
+    p_ev = item["parent_events"][None]
+    p_mk = item["parent_mask"][None]
+    mag_edges = torch.tensor([2.8, 3.5, 4.5, 5.5, 8.5])
+
+    head.eval()
+    with torch.no_grad():
+        par_0 = head(z_zero_s, z_zero_f, torch.tensor([7.0]), events=p_ev, event_mask=p_mk)
+        par_u = head(z_arb_s, z_arb_f, torch.full((B,), 7.0), events=p_ev.expand(B, -1, -1), event_mask=p_mk.expand(B, -1))
+        rates_0 = head.grid_rates(par_0, mag_edges).sum(dim=-1)  # (1, 440)
+        rates_u = head.grid_rates(par_u, mag_edges).sum(dim=-1)  # (B, 440)
+
+    assert par_0["mu_bg_cells"].shape == (1, 440)
+    assert par_u["mu_bg_cells"].shape == (B, 440)
+    # Exact zero-origin identity: mu_bg_c(0) == mu_sec_c across all 440 cells
+    np.testing.assert_allclose(
+        par_0["mu_bg_cells"].numpy(),
+        par_0["mu_sec_cells"].numpy(),
+        rtol=1e-6,
+        atol=1e-8,
+    )
+    # Strict cell-by-cell secular floor monotonicity across all 128 adversarial latents and all 440 cells:
+    # activating a swarm anywhere NEVER steals hazard from quiet locked faults!
+    min_diff_bg = float((par_u["mu_bg_cells"] - par_0["mu_bg_cells"]).min().item())
+    min_diff_tot = float((rates_u - rates_0).min().item())
+    assert min_diff_bg >= -1e-7, f"Secular floor violated: min(mu_bg_c(u) - mu_bg_c(0)) = {min_diff_bg}"
+    assert min_diff_tot >= -1e-6, f"Total cell rate violated floor: min(rate_c(u) - rate_c(0)) = {min_diff_tot}"
+    assert float((par_u["mu_bg_cells"] - par_0["mu_bg_cells"]).max().item()) > 1e-4

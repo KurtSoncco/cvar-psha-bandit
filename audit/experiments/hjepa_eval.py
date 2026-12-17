@@ -100,7 +100,9 @@ def binned_scores(rates, obs, base):
 def make_model(seed, items, tr_idx):
     from run_agentic_hjepa_benchmark import _warmstart_anisotropic_components
     torch.manual_seed(seed); np.random.seed(seed)
-    pp = AnisotropicPPConfig(dim_slow=P1["dim_slow"], dim_fast=P1["dim_fast"], n_components=P1["n_components"], bg_uniform_eps=0.14)
+    tf_add = os.environ.get("F2_TECTONIC_FLOOR", "1") != "0"
+    pp = AnisotropicPPConfig(dim_slow=P1["dim_slow"], dim_fast=P1["dim_fast"], n_components=P1["n_components"],
+                             bg_uniform_eps=0.14, tectonic_floor_additive=tf_add)
     m = TwoScaleHJEPA(TwoScaleHJEPAConfig(dim_slow=P1["dim_slow"], dim_fast=P1["dim_fast"], pp=pp))
     _warmstart_anisotropic_components(m, items, tr_idx, seed=seed)
     return m

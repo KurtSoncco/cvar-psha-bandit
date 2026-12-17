@@ -8,7 +8,7 @@
 
 set -euo pipefail
 
-REMOTE_HOST="${1:-ubuntu@170.9.21.84}"
+REMOTE_HOST="${1:-ubuntu@170.9.17.255}"
 REMOTE_DIR="${2:-/home/ubuntu/eqjepa_unified}"
 
 echo "[1/4] Syncing unified eqjepa codebase & California catalog/spectra data to ${REMOTE_HOST}:${REMOTE_DIR} ..."

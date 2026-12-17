@@ -1761,9 +1761,9 @@ class MemberGSMHysteresisPICNN(nn.Module):
             self.b1_head.bias.fill_(-0.5)
 
     def _picnn_weights(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        W_r0 = F.softplus(self.raw_w_r0)               # (M, W) >= 0
-        W_a1 = F.softplus(self.raw_w_a1)               # (W, W) >= 0
-        W_r1 = F.softplus(self.raw_w_r1)               # (M, W) >= 0
+        W_r0 = F.softplus(self.raw_w_r0) + 1e-2        # (M, W) >= 1e-2 (prevents PICNN float32 dead-zone collapse)
+        W_a1 = F.softplus(self.raw_w_a1) + 1e-2        # (W, W) >= 1e-2
+        W_r1 = F.softplus(self.raw_w_r1) + 1e-2        # (M, W) >= 1e-2
         w_out = F.softplus(self.raw_w_out) + 1e-3      # (W, 1) > 0
         return W_r0, W_a1, W_r1, w_out
 
@@ -1935,8 +1935,8 @@ class MemberGSMHysteresisPICNN(nn.Module):
         # Edge-conditioned PICNN biases, yield thresholds, and coupling matrices (computed once!)
         y0 = 1.0 + 0.2 * torch.tanh(self.y0_head(h_e))                              # (B, E, 2) in [0.8, 1.2]
         c_beta = (F.softplus(self.c_beta_head(h_e)) + 1e-3).view(B, E, 2, 2)        # (B, E, 2, 2) > 0
-        b0 = self.b0_head(h_e)                                                      # (B, E, W)
-        b1 = self.b1_head(h_e)                                                      # (B, E, W)
+        b0 = 2.5 * torch.tanh(self.b0_head(h_e) / 2.5)                              # (B, E, W) in [-2.5, 2.5]
+        b1 = 2.5 * torch.tanh(self.b1_head(h_e) / 2.5)                              # (B, E, W) in [-2.5, 2.5]
 
         # Hoist time-invariant PICNN weights, origin baseline (f(0), grad_r f(0)), and fh_grad_net(0)!
         picnn_w = self._picnn_weights()
@@ -3240,8 +3240,8 @@ def train_and_calibrate_seisgno(
     # Fit training modal descriptor distribution for Mahalanobis d_M
     model.error_monitor.fit_modal_distribution(train_graphs)
 
-    opt = torch.optim.AdamW(model.parameters(), lr=min(float(lr), 1.8e-3), weight_decay=1e-4)
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1), eta_min=1.5e-4)
+    opt = torch.optim.AdamW(model.parameters(), lr=min(float(lr), 1.5e-3), weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(epochs, 1), eta_min=1.2e-4)
 
     history: list[dict[str, float]] = []
     best_loss = float("inf")
@@ -3267,11 +3267,10 @@ def train_and_calibrate_seisgno(
                 scaler.update()
             else:
                 loss.backward()
-                grads_ok = all((p.grad is None or bool(torch.isfinite(p.grad).all())) for p in model.parameters())
-                if not grads_ok:
+                total_gn = torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
+                if not bool(torch.isfinite(total_gn)):
                     opt.zero_grad()
                     continue
-                torch.nn.utils.clip_grad_norm_(model.parameters(), 0.5)
                 opt.step()
             ep_losses.append(stats["loss"])
             ep_rrmses.append(stats["rrmse"])
@@ -3283,11 +3282,12 @@ def train_and_calibrate_seisgno(
         if mean_ep_loss < best_loss:
             best_loss = mean_ep_loss
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
-        elif ep >= 5 and mean_ep_loss > best_loss * 1.08:
-            # Elastic yield-gate dead-zone rollback: restore best state and damp optimizer LR by 0.6x
+        elif ep >= 2 and mean_ep_loss > best_loss * 1.05:
+            # Elastic yield-gate dead-zone rollback: restore best state, clear stale AdamW momentum, and damp LR
             model.load_state_dict({k: v.to(dev) for k, v in best_state.items()}, strict=True)
+            opt.state.clear()
             for pg in opt.param_groups:
-                pg["lr"] = max(float(pg["lr"]) * 0.6, 1.0e-4)
+                pg["lr"] = max(float(pg["lr"]) * 0.65, 1.0e-4)
         history.append({
             "epoch": ep + 1,
             "loss": mean_ep_loss,
@@ -3295,7 +3295,7 @@ def train_and_calibrate_seisgno(
             "best_loss": best_loss,
             "min_dissipation": min_ep_diss,
         })
-        if (ep + 1) % 10 == 0 or ep == 0 or (ep + 1) == epochs:
+        if (ep + 1) % 5 == 0 or ep == 0 or (ep + 1) == epochs:
             print(
                 f"    [SeisGNO] epoch {ep + 1}/{epochs} | loss={history[-1]['loss']:.4f} (best={best_loss:.4f}) | rrmse={history[-1]['rrmse']:.4f} | min_diss={history[-1]['min_dissipation']:.2e}",
                 flush=True,

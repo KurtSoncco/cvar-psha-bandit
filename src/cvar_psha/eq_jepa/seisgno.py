@@ -2615,6 +2615,7 @@ class SeisGNO(nn.Module):
             alpha=c.alpha_conf,
             e_tol=c.e_tol,
         )
+        self._train_z_dec_override: int | None = None
 
     @staticmethod
     def linear_modal_response(
@@ -2799,8 +2800,14 @@ class SeisGNO(nn.Module):
 
         # 4. Picard sweeps resolving u <-> z coupling (§2.2)
         # T1-2: step-by-step z_decimation=1 in causal_mode prevents future interpolation lookahead at any t_cut.
-        z_dec_use = 1 if self.cfg.causal_mode else self.cfg.z_decimation
-        n_sub_use = 1 if self.cfg.causal_mode else self.cfg.n_substeps
+        # During training warmup epochs, an explicit coarse-to-fine stride override accelerates ODE sweeps ~4x
+        # before exact z_decimation=1 fine-tuning and eval/conformal calibration.
+        if self.training and getattr(self, "_train_z_dec_override", None) is not None:
+            z_dec_use = max(1, int(self._train_z_dec_override))
+            n_sub_use = 1
+        else:
+            z_dec_use = 1 if self.cfg.causal_mode else self.cfg.z_decimation
+            n_sub_use = 1 if self.cfg.causal_mode else self.cfg.n_substeps
         u_cur = u_lin
         hyst_out: dict[str, torch.Tensor] = {}
         w_prev = torch.zeros_like(u_lin)
@@ -3246,8 +3253,18 @@ def train_and_calibrate_seisgno(
     history: list[dict[str, float]] = []
     best_loss = float("inf")
     best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+    exact_finetune_epochs = 8 if (epochs >= 16 and model.cfg.causal_mode) else epochs
+    exact_start_ep = max(0, epochs - exact_finetune_epochs)
+    exact_stall_epochs = 0
     model.train()
     for ep in range(epochs):
+        if ep < exact_start_ep:
+            model._train_z_dec_override = 4
+        else:
+            if ep == exact_start_ep and exact_start_ep > 0:
+                model.load_state_dict({k: v.to(dev) for k, v in best_state.items()}, strict=True)
+                best_loss = float("inf")
+            model._train_z_dec_override = None
         ep_losses, ep_rrmses, ep_mind = [], [], []
         order = rng.permutation(len(train_targets))
         for idx in order:
@@ -3279,28 +3296,43 @@ def train_and_calibrate_seisgno(
         mean_ep_loss = float(np.mean(ep_losses)) if ep_losses else float("inf")
         mean_ep_rrmse = float(np.mean(ep_rrmses)) if ep_rrmses else 1.0
         min_ep_diss = float(np.min(ep_mind)) if ep_mind else 0.0
+        prev_best = best_loss
         if mean_ep_loss < best_loss:
             best_loss = mean_ep_loss
             best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
+            if ep >= exact_start_ep and math.isfinite(prev_best) and (prev_best - mean_ep_loss) / max(abs(prev_best), 1e-6) < 0.0025:
+                exact_stall_epochs += 1
+            else:
+                exact_stall_epochs = 0
         elif ep >= 2 and mean_ep_loss > best_loss * 1.05:
             # Elastic yield-gate dead-zone rollback: restore best state, clear stale AdamW momentum, and damp LR
             model.load_state_dict({k: v.to(dev) for k, v in best_state.items()}, strict=True)
             opt.state.clear()
             for pg in opt.param_groups:
                 pg["lr"] = max(float(pg["lr"]) * 0.65, 1.0e-4)
+            if ep >= exact_start_ep:
+                exact_stall_epochs += 1
+        elif ep >= exact_start_ep:
+            exact_stall_epochs += 1
+        phase_tag = "exact-dt" if ep >= exact_start_ep else "coarse-dt"
         history.append({
             "epoch": ep + 1,
+            "phase": phase_tag,
             "loss": mean_ep_loss,
             "rrmse": mean_ep_rrmse,
             "best_loss": best_loss,
             "min_dissipation": min_ep_diss,
         })
-        if (ep + 1) % 5 == 0 or ep == 0 or (ep + 1) == epochs:
+        if (ep + 1) % 4 == 0 or ep == 0 or ep == exact_start_ep or (ep + 1) == epochs:
             print(
-                f"    [SeisGNO] epoch {ep + 1}/{epochs} | loss={history[-1]['loss']:.4f} (best={best_loss:.4f}) | rrmse={history[-1]['rrmse']:.4f} | min_diss={history[-1]['min_dissipation']:.2e}",
+                f"    [SeisGNO:{phase_tag}] epoch {ep + 1}/{epochs} | loss={history[-1]['loss']:.4f} (best={best_loss:.4f}) | rrmse={history[-1]['rrmse']:.4f} | min_diss={history[-1]['min_dissipation']:.2e}",
                 flush=True,
             )
+        if ep >= exact_start_ep + 3 and exact_stall_epochs >= 4:
+            print(f"    [SeisGNO] Early-converged at epoch {ep + 1}/{epochs} (best_loss={best_loss:.4f}).", flush=True)
+            break
 
+    model._train_z_dec_override = None
     model.load_state_dict({k: v.to(dev) for k, v in best_state.items()}, strict=True)
 
     # Calibrate online error indicator & conformalized monotone 8-knot quantile fit on disjoint cal_graphs!

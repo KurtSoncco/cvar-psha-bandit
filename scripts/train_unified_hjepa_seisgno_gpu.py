@@ -90,7 +90,7 @@ def main() -> None:
     parser.add_argument("--skip-l0-if-exists", action="store_true", help="Reuse existing l0_hjepa_v5_unified.pt if already trained.")
     parser.add_argument("--smoke-test", action="store_true", help="Run fast end-to-end verification pass.")
     parser.add_argument("--l0-epochs", type=int, default=32)
-    parser.add_argument("--seisgno-epochs", type=int, default=120)
+    parser.add_argument("--seisgno-epochs", type=int, default=32)
     parser.add_argument("--n-train-topologies", type=int, default=64)
     parser.add_argument("--n-cal-topologies", type=int, default=18)
     parser.add_argument("--out-dir", type=str, default="")

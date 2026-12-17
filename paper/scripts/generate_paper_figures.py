@@ -1076,77 +1076,88 @@ def make_fig7() -> dict:
     ax_a, ax_b, ax_c, ax_d = axes[0, 0], axes[0, 1], axes[1, 0], axes[1, 1]
 
     # -------------------------------------------------------------------------
-    # Panel a: Pre-Registered H9 Progression (Pre-Fix vs Untouched Look #1 vs Tectonic-Floor Look #2)
+    # Panel a: L0 Forecasts — Look #0 (Pre-Fix) vs. Locked Look #1 (Primary) & Post-Hoc Look #2
     # -------------------------------------------------------------------------
     _style_ax(ax_a)
     _panel_label(ax_a, "a", x=-0.13, y=1.05)
     metrics_lbl = [
-        "C2- (No Regime\nTax Check)",
+        "C2- (No Regime\nNoise Check)",
         "C2+ (Hidden\nRegime 7d)",
         "1d Test vs.\nETASLite",
         "7d Test vs.\nETASLite",
-        "1d Test vs.\nKernel (c) [x10]",
-        "7d I2-NB vs.\nKernel (c) [x10]",
+        "1d vs. Own\nKernel (c) [x10]",
+        "7d Pooled Pois.\nvs. (c) [x10]",
     ]
-    pre_vals = [-0.186, -0.087, -1.141, 0.045, -0.470, np.nan]
-    l1_vals = [0.0001, 0.0619, 0.1462, 0.2783, 0.0420, 0.0208]
-    l2_vals = [0.0000, 0.0604, 0.1466, 0.2808, 0.0462, 0.0365]
+    pre_vals = [-0.186, -0.087, -1.141, 0.045, -0.470, 0.300]
+    l1_vals = [0.0001, 0.0619, 0.1462, 0.2783, 0.0416, -0.1106]
+    l2_vals = [0.0000, 0.0604, 0.1466, 0.2808, 0.0462, -0.0858]
 
     x_idx = np.arange(len(metrics_lbl))
     bw = 0.25
     ax_a.axhline(0.0, color="#0F172A", lw=0.9, zorder=2)
-    pre_plot = [v if np.isfinite(v) else 0.0 for v in pre_vals]
-    bars_pre = ax_a.bar(x_idx - bw, np.clip(pre_plot, -0.34, 0.34), width=bw, color=CRIMSON, alpha=0.82, label="Pre-fix pooled H-JEPA (C1/C3)")
-    ax_a.bar(x_idx, l1_vals, width=bw, color=TEAL, alpha=0.90, label="Locked Look #1 (untouched)")
-    ax_a.bar(x_idx + bw, l2_vals, width=bw, color=EMERALD, alpha=0.95, label="Tectonic-Floor Look #2")
+    ax_a.bar(x_idx - bw, np.clip(pre_vals, -0.34, 0.34), width=bw, color=CRIMSON, alpha=0.82, label="Look #0: Pre-fix audit (C1/C3)")
+    ax_a.bar(x_idx, l1_vals, width=bw, color=NAVY, alpha=0.92, label="Look #1: Post-audit redesign (2nd look)")
+    ax_a.bar(x_idx + bw, l2_vals, width=bw, color=EMERALD, alpha=0.55, edgecolor=EMERALD, hatch="//", lw=0.8, label="Look #2: Exploratory post-hoc floor (3rd)")
     # Annotate clipped -1.141 and -0.470 bars cleanly below clipped bar bottom
     ax_a.text(2 - bw, -0.352, "-1.141", ha="center", va="top",
               fontsize=6.5, fontweight="bold", color=CRIMSON)
     ax_a.text(4 - bw, -0.352, "-0.470", ha="center", va="top",
               fontsize=6.5, fontweight="bold", color=CRIMSON)
-    bars_pre[-1].set_alpha(0.0)
-    ax_a.set_ylim(-0.41, 0.34)
+    ax_a.text(
+        0.98, 0.97,
+        "Physics kernel (c) carries ~97% of ETASLite gain;\nlearned latent adds +0.004 (1d), -0.011 (7d Pois.)",
+        transform=ax_a.transAxes, ha="right", va="top", fontsize=6.15,
+        bbox=dict(boxstyle="round,pad=0.23", fc=ICE, ec=NAVY, lw=0.7),
+    )
+    ax_a.set_ylim(-0.41, 0.46)
     ax_a.set_xticks(x_idx)
-    ax_a.set_xticklabels(metrics_lbl, fontsize=7.0)
+    ax_a.set_xticklabels(metrics_lbl, fontsize=6.8)
     ax_a.set_ylabel("Out-of-sample $\\Delta\\mathrm{IG}$ (nats / event)")
-    ax_a.set_title("Pre-registered H9 resolution: Look #1 & Look #2 vs. pre-fix")
-    ax_a.legend(loc="upper left", fontsize=6.8)
+    ax_a.set_title("L0 Forecasts: physics kernel carries ~97% of gain over ETASLite")
+    ax_a.legend(loc="upper left", fontsize=6.1, framealpha=0.94)
 
     # -------------------------------------------------------------------------
-    # Panel b: 2019-2024 Per-Window 7-Day Forensic Trajectory (112/154 Wins vs Single w=13 Onset)
+    # Panel b: 2019-2024 Per-Window 7-Day Forensic Trajectory on Look #1 (91/154 Wins vs w=13 Onset)
     # -------------------------------------------------------------------------
+    look1_rows = [
+        json.loads(ln)
+        for ln in (audit_res / "h9_decomposed_1984_s7_lam085_2019_2024.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    r7_l1 = sorted([r for r in look1_rows if float(r.get("H", 0)) == 7.0 and "a" in r], key=lambda r: r["seed"])
+    dw_look1 = (np.array([r["a"]["ll_w"] for r in r7_l1]) - np.array([r["c"]["ll_w"] for r in r7_l1])).mean(axis=0)
+
     _style_ax(ax_b)
     _panel_label(ax_b, "b", x=-0.13, y=1.05)
-    w_idx = np.arange(len(dw_look2))
-    pos_m = dw_look2 > 0
-    # Symlog-style display so both +0.05..+4 nats wins and w=13 (-35.47 nats) are legible
+    w_idx = np.arange(len(dw_look1))
+    pos_m = dw_look1 > 0
     ax_b.axhline(0.0, color="#0F172A", lw=0.85, zorder=2)
-    ax_b.bar(w_idx[pos_m], dw_look2[pos_m], width=0.85, color=EMERALD, alpha=0.88, label="JEPA > Kernel: 112/154 windows (72.7%)")
+    ax_b.bar(w_idx[pos_m], dw_look1[pos_m], width=0.85, color=NAVY, alpha=0.88, label="Look #1 > Kernel (c): 91/154 windows (59.1%)")
     neg_no13 = (~pos_m) & (w_idx != 13)
-    ax_b.bar(w_idx[neg_no13], dw_look2[neg_no13], width=0.85, color=AMBER, alpha=0.80, label="Minor quiet/aftershock deficits (41/154)")
-    ax_b.bar([13], [dw_look2[13]], width=1.4, color=CRIMSON, zorder=4, label="w=13 pre-Ridgecrest M6.4+M7.1 onset (N=1,130)")
+    ax_b.bar(w_idx[neg_no13], dw_look1[neg_no13], width=0.85, color=AMBER, alpha=0.80, label="Other negative windows (62/154)")
+    ax_b.bar([13], [dw_look1[13]], width=1.4, color=CRIMSON, zorder=4, label="w=13 pre-Ridgecrest M6.4+M7.1 onset (N=1,130)")
     ax_b.set_yscale("symlog", linthresh=0.25)
     ax_b.set_ylim(-70.0, 32.0)
     ax_b.annotate(
         f"w = 13 (2019-07-02 -> 07-09): N = 1,130 (35.4% of 6-yr events)\n"
-        f"$\\Delta\\ell_{{13}}$ = {dw_look2[13]:.1f} nats (pre-shock rate ratio a/c = 0.969)",
-        xy=(13, dw_look2[13]), xytext=(30, -42.0),
-        fontsize=6.6, fontweight="bold", color=CRIMSON,
+        f"$\\Delta\\ell_{{13}}$ = {dw_look1[13]:.1f} nats (a/c = 0.965; post-hoc Look #2: {dw_look2[13]:.1f})",
+        xy=(13, dw_look1[13]), xytext=(28, -42.0),
+        fontsize=6.5, fontweight="bold", color=CRIMSON,
         bbox=dict(boxstyle="round,pad=0.25", fc=ROSE, ec=CRIMSON, lw=0.8),
         arrowprops=dict(arrowstyle="->", color=CRIMSON, lw=1.0),
     )
     ax_b.text(
         0.98, 0.96,
-        "CSEP W-test: 112/154 (72.7%), $p = 1.06\\times 10^{-8}$\n"
-        "Excl. w=13 (153 win): $+0.0039$ (8/8 BETTER)\n"
-        "Equal-window (all 154): $+0.0084$ (8/8 BETTER)",
-        transform=ax_b.transAxes, ha="right", va="top", fontsize=6.4,
+        "Look #1 W-test: 91/154 (59.1%), $p = 0.0058$\n"
+        "Excl. w=13 (153 win): $+0.0024$ (7/8 seeds)\n"
+        "(Post-hoc Look #2: 112/154 = 72.7%)",
+        transform=ax_b.transAxes, ha="right", va="top", fontsize=6.3,
         bbox=dict(boxstyle="round,pad=0.26", fc=ICE, ec=NAVY, lw=0.75),
     )
     ax_b.set_xlabel("2019–2024 held-out 14-day issue window index $w \\in \\{0,\\dots,153\\}$")
-    ax_b.set_ylabel("Per-window $\\Delta\\ell_w = \\ell_w^{(a)} - \\ell_w^{(c)}$ (nats, symlog)")
-    ax_b.set_title("Forensic localization of 7-day Poisson deficit to single burst w=13")
-    ax_b.legend(loc="upper left", fontsize=6.1, framealpha=0.94)
+    ax_b.set_ylabel("Look #1 $\\Delta\\ell_w = \\ell_w^{(a)} - \\ell_w^{(c)}$ (nats, symlog)")
+    ax_b.set_title("Look #1 7-day window trajectory: pooled -0.011 comes from w=13")
+    ax_b.legend(loc="upper left", fontsize=6.05, framealpha=0.94)
 
     # -------------------------------------------------------------------------
     # Panel c: 7.08-Hour CUDA H9 JEPA Approach Ablations (Bottleneck Curve & Objective/Span)
@@ -1200,44 +1211,44 @@ def make_fig7() -> dict:
     p2 = abl["pillar_2_multi_agent_interaction_ablations"]
     ag2 = p2["Agent_2_l4_gated_evolution_and_jepa_critic"]
     modes_ag = [
-        ("Full 3-Role Gated\n(JEPA Critic + Configurator)", "full_3role_jepa_critic_configurator_gated", EMERALD),
-        ("Static Unadapted\nProposal (0 Gen)", "static_unadapted_proposal", AMBER),
-        ("Ungated Greedy Agent\n(No Pareto Gatekeeper)", "ungated_greedy_no_pareto_gatekeeper", CRIMSON),
+        ("Gated 3-Role Agent\n(2/4 = 50% I5 Certified)", "full_3role_jepa_critic_configurator_gated", TEAL),
+        ("Static Unadapted\n(0/4 = 0% I5 Certified)", "static_unadapted_proposal", AMBER),
+        ("Ungated Greedy Agent\n(0/4 = 0% I5 Certified)", "ungated_greedy_no_pareto_gatekeeper", CRIMSON),
     ]
     xa = np.arange(len(modes_ag))
-    err_vals = [ag2[k]["cvar_abs_error_vs_ref"]["mean"] for _, k, _ in modes_ag]
+    pass_vals = [ag2[k]["hard_gate_I5_pass_rate"] for _, k, _ in modes_ag]
     k_worst = [ag2[k]["psis_k_hat_worst"] for _, k, _ in modes_ag]
     k_mean = [ag2[k]["psis_k_hat_mean"] for _, k, _ in modes_ag]
 
     bw2 = 0.28
-    ax_d.bar(xa - bw2 / 2, err_vals, width=bw2, color=[c for _, _, c in modes_ag], alpha=0.90, label="$|\\widehat{\\mathrm{CVaR}}_{0.99} - \\mathrm{CVaR}_{\\mathrm{ref}}|$")
-    ax_d.bar(xa + bw2 / 2, k_mean, width=bw2, color=NAVY, alpha=0.78, label="Mean PSIS $\\hat{k}$ ($\\leq 0.50$ I5 gate)")
-    ax_d.scatter(xa + bw2 / 2, k_worst, color=CRIMSON, marker="D", s=34, zorder=5, label="Worst-seed PSIS $\\hat{k}_{\\max}$")
+    ax_d.bar(xa - bw2 / 2, pass_vals, width=bw2, color=[c for _, _, c in modes_ag], alpha=0.90, label="I5 Gate Pass Rate (4 seeds, 2 gens)")
+    ax_d.bar(xa + bw2 / 2, k_mean, width=bw2, color=NAVY, alpha=0.78, label="Mean PSIS $\\hat{k}$ ($\\leq 0.50$ I5 bar)")
+    ax_d.scatter(xa + bw2 / 2, k_worst, color=CRIMSON, marker="D", s=34, zorder=5, label="Worst-seed PSIS $\\hat{k}_{\\max}$ (0.54 vs 0.81)")
     ax_d.axhline(0.50, color=CRIMSON, ls="--", lw=1.2, label="Invariant I5 PSIS ceiling ($\\hat{k}=0.50$)")
 
     ax_d.text(
         0.02, 0.97,
-        "Agent-1 (JEV System-1): 0 output tokens;\n"
-        "  conflict noul=0.94 -> S2; $||\\Delta\\Lambda_{\\mathrm{L0}}||_\\infty = 0.0$\n"
-        "Agent-3 (L0->L5 MPC): H=4 Bellman picks\n"
-        "  6/6 seismic_retrofit vs. H=1 closure",
-        transform=ax_d.transAxes, ha="left", va="top", fontsize=6.15,
-        bbox=dict(boxstyle="round,pad=0.26", fc=WARM, ec=AMBER, lw=0.75),
+        "Agent-2 honesty: At 2 gens (N=192), gatekeeper\n"
+        "  certifies 2/4 seeds (50%; worst $\\hat{k}=0.541>0.50$)\n"
+        "  & flags uncertified seeds vs. 0/4 ungated ($\\hat{k}=0.807$)\n"
+        "Agent-1: $||\\Delta\\Lambda_{\\mathrm{L0}}||_\\infty=0$; Agent-3: H=4 picks retrofit",
+        transform=ax_d.transAxes, ha="left", va="top", fontsize=5.95,
+        bbox=dict(boxstyle="round,pad=0.25", fc=WARM, ec=AMBER, lw=0.75),
     )
     ax_d.set_xticks(xa)
-    ax_d.set_xticklabels([lbl for lbl, _, _ in modes_ag], fontsize=7.2)
-    ax_d.set_ylim(0.0, 1.30)
-    ax_d.set_ylabel("$\\mathrm{CVaR}_{0.99}$ error / PSIS tail index $\\hat{k}$")
-    ax_d.set_title("Multi-agent Configurator boundary & Pareto gatekeeper ablation")
-    ax_d.legend(loc="upper right", fontsize=6.15, framealpha=0.94)
+    ax_d.set_xticklabels([lbl for lbl, _, _ in modes_ag], fontsize=7.0)
+    ax_d.set_ylim(0.0, 1.32)
+    ax_d.set_ylabel("I5 certification rate / PSIS tail index $\\hat{k}$")
+    ax_d.set_title("Multi-agent checker diagnostics (50% 2-gen I5 pass; noisy CVaR SE)")
+    ax_d.legend(loc="upper right", fontsize=6.05, framealpha=0.94)
 
     fig.tight_layout(w_pad=1.6, h_pad=1.8)
     _save(fig, "fig7_h9_jepa_forensics_and_agent_ablations")
     return {
-        "look2_7d_w_test_wins": int(pos_m.sum()),
-        "look2_w13_nats": round(float(dw_look2[13]), 2),
-        "gated_cvar_err": round(err_vals[0], 4),
-        "ungated_cvar_err": round(err_vals[2], 4),
+        "look1_7d_w_test_wins": int(pos_m.sum()),
+        "look1_w13_nats": round(float(dw_look1[13]), 2),
+        "gated_i5_pass_rate": round(pass_vals[0], 2),
+        "gated_worst_k_hat": round(k_worst[0], 4),
     }
 
 

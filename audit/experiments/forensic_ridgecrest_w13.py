@@ -205,9 +205,10 @@ def analyze_file(fname: str, label: str) -> dict[str, Any]:
 
 def main() -> None:
     targets = [
-        ("h9_decomposed_1984_s7_lam085_2019_2024.jsonl", "Look #1 Primary Locked Winner (1984-2018 ComCat, s=7d, lam=0.85)"),
+        ("h9_decomposed_1984_s7_lam085_2019_2024.jsonl", "Look #1 Primary Locked Winner (1984-2018 ComCat, s=7d, lam=0.85, Two-Sided Softmax)"),
         ("h9_decomposed_locked_2019_2024.jsonl", "Look #1 2006-Split Tuned Ablation (2006-2018, s=14d, lam=0.85)"),
         ("h9_decomposed_repo2006_w020_2019_2024.jsonl", "Look #1 2006-Split Repo-Weight Ablation (2006-2018, s=14d, w=0.20)"),
+        ("h9_tectonic_floor_1984_s7_2019_2024.jsonl", "Look #2 Single Locked Winner (1984-2018 ComCat, s=7d, lam=0.85, Additive Tectonic Floor)"),
     ]
     report = {}
     for fn, lbl in targets:

@@ -80,9 +80,13 @@ for H in (7.0, 1.0):
 if (RES / "c2_synthetic_positive_decomposed.jsonl").exists():
     print("\n=== POST-DIAGNOSIS DECOMPOSED HAWKES-VOLTERRA + VIB INNOVATION-JEPA ===")
     for name, label in (
-        ("c2_synthetic_positive_decomposed.jsonl", "Gate A C2+ synthetic, hidden regime ON (VIB z_reg + step-invariant EMA)"),
-        ("c2_synthetic_negative_decomposed.jsonl", "Gate A C2- synthetic, hidden regime OFF (overfitting tax check)"),
+        ("c2_synthetic_positive_decomposed.jsonl", "Look #1 Gate A C2+ synthetic, hidden regime ON (VIB z_reg + step-invariant EMA)"),
+        ("c2_synthetic_negative_decomposed.jsonl", "Look #1 Gate A C2- synthetic, hidden regime OFF (overfitting tax check)"),
+        ("c2_tectonic_floor_positive.jsonl", "Look #2 Gate A C2+ synthetic, Additive Tectonic Floor + Swarm Superposition"),
+        ("c2_tectonic_floor_negative.jsonl", "Look #2 Gate A C2- synthetic, Additive Tectonic Floor (exact zero tax check)"),
     ):
+        if not (RES / name).exists():
+            continue
         print(label + ":")
         rows_d = load(name)
         R = sorted([r for r in rows_d if "a" in r], key=lambda r: r["seed"])
@@ -92,9 +96,10 @@ if (RES / "c2_synthetic_positive_decomposed.jsonl").exists():
             print(f"    fitted ETASLite IG {d[0]:.4f} vs JEPA mean {np.mean([r['a']['ig_per_event'] for r in R]):.4f}")
 
 for fname, title in (
-    ("h9_decomposed_1984_s7_lam085_2019_2024.jsonl", "Gate C Primary Locked Validation Winner (1984-2018 ComCat, s=7d, lam=0.85) on 2019-2024"),
-    ("h9_decomposed_locked_2019_2024.jsonl", "Gate C 2006-Split Tuned Ablation (2006-2018, s=14d, lam=0.85) on 2019-2024"),
-    ("h9_decomposed_repo2006_w020_2019_2024.jsonl", "Gate C 2006-Split Repo-Weight Ablation (2006-2018, s=14d, w=0.20) on 2019-2024"),
+    ("h9_decomposed_1984_s7_lam085_2019_2024.jsonl", "Look #1 Gate C Primary Locked Winner (1984-2018 ComCat, s=7d, lam=0.85, Two-Sided Softmax) on 2019-2024"),
+    ("h9_decomposed_locked_2019_2024.jsonl", "Look #1 Gate C 2006-Split Tuned Ablation (2006-2018, s=14d, lam=0.85) on 2019-2024"),
+    ("h9_decomposed_repo2006_w020_2019_2024.jsonl", "Look #1 Gate C 2006-Split Repo-Weight Ablation (2006-2018, s=14d, w=0.20) on 2019-2024"),
+    ("h9_tectonic_floor_1984_s7_2019_2024.jsonl", "Look #2 Gate C Single Locked Winner (1984-2018 ComCat, s=7d, lam=0.85, Additive Tectonic Floor) on 2019-2024"),
 ):
     if not (RES / fname).exists():
         continue

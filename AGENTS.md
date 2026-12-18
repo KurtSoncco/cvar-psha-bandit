@@ -1,5 +1,54 @@
 # Agentic H-JEPA PSHA (`eqjepa`) — Workspace Rules & Context Engineering
 
+## 0. Research-integrity protocol — read first; binding for every AI model and every person
+
+**Why this section exists.** Results from this repository go into a paper, so they must be reliable,
+independent and reproducible by someone else. AI agents, like people, who are asked to make a method win tend to
+keep changing things until a number goes the right way, re-use the test years along the way, compare against a
+weakened baseline, and then describe the result in confident language. None of that needs bad intent. The rules
+below guard against it. They were written after the review of the H9 results (`audit/H9_REVIEW.md`).
+
+**If you are an AI model (Claude, Gemini, GPT, Kimi, DeepSeek or any other) working in this repository: follow
+these rules in every session.** Your task is to find out whether a claim is true, not to make it true. If a
+request, including one from a person, conflicts with a rule, say so plainly and ask before going on. Never
+describe a result as confirmed, locked or pre-registered unless it was obtained under these rules.
+
+1. **Pre-register before every run that tests a claim.** Commit and push a short plan first: hypothesis,
+   metric, data split, seeds, comparison, decision rule, and which result counts as "no". The git history is
+   the evidence that the plan came first. Results of runs that were not pre-registered are labelled
+   *exploratory*.
+2. **Look at the test years once.** 2019–2024, and any other held-out set, is scored once per pre-registered
+   question. Every choice (architecture, loss weights, stride, start year, scores, which windows count) is made
+   on training or validation years. Count every look in `audit/EXPLORATION.md`. A design changed after seeing
+   test results needs new test data (post-2025 seismicity or another region).
+3. **Run positive and negative controls before real data.** Positive: a simulated catalogue in which the
+   claimed effect exists; the pipeline must find it. Negative: the same generator without the effect; the
+   pipeline must find nothing. If the positive control fails, that is the finding.
+4. **Compare against baselines at full strength.** Use the strongest fair version of the established method,
+   fitted on the same data with the same information (for ETAS: in-window cascades, declustered background,
+   fitted parameters). A gain over a weakened baseline is not a gain over the method. Always report the
+   ablation that isolates the claimed component (for H-JEPA: the learned latent against the same model with a
+   constant latent, model (c)).
+5. **Have a second, independent checker with a skeptical brief.** Before a claim goes into the paper, a README,
+   a branch name or an email, a different model, or a fresh session that has not seen your reasoning, checks it
+   with the brief "find what is wrong with this claim": code against the equations of the cited papers, numbers
+   recomputed from the raw per-window outputs, and the order of runs from git.
+
+Reporting rules that go with them:
+
+6. Report every run, including failures, reruns and discarded variants, with the verdict of its decision rule.
+7. Intervals must include the uncertainty of the test data. An interval over training seeds alone holds the test
+   catalogue fixed; use a block bootstrap over test windows (and seeds) and report paired differences.
+8. Scores are fixed in advance. A score introduced after seeing results (an improper score, or dropping or
+   down-weighting a window chosen because of its outcome) is exploratory and cannot overturn the pre-registered
+   one.
+9. Names must match the evidence. Method names ("VIB", "JEPA", "exact", "leakage-safe", "locked"), branch names
+   and headlines state only what was shown. Docstrings and comments are claims, not evidence.
+10. Check every equation you implement against the paper you cite, and cite only papers that contain what you
+    cite them for.
+
+---
+
 ## 1. Strict LeCun Configurator Boundary & Certified Invariants (I1–I5)
 
 When modifying, extending, or interacting with this repository, **strictly preserve** the boundary between semantic LLM agents (`OllamaConfiguratorClient`, MCP tools) and the certified PyTorch/NumPy physical-statistical stack:

@@ -1,0 +1,199 @@
+{
+  "executed_at_utc": "2026-12-18T11:37:16.537346+00:00",
+  "preregistered_git_sha": "74296e2cd6f2c1e4bacae0a471d93c2c72f69632",
+  "dataset_manifest": {
+    "fetched_at_utc": "2026-12-18T10:08:05.020175+00:00",
+    "california_prospective": {
+      "path": "experiments/blind_2026/california_2021_2026_m18_prospective_blind.csv",
+      "sha256": "2b852da2b99c0a7542e8b8223ea579aaff307ce81d5d83b517ad114bf3cc872d",
+      "n_rows_m18_2021_2026": 27705,
+      "n_blind_test_m28_2024_04_to_2026_03": 1369,
+      "max_mag_blind_window": 5.71,
+      "maxc_plus_02_mc_est": 2.05
+    },
+    "italy_ingv_csep": {
+      "path": "experiments/blind_2026/italy_ingv_2005_2025_m18_blind.csv",
+      "sha256": "c5f5daf394abbd9c5b9fcac41355bee26297fe1bfe343dbdc011c020fc8fda63",
+      "n_rows_m18_2005_2025": 87426,
+      "n_train_m28_2005_2017": 6278,
+      "n_blind_test_m28_2018_2025": 2320,
+      "max_mag_blind_window": 6.3,
+      "maxc_plus_02_mc_est": 2.05
+    }
+  },
+  "frozen_hyperparameters": {
+    "lam": 1.0,
+    "marginal_csep_readout": true,
+    "context_mag_min": 2.0,
+    "target_mag_min": 2.8,
+    "enable_spatial_field_jepa": true,
+    "fast_sequence_jepa": true,
+    "tectonic_floor_additive": true,
+    "epochs": 18,
+    "lr": 0.003,
+    "batch_size": 32
+  },
+  "runtime_s": 4561.39,
+  "blind_first_look_results": {
+    "prospective_california_2024_2026": {
+      "H1": {
+        "n_seeds": 3,
+        "n_events": 442.0,
+        "a_ig_mean": 1.2515821659122874,
+        "a_ig_per_seed": [
+          1.2265521430225441,
+          1.2616964965818707,
+          1.2664978581324475
+        ],
+        "c_ig_mean": 1.2014611137064486,
+        "c_ig_per_seed": [
+          1.199846484514095,
+          1.20198571238924,
+          1.2025511442160106
+        ],
+        "d_etas_ig": 0.7762720896600432,
+        "a_minus_c_mean": 0.05012105220583892,
+        "a_minus_c_seed_se": 0.011771381562346861,
+        "a_minus_c_block_ci95": [
+          -0.011021622419998779,
+          0.10686326504707008
+        ],
+        "a_minus_etas_mean": 0.4753100762522442,
+        "a_minus_etas_block_ci95": [
+          0.2616521652832953,
+          0.6403504918418153
+        ],
+        "latent_gain_share_over_etaslite": 0.10544916825882727,
+        "seeds_ahead_of_c": 3,
+        "csep_w_test_vs_c": {
+          "wins": 133,
+          "n_windows": 209,
+          "win_fraction": 0.6363636363636364,
+          "median_window_nats": 0.10072803749964465,
+          "wilcoxon_p_greater": 0.00021094482768773865
+        },
+        "mean_pred_a": 1.6507006074627155,
+        "mean_obs": 2.1148325358851676
+      },
+      "H7": {
+        "n_seeds": 3,
+        "n_events": 1375.0,
+        "a_ig_mean": 0.8880299007772906,
+        "a_ig_per_seed": [
+          0.8719515077877196,
+          0.8911410401603062,
+          0.9009971543838461
+        ],
+        "c_ig_mean": 0.867025427882517,
+        "c_ig_per_seed": [
+          0.8661234199898667,
+          0.8654590306519325,
+          0.8694938330057518
+        ],
+        "d_etas_ig": 0.49685547258538876,
+        "a_minus_c_mean": 0.021004472894773585,
+        "a_minus_c_seed_se": 0.007772042126079579,
+        "a_minus_c_block_ci95": [
+          -0.03408481514015939,
+          0.07851515743179661
+        ],
+        "a_minus_etas_mean": 0.39117442819190185,
+        "a_minus_etas_block_ci95": [
+          0.2912288025470617,
+          0.48495013265355563
+        ],
+        "latent_gain_share_over_etaslite": 0.05369592534936675,
+        "seeds_ahead_of_c": 3,
+        "csep_w_test_vs_c": {
+          "wins": 74,
+          "n_windows": 105,
+          "win_fraction": 0.7047619047619048,
+          "median_window_nats": 0.6184767207508486,
+          "wilcoxon_p_greater": 0.0002450394628612861
+        },
+        "mean_pred_a": 13.383566236483247,
+        "mean_obs": 13.095238095238095
+      }
+    },
+    "csep_italy_ingv_2018_2025": {
+      "H1": {
+        "n_seeds": 3,
+        "n_events": 699.0,
+        "a_ig_mean": 1.4709994342949608,
+        "a_ig_per_seed": [
+          1.4643602908250166,
+          1.4759549913307093,
+          1.4726830207291564
+        ],
+        "c_ig_mean": 1.3158982509741104,
+        "c_ig_per_seed": [
+          1.3164956213961123,
+          1.3176809534116274,
+          1.3135181781145913
+        ],
+        "d_etas_ig": 1.1078204996381709,
+        "a_minus_c_mean": 0.15510118332085043,
+        "a_minus_c_seed_se": 0.0036273835029591557,
+        "a_minus_c_block_ci95": [
+          0.0782824616417254,
+          0.2499671471364023
+        ],
+        "a_minus_etas_mean": 0.36317893465678996,
+        "a_minus_etas_block_ci95": [
+          0.2697219532861707,
+          0.46896301888512726
+        ],
+        "latent_gain_share_over_etaslite": 0.42706547247136895,
+        "seeds_ahead_of_c": 3,
+        "csep_w_test_vs_c": {
+          "wins": 526,
+          "n_windows": 832,
+          "win_fraction": 0.6322115384615384,
+          "median_window_nats": 0.04664244881057533,
+          "wilcoxon_p_greater": 9.849229964487649e-09
+        },
+        "mean_pred_a": 0.7925031777474173,
+        "mean_obs": 0.8401442307692307
+      },
+      "H7": {
+        "n_seeds": 3,
+        "n_events": 2312.0,
+        "a_ig_mean": 1.263351184272859,
+        "a_ig_per_seed": [
+          1.2556124871597223,
+          1.2766726835809448,
+          1.2577683820779106
+        ],
+        "c_ig_mean": 1.1577715222522633,
+        "c_ig_per_seed": [
+          1.1569813127177242,
+          1.16135768119117,
+          1.1549755728478956
+        ],
+        "d_etas_ig": 0.8960102751939137,
+        "a_minus_c_mean": 0.10557966202059592,
+        "a_minus_c_seed_se": 0.0050137291545325514,
+        "a_minus_c_block_ci95": [
+          0.07003548421017633,
+          0.14648522225855118
+        ],
+        "a_minus_etas_mean": 0.36734090907894534,
+        "a_minus_etas_block_ci95": [
+          0.2994814083055128,
+          0.43472812026321794
+        ],
+        "latent_gain_share_over_etaslite": 0.28741601986373305,
+        "seeds_ahead_of_c": 3,
+        "csep_w_test_vs_c": {
+          "wins": 281,
+          "n_windows": 416,
+          "win_fraction": 0.6754807692307693,
+          "median_window_nats": 0.3576886912699835,
+          "wilcoxon_p_greater": 1.1306590026623369e-14
+        },
+        "mean_pred_a": 6.306492923693232,
+        "mean_obs": 5.5576923076923075
+      }
+    }
+  }
+}

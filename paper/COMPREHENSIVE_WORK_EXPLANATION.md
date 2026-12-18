@@ -28,11 +28,11 @@ While modern deep world models (such as LeCun's Hierarchical Joint-Embedding Pre
 
 **EQ-JEPA** resolves these failure modes by partitioning the world model into **six separately falsifiable layers (`L0–L5`)** governed by **five hard mathematical invariants (`I1–I5`)**:
 - **29 Named Mathematical Verification Gates (`G01–G29`):** Formal acceptance criteria spanning `L0–L5` (tabulated in Supplementary Table S2).
-- **117 Collected Automated `pytest` Cases (`96` Python test functions, `21` of which expand across `@pytest.mark.parametrize` inputs):**
+- **122 Collected Automated `pytest` Cases (`101` Python test functions, `21` of which expand across `@pytest.mark.parametrize` inputs):**
   - **`17` Core Gate Tests:** `test_hjepa_g01_g05_and_ingestion.py` (`6`), `test_seisgno_and_mfis_gates.py` (`7`), `test_t1_1_and_t1_3_gates.py` (`4`).
   - **`89` Independent-Truth Audit Tests:** `test_audit_fixes.py` (`76` parametrized cases across OpenQuake, OpenSees, ArviZ, SciPy, and analytic closed forms) + `test_audit_fixes_phase2.py` (`13` cases, including `G26–G27`).
-  - **`11` Post-Audit H9 & Multi-Agent Tests:** `test_h9_decomposed_hawkes_jepa.py` (`4`) + `test_agentic_evolution_and_rollout.py` (`7`).
-  - *(Why `29` gates and `117` tests overlap rather than summing to `146`: the `29` gates are mathematical criteria, not a separate test binary; several single `pytest` cases verify multiple `G01–G29` gates simultaneously alongside `scripts/run_seisgno_hjepa_verification.py`.)*
+  - **`16` Post-Audit H9, Next-Gen Multi-Scale JEPA & Multi-Agent Tests:** `test_h9_decomposed_hawkes_jepa.py` (`4`) + `test_nextgen_jepa_tracks.py` (`5`) + `test_agentic_evolution_and_rollout.py` (`7`).
+  - *(Why `29` gates and `122` tests overlap rather than summing to `151`: the `29` gates are mathematical criteria, not a separate test binary; several single `pytest` cases verify multiple `G01–G29` gates simultaneously alongside `scripts/run_seisgno_hjepa_verification.py`.)*
 
 | Invariant | Name | Formal Mathematical Guarantee | Primary Verification Gates |
 | :--- | :--- | :--- | :--- |
@@ -162,6 +162,25 @@ Executed at full production capacity (`dim_slow=64, dim_fast=128`, 28 epochs, 4 
 3. **`JEPA-3` (Physical HKJ06 Decoder & Tectonic Floor):** Replacing per-parent HKJ06 + Volterra triggering with the legacy pooled 24-Gaussian head collapses skill to **`-0.33153`** (`1 d`) and **`-0.33206`** (`7 d`, `20.7%` windows) — proving a **`+0.332 nats/ev`** physical structural gain — while the additive secular tectonic floor adds **`+0.00317 nats/ev`** at `1 d` over two-sided `softmax` (`+0.00026` vs. `-0.00291`).
 4. **`JEPA-4` (Multi-Decade Seismic-Cycle Scaling):** Expanding training history from `2006–2015` (10 yr, `7 d` raw LL `-4.2642`, `(a)-(c) = -0.0257`) to `1994–2015` (22 yr, `7 d` raw LL `-4.2047`, **`+0.0595 nats/ev`** raw gain, `+0.0766` at `1 d`) and `1984–2015` (32 yr) flips kernel-relative validation skill positive at **both** `1 d` (`+0.0003`) and `7 d` (`+0.0037`).
 
+### 3.3 Next-Gen Multi-Scale Frozen-SSL `EQ-JEPA` & Cryptographically Sealed First-Look `Blind Gate C` (`commit 74296e2`)
+
+To resolve both prior `2019–2024` test exposure and the `~97%` physics dominance of `Look #1`, we permanently retired `2019–2024` from selection and diagnosed why `L0` JEPA had been starved of signal on `1984–2015 → 2016–2018` validation:
+1. **Sub-Threshold Microseismic & Spatial Starvation:** `28.3%` (`380 / 1,343`) of $M \ge 2.8$ earthquakes in `2016–2018` had *zero* prior 7-day $M \ge 2.8$ parents in their `24 km` CSEP cell yet occurred inside the `6.0%` of cells with active $2.0 \le M < 2.8$ microseismic swarms.
+2. **Training-vs.-Forecast Objective Mismatch:** Teacher-forced Stage-2 training omitted the marginal Volterra cascade multiplier $\int_0^\Delta W(v)\,\mathrm{d}v \approx 1.45\Delta$ used by `grid_rates`, inflating 7-day predicted counts (`12.55` vs. `8.68`) and costing `~0.06–0.08 nats/ev`.
+
+Keeping scored CSEP targets strictly at $M \ge 2.8$, we introduced (i) a translation-equivariant 2D convolutional spatial-field JEPA (`cell_enc`, $20 \times 22 \times 6$) over completeness-normalized $2.0 \le M < 2.8$ bursts and sub-threshold Omori potentials above the secular tectonic floor ($\mu_{\mathrm{bg},c} \ge \mu_{\mathrm{sec},c}$); (ii) a fast sequence vitality and quadrupole-strike JEPA (`seq_enc`, $d_{\mathrm{seq}}=4$) driving a cell-mass-conserving anisotropic + extended-corridor HKJ06 kernel; and (iii) a **2-stage pure self-supervised protocol (`lam = 1.0`, zero Stage-1 forecast labels)** with Stage-2 exact marginal Volterra `grid_rates` CSEP Poisson calibration (`marginal_csep_readout = True`, applied identically to `(a)` and `(c)`). Frozen checkpoints and SHA-256 digests (`docs/agentic_psha/PREREGISTRATION_BLIND_GATE_C.md`) were committed and pushed (`commit 74296e2`) *before* `experiments/blind_2026/` existed on disk, and **First-Look `Blind Gate C` was executed strictly once** (`3` seeds):
+
+| Gate / Dataset & Split (`0` Prior Looks in `Blind Gate C`) | Horizon ($N_{\mathrm{ev}}$, Windows) | Learned Latent `(a) - (c)` [95% Block CI] | Full `(a) - ETASLite` [95% Block CI] | Latent Gain Share $\eta_{\mathrm{JEPA}}$ | CSEP `W-test` vs. `(c)` |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`Gate A` `C2-`** (Stationary Negative Control) | `7 d` (`1,641`, `154`) | `+0.0001` (`[-0.0003, +0.0004]`) | `+0.2181` (`[+0.1257, +0.3144]`) | `0.0%` (noise-free) | `97/154` ($p = 0.0055$) |
+| **`Gate A` `C3+`** (Multi-Scale Aniso., `63.4%` Bayes Oracle) | `7 d` (`1,935`, `154`) | **`+0.2382`** (**`[+0.1757, +0.3057]`**) | **`+0.2686`** (`[+0.2007, +0.3359]`) | **`88.7%`** (`3/3`) | `135/154` ($p = 5.7\times 10^{-21}$) |
+| **`Gate B` Pre-2019 CA Val.** (`1984–2015 → 2016–2018`) | `1 d` (`390`, `302`) | **`+0.0935`** (**`[+0.0496, +0.1490]`**) | **`+0.2188`** (`[+0.0788, +0.3586]`) | **`42.7%`** (`3/3`) | `205/302` ($p = 3.7\times 10^{-7}$) |
+| **`Gate B` Pre-2019 CA Val.** (`1984–2015 → 2016–2018`) | `7 d` (`1,310`, `151`) | **`+0.1139`** (**`[+0.0908, +0.1411]`**) | **`+0.1743`** (`[+0.1059, +0.2279]`) | **`65.4%`** (`3/3`) | `122/151` ($p = 2.4\times 10^{-16}$) |
+| **`Blind Gate C`: Out-of-Region CSEP Italy** (`2018–2025` INGV) | `1 d` (`699`, `832`) | **`+0.1551`** (**`[+0.0783, +0.2500]`**) | **`+0.3632`** (`[+0.2697, +0.4690]`) | **`42.7%`** (`3/3`) | `526/832` (`63.2%`, $p = 9.8\times 10^{-9}$) |
+| **`Blind Gate C`: Out-of-Region CSEP Italy** (`2018–2025` INGV) | `7 d` (`2,312`, `416`) | **`+0.1056`** (**`[+0.0700, +0.1465]`**) | **`+0.3673`** (`[+0.2995, +0.4347]`) | **`28.7%`** (`3/3`) | `281/416` (`67.5%`, $p = 1.1\times 10^{-14}$) |
+| **`Blind Gate C`: Prospective CA** (`2024-04 → 2026-03` USGS) | `1 d` (`442`, `209`) | **`+0.0501`** (`[-0.0110, +0.1069]`) | **`+0.4753`** (`[+0.2617, +0.6404]`) | `10.5%` (`3/3`) | `133/209` (`63.6%`, $p = 2.1\times 10^{-4}$) |
+| **`Blind Gate C`: Prospective CA** (`2024-04 → 2026-03` USGS) | `7 d` (`1,375`, `105`) | **`+0.0210`** (`[-0.0341, +0.0785]`) | **`+0.3912`** (`[+0.2912, +0.4850]`) | `5.4%` (`3/3`) | `74/105` (`70.5%`, $p = 2.5\times 10^{-4}$) |
+
 ---
 
 ## 4. Multi-Agent World-Model Interaction & Strict LeCun Configurator Boundary (`Agent-1..3`)
@@ -202,6 +221,7 @@ sequenceDiagram
 | **`Agent-2b`** | Static unadapted proposal (`0` evolutionary generations, $N=192$) | `0/4` (`0%`) `I5` Certified, $\hat{k}_{\mathrm{mean}} = 0.6256$, $\hat{k}_{\max} = 0.8073$, $\min\mathrm{ESS}/N = 0.0959$ | `|CVaR_0.99|` err $0.113 \pm 0.045$ (overlapping 4-seed SE; heavy-tailed weights) |
 | **`Agent-2c`** | **Ungated greedy agent** (`ParetoCertificationGatekeeper` removed, 2 gens, $N=192$) | `0/4` (`0%`) `I5` Certified, $\hat{k}_{\max} = 0.8073 > 0.70$, $\min\mathrm{ESS}/N = 0.0959 < 0.15$ | Promotes uncertified $\hat{k} = 0.807$ proposals (`|CVaR_0.99|` err $0.129 \pm 0.047$, overlapping SE) |
 | **`Agent-3`** | Closed-loop `L0 → Configurator → VoI → 4-step Bellman MPC` vs. myopic `1-step` greedy | Exact **`I1`** (`0.0` hazard perturbation), 6 Ridgecrest crisis episodes | `H=4` Bellman commits **`6/6`** at step 0 to permanent `seismic_retrofit`; `H=1` defaults **`6/6`** to non-restorative `temporary_closure` |
+| **`Track-3`** | **20-Seed Pretrained `LatentArchiveCriticJEPA` + $\mathcal{F}_0$-Causal `CrossLayerTailJEPA`** (4 CA sites vs. $N_{\mathrm{ref}}=4{,}000$ `Fid-2` IS ref.) | **`20/20` (`100%`) `I5` Certified**, median $\hat{k}_{\mathrm{PSIS}} = 0.1456 \le 0.50$, `91.55` `Fid-2` calls (`-11%` vs. UCB) | **`8.58×` variance-reduction efficiency** over matched-HF Crude MC (`CVaR_0.99` RMSE **`0.0860`** vs. `0.2520` MC and `0.0866` `no_jepa_ucb`) |
 
 In addition, `src/cvar_psha/mcp_server.py` exposes the stack through **five certified Model Context Protocol (MCP) tools** (`get_certified_seismic_tail_risk`, `assimilate_inspection_and_compute_voi`, `optimize_portfolio_allocation_dp`, `propose_and_certify_jepa_mutation`, and `draft_grounded_engineering_sitrep`), allowing external AI assistants to orchestrate inspections and portfolio budgets while inheriting every hard mathematical guardrail above.
 
@@ -231,6 +251,9 @@ In addition, `src/cvar_psha/mcp_server.py` exposes the stack through **five cert
   - `audit/experiments/results/h9_tectonic_floor_1984_s7_2019_2024.jsonl` (Tectonic-Floor `Look #2`)
   - `audit/experiments/results/forensic_ridgecrest_w13_summary.json`
   - `audit/experiments/results/jepa_and_agent_ablations.json`
+  - `docs/agentic_psha/PREREGISTRATION_BLIND_GATE_C.md` & `experiments/blind_2026/manifest_sha256.json`
+  - `audit/experiments/results/nextgen_gate_a_oracle_summary.json`, `nextgen_gate_b_validation_summary.json`, `nextgen_blind_gate_c_first_look.json`
+  - `results/agentic_psha/nextgen_track3_l4_benchmark.json`
 
 ### 5.3 Reproducing Figures, PDFs & Verification Suites
 ```bash

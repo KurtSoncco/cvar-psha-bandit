@@ -430,9 +430,17 @@ Supplementary Table~\ref{tab:s_agent_abl} summarizes our controlled multi-agent 
     \midrule
     \texttt{Agent-3} & Coupled L0 + Configurator + VoI + 4-step Bellman MPC & Exact I1 ($0.0$ leak) & $H=4$ rollout & 6/6 episodes & Commits step~0 to \texttt{seismic\_retrofit} \\
     \texttt{Agent-3} & Myopic 1-step greedy tactical controller ($H=1$) & Exact I1 ($0.0$ leak) & $H=1$ myopic & 6/6 episodes & Defaults 6/6 to \texttt{temporary\_closure} \\
+    \midrule
+    \texttt{Track-3} & Pretrained \texttt{LatentArchiveCriticJEPA} + \texttt{CrossLayerTailJEPA} (20 seeds, 4 CA sites) & \textbf{I5 Pass: 20/20 (100\%)} & Med.\ $0.1456$ ($\le 0.50$) & $91.55$ HF calls & $\mathrm{RMSE}=0.0860$ ($\mathbf{8.58\times}$ MC eff.) \\
+    \texttt{Track-3} & No-JEPA UCB gated agent (20 seeds, 4 CA sites) & I5 Pass: 20/20 (100\%) & Med.\ $0.1209$ ($\le 0.50$) & $102.55$ HF calls & $\mathrm{RMSE}=0.0866$ ($+12\%$ more HF calls) \\
+    \texttt{Track-3} & Ungated over-tilted IS (20 seeds, 4 CA sites) & I5 Pass: 19/20 (95\%) & Med.\ $0.2686$ & $99.30$ HF calls & $\mathrm{RMSE}=0.1226$ (no Pareto gate) \\
+    \texttt{Track-3} & Matched-HF Crude Monte Carlo (20 seeds, 4 CA sites) & I5 Pass: 20/20 (100\%) & Med.\ $0.0000$ & $91.55$ HF calls & $\mathrm{RMSE}=0.2520$ ($1.00\times$ baseline) \\
     \bottomrule
   \end{tabularx}
 \end{table}
+
+\subsection{Git-pre-registered Next-Gen multi-scale spatial-field \& strike-anisotropic frozen-SSL JEPA (\texttt{Gate A $\to$ Gate B $\to$ Blind Gate C})}
+To resolve prior 2019--2024 exposure and unlock local microseismic and fault-corridor predictability while keeping scored CSEP targets strictly at $M\ge 2.8$, we added (i) a translation-equivariant $20\times 22$ spatial-field encoder/predictor (\texttt{cell\_enc}, $d_{\mathrm{cell}}=6$) over completeness-normalized sub-threshold $2.0\le M<2.8$ burst ratios, causal sub-threshold Omori potentials, and declustered cell innovations above the secular tectonic floor ($\mu_{\mathrm{bg},c}\ge\mu_{\mathrm{sec},c}$); (ii) a fast sequence vitality and quadrupole strike encoder/predictor (\texttt{seq\_enc}, $d_{\mathrm{seq}}=4$) orienting a cell-mass-conserving anisotropic + extended-corridor HKJ06 kernel; and (iii) a two-stage pure self-supervised ($\lambda=1.0$, zero Stage-1 forecast labels) + exact marginal Volterra \texttt{grid\_rates} CSEP Poisson readout calibration (\texttt{marginal\_csep\_readout=True}). Frozen checkpoints and SHA-256 digests were git-committed and pushed (\texttt{commit 74296e2}, \texttt{docs/agentic\_psha/PREREGISTRATION\_BLIND\_GATE\_C.md}) \emph{before} downloading prospective USGS California (\texttt{2024-04 $\to$ 2026-03}) and INGV Italy (\texttt{2005--2025}, blind test \texttt{2018--2025}) catalogues. In the single immutable First-Look Blind Gate~C evaluation (3 seeds; main-text Table~3), $(a)>(c)$ across all $12/12$ seed runs: 8-year out-of-region Italy achieved $+0.1551$ at 1\,d (95\% block CI $[+0.0783,+0.2500]$, $42.7\%$ latent share, $p=9.85\times 10^{-9}$) and $+0.1056$ at 7\,d ($[+0.0700,+0.1465]$, $28.7\%$ share, $p=1.13\times 10^{-14}$), while 2-year prospective California achieved $+0.0501$ at 1\,d (block CI $[-0.0110,+0.1069]$, W-test $133/209$, $p=2.11\times 10^{-4}$) and $+0.0210$ at 7\,d (block CI $[-0.0341,+0.0785]$, W-test $74/105$, $p=2.45\times 10^{-4}$).
 
 \bibliographystyle{unsrtnat}
 \bibliography{references}

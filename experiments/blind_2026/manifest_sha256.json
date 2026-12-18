@@ -1,0 +1,20 @@
+{
+  "fetched_at_utc": "2026-12-18T10:08:05.020175+00:00",
+  "california_prospective": {
+    "path": "experiments/blind_2026/california_2021_2026_m18_prospective_blind.csv",
+    "sha256": "2b852da2b99c0a7542e8b8223ea579aaff307ce81d5d83b517ad114bf3cc872d",
+    "n_rows_m18_2021_2026": 27705,
+    "n_blind_test_m28_2024_04_to_2026_03": 1369,
+    "max_mag_blind_window": 5.71,
+    "maxc_plus_02_mc_est": 2.05
+  },
+  "italy_ingv_csep": {
+    "path": "experiments/blind_2026/italy_ingv_2005_2025_m18_blind.csv",
+    "sha256": "c5f5daf394abbd9c5b9fcac41355bee26297fe1bfe343dbdc011c020fc8fda63",
+    "n_rows_m18_2005_2025": 87426,
+    "n_train_m28_2005_2017": 6278,
+    "n_blind_test_m28_2018_2025": 2320,
+    "max_mag_blind_window": 6.3,
+    "maxc_plus_02_mc_est": 2.05
+  }
+}

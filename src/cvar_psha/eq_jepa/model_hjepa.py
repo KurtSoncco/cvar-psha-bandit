@@ -360,6 +360,10 @@ class MultiScaleCatalogDataset(Dataset):
     REGIME_N_LAT = 4
     REGIME_N_LON = 4
     REGIME_TARGET_DAYS = 28.0
+    CELL_FIELD_DIM = 10
+    CELL_TARGET_DIM = 4
+    SEQ_CONTEXT_DIM = 6
+    SEQ_TARGET_DIM = 3
 
     def __init__(
         self,
@@ -378,9 +382,15 @@ class MultiScaleCatalogDataset(Dataset):
         max_depth: float = 60.0,
         parent_history_days: float = 365.0,
         max_parents: int = 2048,
+        context_mag_min: float | None = None,
+        enable_spatial_field_jepa: bool = False,
+        enable_sequence_jepa: bool = False,
+        n_grid_lat: int = 20,
+        n_grid_lon: int = 22,
     ):
+        sorted_events = sorted(events, key=lambda ev: ev.time)
         filtered = [
-            e for e in sorted(events, key=lambda ev: ev.time)
+            e for e in sorted_events
             if (min_lat <= e.latitude <= max_lat
                 and min_lon <= e.longitude <= max_lon
                 and e.magnitude >= mag_min
@@ -414,10 +424,22 @@ class MultiScaleCatalogDataset(Dataset):
         self.parent_history_days = float(max(parent_history_days, history_days))
         self.max_parents = int(max(max_parents, max_events))
 
+        self.enable_spatial_field_jepa = bool(enable_spatial_field_jepa)
+        self.enable_sequence_jepa = bool(enable_sequence_jepa)
+        self.n_grid_lat = int(n_grid_lat)
+        self.n_grid_lon = int(n_grid_lon)
+        self.n_cells = self.n_grid_lat * self.n_grid_lon
+        self.context_mag_min = (
+            float(mag_min) if context_mag_min is None else min(float(context_mag_min), float(mag_min))
+        )
+
         # Precompute strictly causal HKJ06 background innovation responsibilities phi_i in (0, 1]
         # and 4x4 coarse spatial zone indices so regime representations isolate non-ETAS immigration
         # and swarm shifts across 3-240 day timescales without aftershock contamination.
         self.zone_idx, self.bg_resp = self._precompute_causal_hkj06_innovations()
+
+        if self.enable_spatial_field_jepa or self.enable_sequence_jepa:
+            self._init_multiscale_context_stream(sorted_events)
 
     def _precompute_causal_hkj06_innovations(self) -> tuple[np.ndarray, np.ndarray]:
         n = self.n_total
@@ -515,6 +537,308 @@ class MultiScaleCatalogDataset(Dataset):
         out[:, 1] = ((bg_g + 0.25) / (bg_g.sum() + 0.25 * n_zones) - (1.0 / n_zones)).astype(np.float32)
         out[:, 2] = np.log1p(n_zones * tr_g / dur).astype(np.float32)
         return out
+
+    def _init_multiscale_context_stream(self, sorted_events: list[EarthquakeEvent]) -> None:
+        """Build completeness-safe sub-threshold + target context stream and 24 km fault-corridor kernels."""
+        ctx_ev = [
+            e for e in sorted_events
+            if (self.min_lat <= e.latitude <= self.max_lat
+                and self.min_lon <= e.longitude <= self.max_lon
+                and e.magnitude >= self.context_mag_min
+                and -5.0 <= e.depth_km <= self.max_depth)
+        ]
+        self.ctx_t = np.array([_dt_to_days(e.time) for e in ctx_ev], dtype=np.float64)
+        self.ctx_lat = np.array([e.latitude for e in ctx_ev], dtype=np.float32)
+        self.ctx_lon = np.array([e.longitude for e in ctx_ev], dtype=np.float32)
+        self.ctx_mag = np.array([e.magnitude for e in ctx_ev], dtype=np.float32)
+        self.ctx_is_sub = self.ctx_mag < (self.mag_min - 1e-6)
+
+        lat_span = max(self.max_lat - self.min_lat, 1e-6)
+        lon_span = max(self.max_lon - self.min_lon, 1e-6)
+        if len(ctx_ev) > 0:
+            ila = np.clip(
+                ((self.ctx_lat.astype(np.float64) - self.min_lat) / lat_span * self.n_grid_lat).astype(np.int32),
+                0,
+                self.n_grid_lat - 1,
+            )
+            ilo = np.clip(
+                ((self.ctx_lon.astype(np.float64) - self.min_lon) / lon_span * self.n_grid_lon).astype(np.int32),
+                0,
+                self.n_grid_lon - 1,
+            )
+            self.ctx_cell = (ila * self.n_grid_lon + ilo).astype(np.int32)
+        else:
+            self.ctx_cell = np.zeros(0, dtype=np.int32)
+
+        lat_e = np.linspace(self.min_lat, self.max_lat, self.n_grid_lat + 1)
+        lon_e = np.linspace(self.min_lon, self.max_lon, self.n_grid_lon + 1)
+        cy, cx = np.meshgrid(0.5 * (lat_e[:-1] + lat_e[1:]), 0.5 * (lon_e[:-1] + lon_e[1:]), indexing="ij")
+        self._cell_cy = cy.ravel().astype(np.float64)
+        self._cell_cx = cx.ravel().astype(np.float64)
+        mid_lat = 0.5 * (self.min_lat + self.max_lat)
+        self._cos_mid = math.cos(math.radians(mid_lat))
+        dxc = (self._cell_cx[:, None] - self._cell_cx[None, :]) * (111.32 * self._cos_mid)
+        dyc = (self._cell_cy[:, None] - self._cell_cy[None, :]) * 110.57
+        r2c = dxc * dxc + dyc * dyc
+        k24 = np.exp(-0.5 * r2c / (24.0 ** 2))
+        self._K24 = (k24 / np.maximum(k24.sum(axis=1, keepdims=True), 1e-12)).astype(np.float64)
+        k14 = np.exp(-0.5 * r2c / (14.0 ** 2))
+        self._K14 = (k14 / np.maximum(k14.sum(axis=1, keepdims=True), 1e-12)).astype(np.float64)
+        pl_sub = 1.0 / ((r2c + 1.44) ** 1.5)
+        self._K_sub_pl = (pl_sub / np.maximum(pl_sub.sum(axis=0, keepdims=True), 1e-12)).astype(np.float64)
+
+        # Map M >= mag_min declustered responsibilities into ctx stream; sub-threshold events use nearest M>=2.8 excitation
+        self.ctx_bg_resp = np.ones(len(ctx_ev), dtype=np.float32)
+        if self.n_total > 0 and len(ctx_ev) > 0:
+            tgt_mask = ~self.ctx_is_sub
+            if int(tgt_mask.sum()) == self.n_total:
+                self.ctx_bg_resp[tgt_mask] = self.bg_resp
+            if np.any(self.ctx_is_sub):
+                sub_idx = np.flatnonzero(self.ctx_is_sub)
+                # Fast causal check: suppress sub-threshold responsibility within 7d and same cell of M>=3.6 mainshock
+                big_m = self.mags >= 3.6
+                if np.any(big_m):
+                    bt = self.t_days[big_m]
+                    blat = self.lats[big_m].astype(np.float64)
+                    blon = self.lons[big_m].astype(np.float64)
+                    bmag = self.mags[big_m].astype(np.float64)
+                    for s0 in range(0, sub_idx.size, 2048):
+                        jj = sub_idx[s0 : s0 + 2048]
+                        ts = self.ctx_t[jj]
+                        p_hi = int(np.searchsorted(bt, ts[-1], side="right"))
+                        p_lo = int(np.searchsorted(bt, ts[0] - 60.0, side="left"))
+                        if p_hi <= p_lo:
+                            continue
+                        dt = ts[:, None] - bt[p_lo:p_hi][None, :]
+                        val = (dt > 0.0) & (dt <= 60.0)
+                        if not np.any(val):
+                            continue
+                        dx = (self.ctx_lon[jj][:, None] - blon[p_lo:p_hi][None, :]) * (111.32 * self._cos_mid)
+                        dy = (self.ctx_lat[jj][:, None] - blat[p_lo:p_hi][None, :]) * 110.57
+                        r2 = dx * dx + dy * dy
+                        rad2 = (2.0 + 0.02 * (10.0 ** (0.5 * bmag[p_lo:p_hi])))[None, :] ** 2
+                        in_as = val & (r2 <= 4.0 * rad2)
+                        self.ctx_bg_resp[jj] = np.where(np.any(in_as, axis=1), 0.15, 1.0).astype(np.float32)
+
+    def _compute_cell_field_and_sub_trig(
+        self,
+        t0: float,
+        horizon: float,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Compute strictly causal (< t0) 20x22x10 cell field, post-t0 20x22x4 target, and exact sub-M2.8 Omori mass."""
+        nc = self.n_cells
+        ctx_feat = np.zeros((nc, self.CELL_FIELD_DIM), dtype=np.float32)
+        tgt_feat = np.zeros((nc, self.CELL_TARGET_DIM), dtype=np.float32)
+        sub_mass = np.zeros(nc, dtype=np.float32)
+        if self.ctx_t.size == 0:
+            return ctx_feat, tgt_feat, sub_mass
+
+        i_t0 = int(np.searchsorted(self.ctx_t, t0, side="left"))
+        inv_nc = 1.0 / float(nc)
+
+        def _window_counts(days_back: float, sub_only: bool = False, declust: bool = False) -> tuple[np.ndarray, float]:
+            i_lo = int(np.searchsorted(self.ctx_t, t0 - days_back, side="left"))
+            if i_t0 <= i_lo:
+                return np.zeros(nc, dtype=np.float64), max(days_back, 1.0)
+            cs = self.ctx_cell[i_lo:i_t0]
+            if sub_only:
+                mk = self.ctx_is_sub[i_lo:i_t0]
+                if not np.any(mk):
+                    return np.zeros(nc, dtype=np.float64), max(days_back, 1.0)
+                w = self.ctx_bg_resp[i_lo:i_t0][mk].astype(np.float64) if declust else None
+                return np.bincount(cs[mk], weights=w, minlength=nc).astype(np.float64), max(days_back, 1.0)
+            w = self.ctx_bg_resp[i_lo:i_t0].astype(np.float64) if declust else None
+            return np.bincount(cs, weights=w, minlength=nc).astype(np.float64), max(days_back, 1.0)
+
+        c_3y, d_3y = _window_counts(1095.0)
+        c_90, d_90 = _window_counts(90.0)
+        c_45_bg, d_45 = _window_counts(45.0, declust=True)
+        c_120_bg, _ = _window_counts(120.0, declust=True)
+
+        r_3y = self._K24 @ (c_3y / d_3y)
+        r_90 = self._K24 @ (c_90 / d_90)
+        r_45_bg = self._K24 @ (c_45_bg / d_45)
+
+        sh_3y = self._K24 @ ((c_3y + 0.15) / (c_3y.sum() + 0.15 * nc))
+        sh_90 = self._K24 @ ((c_90 + 0.08) / (c_90.sum() + 0.08 * nc))
+        sh_120_bg = self._K24 @ ((c_120_bg + 0.10) / (c_120_bg.sum() + 0.10 * nc))
+
+        ctx_feat[:, 0] = np.log1p(nc * r_3y).astype(np.float32)
+        ctx_feat[:, 1] = (sh_3y - inv_nc).astype(np.float32)
+        ctx_feat[:, 2] = np.log1p(nc * r_90).astype(np.float32)
+        ctx_feat[:, 3] = (sh_90 - inv_nc).astype(np.float32)
+        ctx_feat[:, 4] = np.log1p(nc * r_45_bg).astype(np.float32)
+        ctx_feat[:, 5] = (sh_120_bg - inv_nc).astype(np.float32)
+
+        # Sub-threshold channels (identically 0 when context_mag_min == mag_min, preserving C2-/C2+ exactness!)
+        if self.context_mag_min < self.mag_min - 1e-6:
+            c_sub_14, _ = _window_counts(14.0, sub_only=True)
+            c_sub_3y, _ = _window_counts(1095.0, sub_only=True)
+            r_sub_14 = self._K14 @ (c_sub_14 / 14.0)
+            r_sub_3y = self._K24 @ (c_sub_3y / 1095.0)
+            ctx_feat[:, 6] = np.log1p(np.maximum(r_sub_14 - 1.15 * r_sub_3y, 0.0) / (r_sub_3y + 0.003)).astype(np.float32)
+
+            i_s60 = int(np.searchsorted(self.ctx_t, t0 - 60.0, side="left"))
+            if i_t0 > i_s60:
+                mk_s = self.ctx_is_sub[i_s60:i_t0]
+                if np.any(mk_s):
+                    ages_s = np.maximum(t0 - self.ctx_t[i_s60:i_t0][mk_s], 1e-5)
+                    ms_s = self.ctx_mag[i_s60:i_t0][mk_s].astype(np.float64)
+                    cs_s = self.ctx_cell[i_s60:i_t0][mk_s]
+                    c0, q0 = 0.012, 0.16
+                    pref = (c0 / (ages_s + c0)) ** q0
+                    kap_s = 10.0 ** (0.78 * (ms_s - self.mag_min))
+                    om_1d = pref * (1.0 - ((ages_s + c0) / (ages_s + 1.0 + c0)) ** q0)
+                    om_7d = pref * (1.0 - ((ages_s + c0) / (ages_s + 7.0 + c0)) ** q0)
+                    om_h = pref * (1.0 - ((ages_s + c0) / (ages_s + max(horizon, 1e-4) + c0)) ** q0)
+                    b_1d = np.bincount(cs_s, weights=kap_s * om_1d, minlength=nc)
+                    b_7d = np.bincount(cs_s, weights=kap_s * om_7d, minlength=nc)
+                    b_h = np.bincount(cs_s, weights=kap_s * om_h, minlength=nc)
+                    pot_1d = self._K_sub_pl @ b_1d
+                    pot_7d = self._K_sub_pl @ b_7d
+                    pot_h = self._K_sub_pl @ b_h
+                    ctx_feat[:, 7] = np.log1p(12.0 * pot_1d).astype(np.float32)
+                    ctx_feat[:, 8] = np.log1p(4.0 * pot_7d).astype(np.float32)
+                    sub_mass = pot_h.astype(np.float32)
+
+        # Causal 30-day local magnitude-excess shift (b-value / stress indicator)
+        i_30 = int(np.searchsorted(self.ctx_t, t0 - 30.0, side="left"))
+        if i_t0 > i_30:
+            cs_30 = self.ctx_cell[i_30:i_t0]
+            dm_30 = (self.ctx_mag[i_30:i_t0] - self.context_mag_min).astype(np.float64)
+            cnt_30 = np.bincount(cs_30, minlength=nc).astype(np.float64)
+            sum_30 = np.bincount(cs_30, weights=dm_30, minlength=nc).astype(np.float64)
+            mean_global = float(dm_30.mean()) if dm_30.size > 0 else 0.434
+            dm_shift = (sum_30 - cnt_30 * mean_global) / (cnt_30 + 4.0)
+            ctx_feat[:, 9] = np.tanh(self._K24 @ dm_shift).astype(np.float32)
+
+        # Strictly post-t0 [t0, t0 + span) self-supervised cell target (0% overlap with < t0!)
+        j_7 = int(np.searchsorted(self.ctx_t, t0 + 7.0, side="left"))
+        j_28 = int(np.searchsorted(self.ctx_t, t0 + max(horizon, 28.0), side="left"))
+        dur_28 = max(horizon, 28.0)
+        if j_7 > i_t0:
+            cs_f7 = self.ctx_cell[i_t0:j_7]
+            c_f7 = np.bincount(cs_f7, minlength=nc).astype(np.float64)
+            tgt_feat[:, 0] = np.log1p(nc * (self._K24 @ (c_f7 / 7.0))).astype(np.float32)
+            mk_t7 = ~self.ctx_is_sub[i_t0:j_7]
+            if np.any(mk_t7):
+                c_t7 = np.bincount(cs_f7[mk_t7], minlength=nc).astype(np.float64)
+                tgt_feat[:, 3] = np.log1p(10.0 * (self._K14 @ (c_t7 / 7.0))).astype(np.float32)
+        if j_28 > i_t0:
+            cs_f28 = self.ctx_cell[i_t0:j_28]
+            c_f28 = np.bincount(cs_f28, minlength=nc).astype(np.float64)
+            w_bg28 = self.ctx_bg_resp[i_t0:j_28].astype(np.float64)
+            c_bg28 = np.bincount(cs_f28, weights=w_bg28, minlength=nc).astype(np.float64)
+            sh_f28 = self._K24 @ ((c_f28 + 0.10) / (c_f28.sum() + 0.10 * nc))
+            sh_bg28 = self._K24 @ ((c_bg28 + 0.10) / (c_bg28.sum() + 0.10 * nc))
+            tgt_feat[:, 1] = (sh_f28 - inv_nc).astype(np.float32)
+            tgt_feat[:, 2] = (sh_bg28 - inv_nc).astype(np.float32)
+            if j_7 <= i_t0:
+                tgt_feat[:, 0] = np.log1p(nc * (self._K24 @ (c_f28 / dur_28))).astype(np.float32)
+        return ctx_feat, tgt_feat, sub_mass
+
+    def _compute_parent_sequence_features(
+        self,
+        t0: float,
+        horizon: float,
+        parent_tokens: np.ndarray,
+        parent_mask: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Compute strictly causal (< t0) sequence vitality & fault-strike quadrupole tokens + post-t0 SSL targets."""
+        max_p = parent_tokens.shape[0]
+        seq_ctx = np.zeros((max_p, self.SEQ_CONTEXT_DIM), dtype=np.float32)
+        seq_tgt = np.zeros((max_p, self.SEQ_TARGET_DIM), dtype=np.float32)
+        n_par = int(parent_mask.sum())
+        if n_par == 0 or self.ctx_t.size == 0:
+            return seq_ctx, seq_tgt
+
+        # Focus on up to 96 most active/recent parents (sorted by triggering importance in parent_tokens)
+        ages = parent_tokens[:n_par, 0].astype(np.float64)
+        mags = parent_tokens[:n_par, 4].astype(np.float64)
+        imp = mags - 1.15 * np.log10(ages + 0.02)
+        if n_par > 96:
+            act_idx = np.sort(np.argpartition(imp, -96)[-96:])
+        else:
+            act_idx = np.arange(n_par, dtype=np.int64)
+
+        p_age = ages[act_idx]
+        p_t = t0 - p_age
+        p_lat = parent_tokens[act_idx, 1].astype(np.float64)
+        p_lon = parent_tokens[act_idx, 2].astype(np.float64)
+        p_mag = mags[act_idx]
+        cos_p = np.cos(np.radians(p_lat))
+
+        i_t0 = int(np.searchsorted(self.ctx_t, t0, side="left"))
+        # 1) Recent 90-day causal context window for sequence vitality, migration, and active strike
+        i_90 = int(np.searchsorted(self.ctx_t, t0 - 90.0, side="left"))
+        # Also include up to 1024 recent 3-year local fault-trace events for pre-existing corridor strike alignment
+        i_3y = max(int(np.searchsorted(self.ctx_t, t0 - 1095.0, side="left")), max(0, i_t0 - 2500))
+        if i_t0 > i_3y:
+            ct = self.ctx_t[i_3y:i_t0]
+            clat = self.ctx_lat[i_3y:i_t0].astype(np.float64)
+            clon = self.ctx_lon[i_3y:i_t0].astype(np.float64)
+            csub = self.ctx_is_sub[i_3y:i_t0]
+
+            dx = (clon[None, :] - p_lon[:, None]) * (111.32 * cos_p[:, None])  # (A, C)
+            dy = (clat[None, :] - p_lat[:, None]) * 110.57
+            r2 = dx * dx + dy * dy
+
+            # Post-parent causal offspring within 22 km: t_parent < t_ctx < t0
+            is_after_p = (ct[None, :] > p_t[:, None] + 1e-7) & (r2 <= 22.0 ** 2)
+            n_obs_off = is_after_p.sum(axis=1).astype(np.float64)
+            c0, q0 = 0.008, 0.16
+            om_exp = 1.0 - (c0 / (np.maximum(p_age, 1e-5) + c0)) ** q0
+            scale_sub = 10.0 ** (0.85 * max(self.mag_min - self.context_mag_min, 0.0))
+            n_exp_off = 0.13 * scale_sub * (10.0 ** (0.78 * np.maximum(p_mag - self.mag_min, 0.0))) * om_exp
+            eb_shrink = n_obs_off / (n_obs_off + 3.5)
+            vital = eb_shrink * np.tanh(0.55 * (np.log1p(n_obs_off) - np.log1p(n_exp_off)))
+            seq_ctx[act_idx, 0] = vital.astype(np.float32)
+
+            if np.any(csub):
+                rec_sub = (ct[None, :] >= t0 - 3.0) & csub[None, :] & (r2 <= 18.0 ** 2)
+                seq_ctx[act_idx, 1] = np.log1p(rec_sub.sum(axis=1) / 3.0).astype(np.float32)
+
+            # Fault-corridor & cluster quadrupole strike tensor (Q1 = conf*cos(2*theta), Q2 = conf*sin(2*theta))
+            near_30 = (r2 <= 28.0 ** 2) & (r2 >= 0.25)
+            w_str = np.where(near_30, np.exp(-0.5 * r2 / (14.0 ** 2)) * np.where(ct[None, :] >= t0 - 30.0, 3.0, 1.0), 0.0)
+            w_sum = w_str.sum(axis=1)
+            cxx = (w_str * dx * dx).sum(axis=1)
+            cyy = (w_str * dy * dy).sum(axis=1)
+            cxy = (w_str * dx * dy).sum(axis=1)
+            tr_c = cxx + cyy + 6.0
+            conf = np.where(w_sum >= 3.0, w_sum / (w_sum + 8.0), 0.0)
+            seq_ctx[act_idx, 2] = (conf * (cxx - cyy) / tr_c).astype(np.float32)
+            seq_ctx[act_idx, 3] = (conf * (2.0 * cxy) / tr_c).astype(np.float32)
+
+            # Causal cluster centroid migration dipole
+            w_mig = np.where(is_after_p, np.exp(-np.maximum(t0 - ct[None, :], 0.0) / 7.0), 0.0)
+            wm_s = w_mig.sum(axis=1)
+            sh_m = np.where(wm_s >= 2.0, wm_s / (wm_s + 4.0), 0.0)
+            seq_ctx[act_idx, 4] = (sh_m * np.tanh(((w_mig * dx).sum(axis=1) / np.maximum(wm_s, 1.0)) / 10.0)).astype(np.float32)
+            seq_ctx[act_idx, 5] = (sh_m * np.tanh(((w_mig * dy).sum(axis=1) / np.maximum(wm_s, 1.0)) / 10.0)).astype(np.float32)
+
+        # 2) Post-t0 [t0, t0 + max(horizon, 7d)) sequence SSL target (strictly >= t0, zero leakage!)
+        j_end = int(np.searchsorted(self.ctx_t, t0 + max(horizon, 7.0), side="left"))
+        if j_end > i_t0:
+            ft = self.ctx_t[i_t0:j_end]
+            flat_f = self.ctx_lat[i_t0:j_end].astype(np.float64)
+            flon_f = self.ctx_lon[i_t0:j_end].astype(np.float64)
+            dxf = (flon_f[None, :] - p_lon[:, None]) * (111.32 * cos_p[:, None])
+            dyf = (flat_f[None, :] - p_lat[:, None]) * 110.57
+            r2f = dxf * dxf + dyf * dyf
+            near_f = (r2f <= 28.0 ** 2)
+            nf = near_f.sum(axis=1).astype(np.float64)
+            seq_tgt[act_idx, 0] = np.log1p(nf).astype(np.float32)
+            wf = np.where(near_f & (r2f >= 0.25), np.exp(-0.5 * r2f / (14.0 ** 2)), 0.0)
+            wfs = wf.sum(axis=1)
+            fxx = (wf * dxf * dxf).sum(axis=1)
+            fyy = (wf * dyf * dyf).sum(axis=1)
+            fxy = (wf * dxf * dyf).sum(axis=1)
+            ftr = fxx + fyy + 6.0
+            fconf = np.where(wfs >= 2.0, wfs / (wfs + 5.0), 0.0)
+            seq_tgt[act_idx, 1] = (fconf * (fxx - fyy) / ftr).astype(np.float32)
+            seq_tgt[act_idx, 2] = (fconf * (2.0 * fxy) / ftr).astype(np.float32)
+        return seq_ctx, seq_tgt
 
     @classmethod
     def from_region(
@@ -666,7 +990,7 @@ class MultiScaleCatalogDataset(Dataset):
         regime_target = self._compute_regime_slice(t0, t0 + fut_reg_span)  # (16, 3), strictly >= t0 (0% overlap!)
         ht_scale = float(n_fut_true / max(n_fut, 1)) if n_fut_true > 0 else 1.0
 
-        return {
+        item_out = {
             "events": torch.from_numpy(tokens),
             "event_mask": torch.from_numpy(mask),
             "parent_events": torch.from_numpy(parent_tokens),
@@ -686,6 +1010,16 @@ class MultiScaleCatalogDataset(Dataset):
             "horizon_days": torch.tensor(horizon, dtype=torch.float32),
             "issue_days": torch.tensor(t0, dtype=torch.float64),
         }
+        if self.enable_spatial_field_jepa:
+            cf_ctx, cf_tgt, sub_m = self._compute_cell_field_and_sub_trig(t0, horizon)
+            item_out["cell_field_context"] = torch.from_numpy(cf_ctx)
+            item_out["cell_field_target"] = torch.from_numpy(cf_tgt)
+            item_out["sub_trig_mass"] = torch.from_numpy(sub_m)
+        if self.enable_sequence_jepa:
+            sq_ctx, sq_tgt = self._compute_parent_sequence_features(t0, horizon, parent_tokens, mask_p := parent_mask)
+            item_out["parent_seq_context"] = torch.from_numpy(sq_ctx)
+            item_out["parent_seq_target"] = torch.from_numpy(sq_tgt)
+        return item_out
 
 
 def observed_moment_rate_nm_yr(magnitudes, duration_years: float) -> float:
@@ -717,6 +1051,10 @@ class AnisotropicPPConfig:
     regime_dim: int = 4
     n_regime_zones: int = 16
     tectonic_floor_additive: bool = True
+    enable_spatial_field_jepa: bool = False
+    fast_sequence_jepa: bool = False
+    cell_jepa_dim: int = 6
+    seq_jepa_dim: int = 4
     hkj06_d0_km: float = 0.5
     hkj06_fd: float = 0.006
     cascade_d_extra_km: float = 0.65
@@ -884,6 +1222,16 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
         )
         basis_norm = basis_raw / np.maximum(basis_raw.sum(axis=1, keepdims=True), 1e-8)
         self.register_buffer("zone_basis", torch.tensor(basis_norm, dtype=torch.float32), persistent=False)
+        self.register_buffer("cell_cy", torch.tensor(cy_flat, dtype=torch.float32), persistent=False)
+        self.register_buffer("cell_cx", torch.tensor(cx_flat, dtype=torch.float32), persistent=False)
+        # Fast 8-quantile x 12-azimuth polar quadrature nodes for continuous HKJ06 anisotropic normalizer Z_i
+        u_q = (np.arange(8, dtype=np.float64) + 0.5) / 8.0
+        r_mult_q = np.sqrt(1.0 / ((1.0 - u_q) ** 2) - 1.0)
+        ang_q = np.linspace(0.0, 2.0 * math.pi, 12, endpoint=False)
+        rm_g, an_g = np.meshgrid(r_mult_q, ang_q, indexing="ij")
+        self.register_buffer("polar_r_mult", torch.tensor(rm_g.ravel(), dtype=torch.float32), persistent=False)
+        self.register_buffer("polar_cos", torch.tensor(np.cos(an_g).ravel(), dtype=torch.float32), persistent=False)
+        self.register_buffer("polar_sin", torch.tensor(np.sin(an_g).ravel(), dtype=torch.float32), persistent=False)
 
         r_dim = cfg.regime_dim
         # Explicit stationary offsets (shared identically by full H-JEPA and constant-latent kernel)
@@ -898,10 +1246,39 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
         self.bg_zone_res = nn.Linear(r_dim, cfg.n_regime_zones, bias=False)
         self.trig_gain_res = nn.Linear(r_dim, 1, bias=False)
         self.bval_res = nn.Linear(r_dim, 1, bias=False)
+
+        # Next-Gen Track 1 (24 km Spatial-Field JEPA) & Track 2 (Sequence-Vitality + Strike-Anisotropy JEPA) readouts
+        dc_dim = cfg.cell_jepa_dim
+        ds_dim = cfg.seq_jepa_dim
+        self.cell_proj = nn.Linear(dc_dim, dc_dim, bias=False)
+        self.cell_bg_prop_res = nn.Linear(dc_dim, 1, bias=False)
+        self.cell_bg_nuc_res = nn.Linear(dc_dim, 1, bias=False)
+        self.cell_sub_trig_res = nn.Linear(dc_dim, 1, bias=False)
+        self.cell_bval_res = nn.Linear(dc_dim, 1, bias=False)
+
+        self.seq_proj = nn.Linear(ds_dim, ds_dim, bias=False)
+        self.seq_vital_res = nn.Linear(ds_dim, 1, bias=False)
+        self.seq_aniso_res = nn.Linear(ds_dim, 5, bias=False)
+
         with torch.no_grad():
             nn.init.eye_(self.regime_proj.weight)
             self.regime_proj.weight.mul_(0.5)
-            for lin_mod in (self.bg_rate_res, self.bg_zone_res, self.trig_gain_res, self.bval_res):
+            nn.init.eye_(self.cell_proj.weight)
+            self.cell_proj.weight.mul_(0.5)
+            nn.init.eye_(self.seq_proj.weight)
+            self.seq_proj.weight.mul_(0.5)
+            for lin_mod in (
+                self.bg_rate_res,
+                self.bg_zone_res,
+                self.trig_gain_res,
+                self.bval_res,
+                self.cell_bg_prop_res,
+                self.cell_bg_nuc_res,
+                self.cell_sub_trig_res,
+                self.cell_bval_res,
+                self.seq_vital_res,
+                self.seq_aniso_res,
+            ):
                 lin_mod.weight.zero_()
         torch.set_rng_state(_rng_decomp)
         self._register_load_state_dict_pre_hook(self._fill_missing_decomposed_state)
@@ -919,6 +1296,13 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
                 or k.startswith("bg_zone_res.")
                 or k.startswith("trig_gain_res.")
                 or k.startswith("bval_res.")
+                or k.startswith("cell_proj.")
+                or k.startswith("cell_bg_")
+                or k.startswith("cell_sub_")
+                or k.startswith("cell_bval_")
+                or k.startswith("seq_proj.")
+                or k.startswith("seq_vital_")
+                or k.startswith("seq_aniso_")
             ):
                 state_dict[fk] = v.clone()
 
@@ -987,6 +1371,43 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
         p_omori = 1.05 + 0.55 * torch.sigmoid(self.raw_p_omori)
         return n_branch, alpha_etas, c_days, p_omori
 
+    @staticmethod
+    def _psi_pos(x: torch.Tensor) -> torch.Tensor:
+        """Zero-preserving non-negative activation: psi_+(0) == 0, psi_+(x) >= 0 everywhere, non-zero gradient for all x != 0."""
+        return torch.where(x >= 0.0, x, torch.zeros_like(x)) + 0.04 * torch.log1p(x * x)
+
+    @staticmethod
+    def _aniso_tilt_factor(
+        dx_km: torch.Tensor,
+        dy_km: torch.Tensor,
+        q1: torch.Tensor,
+        q2: torch.Tensor,
+        mx: torch.Tensor,
+        my: torch.Tensor,
+        r0_sq: float = 36.0,
+    ) -> torch.Tensor:
+        """Singularity-free quadrupole strike + migration dipole spatial tilt (exact 1.0 when q1=q2=mx=my=0)."""
+        r2 = dx_km * dx_km + dy_km * dy_km + r0_sq
+        rs = torch.sqrt(r2)
+        quad = q1 * (dx_km * dx_km - dy_km * dy_km) / r2 + q2 * (2.0 * dx_km * dy_km) / r2
+        dip = (mx * dx_km + my * dy_km) / rs
+        return torch.exp((quad + dip).clamp(-3.5, 3.5))
+
+    def _aniso_polar_normalizer(
+        self,
+        d_km: torch.Tensor,
+        q12: torch.Tensor,
+        mxy: torch.Tensor,
+    ) -> torch.Tensor:
+        """Fast 96-node inverse-CDF polar integral E_{HKJ06(d)}[Phi(dx, dy)] -> (B, E) (exact 1.0 at q12=mxy=0)."""
+        r_pts = d_km[..., None] * self.polar_r_mult[None, None, :]  # (B, E, 96)
+        dx_p = r_pts * self.polar_cos[None, None, :]
+        dy_p = r_pts * self.polar_sin[None, None, :]
+        phi_p = self._aniso_tilt_factor(
+            dx_p, dy_p, q12[..., 0:1], q12[..., 1:2], mxy[..., 0:1], mxy[..., 1:2]
+        )
+        return phi_p.mean(dim=-1).clamp_min(1e-6)
+
     def _hkj06_parent_cell_masses(
         self,
         lat_p: torch.Tensor,
@@ -994,14 +1415,47 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
         mag_p: torch.Tensor,
         mask_p: torch.Tensor,
         extra_d_km: float = 0.0,
-    ) -> torch.Tensor:
-        """Exact HKJ06 Eq. 17/19 power-law cell probabilities F_i(c) -> (B, E, n_cells) with chunked VRAM footprint."""
+        q12: torch.Tensor | None = None,
+        mxy: torch.Tensor | None = None,
+        ext_blend: torch.Tensor | None = None,
+        return_norm: bool = False,
+        precomputed_iso: torch.Tensor | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """Exact HKJ06 Eq. 17/19 power-law cell probabilities F_i(c) -> (B, E, n_cells) with optional mass-conserving strike anisotropy."""
         dt = torch.float64
         B, E = lat_p.shape
         n_cells = self.cfg.n_grid_lat * self.cfg.n_grid_lon
         if B == 0 or E == 0:
-            return lat_p.new_zeros((B, E, n_cells))
+            z_cells = lat_p.new_zeros((B, E, n_cells))
+            return (z_cells, lat_p.new_ones((B, E))) if return_norm else z_cells
+        if precomputed_iso is not None:
+            iso_in = precomputed_iso[:, :E]
+            if q12 is None or mxy is None:
+                return (iso_in, lat_p.new_ones((B, E))) if return_norm else iso_in
+            cos_la = torch.cos(torch.deg2rad(lat_p))
+            dxc = (self.cell_cx[None, None, :] - lon_p[:, :, None]) * (111.32 * cos_la[:, :, None])
+            dyc = (self.cell_cy[None, None, :] - lat_p[:, :, None]) * 110.57
+            iso_sum = iso_in.sum(dim=-1, keepdim=True)
+            if ext_blend is not None:
+                eb = ext_blend[:, :E, None]
+                d_ext = (9.0 + 0.032 * (10.0 ** (0.5 * mag_p.clamp_min(2.8))))[..., None] + float(extra_d_km)
+                pl_ext = 1.0 / (((dxc * dxc + dyc * dyc) / (d_ext * d_ext) + 1.0) ** 1.5)
+                pl_ext = pl_ext * (iso_sum / pl_ext.sum(dim=-1, keepdim=True).clamp_min(1e-12))
+                base_mix = (1.0 - eb) * iso_in + eb * pl_ext
+            else:
+                base_mix = iso_in
+            phi = self._aniso_tilt_factor(
+                dxc, dyc, q12[:, :E, 0:1], q12[:, :E, 1:2], mxy[:, :E, 0:1], mxy[:, :E, 1:2]
+            )
+            tilted = base_mix * phi
+            tilt_sum = tilted.sum(dim=-1, keepdim=True)
+            z_norm = torch.where(iso_sum > 1e-12, tilt_sum / iso_sum.clamp_min(1e-12), torch.ones_like(iso_sum)).clamp_min(1e-6)
+            out_fast = tilted / z_norm
+            return (out_fast, z_norm.squeeze(-1)) if return_norm else out_fast
         chunks: list[torch.Tensor] = []
+        norm_chunks: list[torch.Tensor] = []
+        cx64 = self.cell_cx.to(dt)
+        cy64 = self.cell_cy.to(dt)
         for b0 in range(0, B, 8):
             b1 = min(B, b0 + 8)
             la = lat_p[b0:b1].to(dt)
@@ -1014,8 +1468,36 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
             ye = (self.cell_lat_edges[None, None, :] - la[:, :, None]) * 110.57
             G = _torch_pl_quadrant_mass(xe[:, :, None, :], ye[:, :, :, None], d[:, :, None, None])
             cells = (G[:, :, 1:, 1:] - G[:, :, :-1, 1:] - G[:, :, 1:, :-1] + G[:, :, :-1, :-1]).clamp_min(0.0)
-            chunks.append((cells.reshape(b1 - b0, E, -1) * mk[..., None]).to(lat_p.dtype))
-        return torch.cat(chunks, dim=0)
+            cells_flat = cells.reshape(b1 - b0, E, -1) * mk[..., None]
+            if q12 is not None and mxy is not None:
+                q_b = q12[b0:b1].to(dt)
+                m_b = mxy[b0:b1].to(dt)
+                iso_sum = cells_flat.sum(dim=-1, keepdim=True)
+                dxc = (cx64[None, None, :] - lo[:, :, None]) * (111.32 * cos_la[:, :, None])
+                dyc = (cy64[None, None, :] - la[:, :, None]) * 110.57
+                if ext_blend is not None:
+                    eb = ext_blend[b0:b1].to(dt)[..., None]  # (b, E, 1) in [0, 0.90], == 0 at u_seq = 0
+                    d_ext = (9.0 + 0.032 * (10.0 ** (0.5 * mg.clamp_min(2.8))))[..., None] + float(extra_d_km)
+                    pl_ext = 1.0 / (((dxc * dxc + dyc * dyc) / (d_ext * d_ext) + 1.0) ** 1.5)
+                    pl_ext = pl_ext * (iso_sum / pl_ext.sum(dim=-1, keepdim=True).clamp_min(1e-15))
+                    base_mix = (1.0 - eb) * cells_flat + eb * pl_ext
+                else:
+                    base_mix = cells_flat
+                phi = self._aniso_tilt_factor(
+                    dxc, dyc, q_b[..., 0:1], q_b[..., 1:2], m_b[..., 0:1], m_b[..., 1:2]
+                )
+                tilted = base_mix * phi
+                tilt_sum = tilted.sum(dim=-1, keepdim=True)
+                z_norm = torch.where(iso_sum > 1e-15, tilt_sum / iso_sum.clamp_min(1e-15), torch.ones_like(iso_sum)).clamp_min(1e-6)
+                cells_flat = tilted / z_norm
+                norm_chunks.append(z_norm.squeeze(-1).to(lat_p.dtype))
+            else:
+                norm_chunks.append(lat_p.new_ones((b1 - b0, E)))
+            chunks.append(cells_flat.to(lat_p.dtype))
+        out_cells = torch.cat(chunks, dim=0)
+        if return_norm:
+            return out_cells, torch.cat(norm_chunks, dim=0)
+        return out_cells
 
     def _hkj06_parent_box_mass(
         self,
@@ -1319,6 +1801,7 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
         t_max_override: float | None = None,
         seq_gain: torch.Tensor | None = None,
         skip_volterra_psi: bool = False,
+        seq_mult: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         """Compute exact Hawkes/ETAS Volterra renewal marginal forecast F_t(Delta) = int_0^Delta m_t(s) ds.
 
@@ -1358,6 +1841,8 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
             mag = events[..., 4]
             dm_max = float((mmax_val.detach() - self.cfg.mag_min).clamp_min(0.5).item())
             kappa_ev = (10.0 ** (alpha_etas * (mag - self.cfg.mag_min).clamp(0.0, dm_max))) * event_mask.to(dtype)
+            if seq_mult is not None:
+                kappa_ev = kappa_ev * seq_mult[:, : kappa_ev.shape[1]].to(dtype)
             prod_w = k_eff_trig[:, None] * kappa_ev  # (B, E)
 
             # First-generation per-event Omori antiderivative (exact for n -> 0)
@@ -1414,6 +1899,9 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
         n_volterra_grid: int = 48,
         t_max_override: float | None = None,
         skip_volterra_psi: bool = False,
+        cell_latents: torch.Tensor | None = None,
+        sub_trig_mass: torch.Tensor | None = None,
+        seq_latents: torch.Tensor | None = None,
     ) -> dict[str, torch.Tensor]:
         c, K = self.cfg, self.cfg.n_components
         B = z_slow.shape[0]
@@ -1422,6 +1910,8 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
             if p_act < event_mask.shape[1]:
                 events = events[:, :p_act]
                 event_mask = event_mask[:, :p_act]
+                if seq_latents is not None and seq_latents.shape[1] > p_act:
+                    seq_latents = seq_latents[:, :p_act]
         if self.training and events is not None and event_mask is not None:
             self.observe_magnitudes(events[..., 4], event_mask)  # conditioning data bound mmax
         z = torch.cat([z_slow, z_fast], dim=-1)
@@ -1457,6 +1947,17 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
         r_disp = F.softplus(self.disp_r(z)).squeeze(-1).clamp(0.15, 250.0)
 
         use_decomp = bool(self.etas_decomposed_active.item())
+        sub_trig_cells: torch.Tensor | None = None
+        d_bval_cell: torch.Tensor | None = None
+        pos_c_prop: torch.Tensor | None = None
+        pos_c_nuc: torch.Tensor | None = None
+        pos_c_sub: torch.Tensor | None = None
+        d_k_seq: torch.Tensor | None = None
+        seq_mult: torch.Tensor | None = None
+        seq_q12: torch.Tensor | None = None
+        seq_mxy: torch.Tensor | None = None
+        seq_ext: torch.Tensor | None = None
+
         if use_decomp:
             r_dim = c.regime_dim
             if z_slow.shape[-1] >= r_dim:
@@ -1465,7 +1966,8 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
                 z_reg_in = F.pad(z_slow, (0, r_dim - z_slow.shape[-1]))
             u_reg = torch.tanh(self.regime_proj(z_reg_in))  # (B, r_dim) in [-1, 1]
 
-            s_bg = 0.85 * torch.tanh(self.stat_bg_rate)
+            s_bg_cap = 1.25 if c.enable_spatial_field_jepa else 0.85
+            s_bg = s_bg_cap * torch.tanh(self.stat_bg_rate)
             s_seq = 0.55 * torch.tanh(self.stat_seq_gain)
             s_bv = 0.22 * torch.tanh(self.stat_bval)
             sz_raw = 1.60 * torch.tanh(self.stat_zone_logits)
@@ -1528,6 +2030,42 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
                 mu_sec_cells = mu_sec[:, None] * F.softmax(torch.log(bg_base_cell) + (s_zone_16[None, :] @ self.zone_basis.T), dim=-1)
                 mu_bg_cells = daily_bg[:, None] * bg_cell_dist
                 d_zone_dyn = d_zone_16
+
+            # Track 1: 24 km Spatial-Field JEPA non-negative fault-corridor & sub-M2.8 micro-triggering readout
+            if c.enable_spatial_field_jepa and cell_latents is not None:
+                u_cell = torch.tanh(self.cell_proj(cell_latents))  # (B, n_cells, d_cell), == 0 at cell_latents == 0
+                raw_cp = self.cell_bg_prop_res(u_cell).squeeze(-1)
+                raw_cn = self.cell_bg_nuc_res(u_cell).squeeze(-1)
+                raw_cs = self.cell_sub_trig_res(u_cell).squeeze(-1)
+
+                psi_cp = self._psi_pos(raw_cp)
+                psi_cn = self._psi_pos(raw_cn)
+                psi_cs = self._psi_pos(raw_cs)
+                pos_c_prop = 5.0 * torch.tanh(psi_cp)
+                # Direct localized corridor swarm nucleation up to ~0.35 * mu_sec per active swarm cell (== 0 at u_cell == 0!)
+                pos_c_nuc = 0.35 * torch.tanh(0.5 * psi_cn + 0.35 * psi_cn * psi_cn)
+                pos_c_sub = 2.20 * torch.tanh(psi_cs)
+                d_bval_cell = 0.14 * torch.tanh(self.cell_bval_res(u_cell).squeeze(-1))
+
+                delta_field = mu_sec_cells * pos_c_prop + mu_sec[:, None] * pos_c_nuc
+                mu_bg_cells = mu_bg_cells + delta_field
+                daily_bg = mu_bg_cells.sum(dim=-1).clamp_min(1e-12)
+                mu_bg = daily_bg
+                bg_cell_dist = (mu_bg_cells / daily_bg[:, None]).clamp_min(1e-12)
+                if sub_trig_mass is not None:
+                    sub_trig_cells = sub_trig_mass.to(mu_bg.dtype).clamp_min(0.0) * pos_c_sub
+
+            # Track 2: Per-parent Sequence-Vitality & Fault-Strike Anisotropy JEPA readout
+            if c.fast_sequence_jepa and seq_latents is not None and events is not None and event_mask is not None:
+                e_len = events.shape[1]
+                sl_act = seq_latents[:, :e_len]
+                u_seq = torch.tanh(self.seq_proj(sl_act)) * event_mask.to(z_slow.dtype)[..., None]
+                d_k_seq = 0.85 * torch.tanh(self.seq_vital_res(u_seq).squeeze(-1))
+                seq_mult = torch.exp(d_k_seq)
+                aniso_raw = self.seq_aniso_res(u_seq)
+                seq_q12 = 1.65 * torch.tanh(aniso_raw[..., :2])
+                seq_mxy = 0.65 * torch.tanh(aniso_raw[..., 2:4])
+                seq_ext = 0.88 * torch.tanh(self._psi_pos(aniso_raw[..., 4])) * event_mask.to(z_slow.dtype)
         else:
             u_reg = z.new_zeros((B, c.regime_dim))
             d_ln_bg = z.new_zeros((B,))
@@ -1561,9 +2099,11 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
             t_max_override=t_max_override,
             seq_gain=seq_gain,
             skip_volterra_psi=skip_volterra_psi,
+            seq_mult=seq_mult,
         )
         bg_count = volt["bg_count"]
-        trig_count = volt["trig_count"]
+        sub_trig_total = sub_trig_cells.sum(dim=-1) if sub_trig_cells is not None else bg_count.new_zeros((B,))
+        trig_count = volt["trig_count"] + sub_trig_total
         total = (bg_count + trig_count).clamp_min(1e-6)
 
         out_par: dict[str, torch.Tensor] = {
@@ -1610,6 +2150,20 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
         }
         if seq_gain is not None:
             out_par["seq_gain"] = seq_gain
+        if sub_trig_cells is not None:
+            out_par["sub_trig_cells"] = sub_trig_cells
+        if d_bval_cell is not None:
+            out_par["d_bval_cell"] = d_bval_cell
+        if pos_c_prop is not None:
+            out_par["pos_c_prop"] = pos_c_prop
+            out_par["pos_c_nuc"] = pos_c_nuc
+            out_par["pos_c_sub"] = pos_c_sub
+        if d_k_seq is not None:
+            out_par["d_k_seq"] = d_k_seq
+            out_par["seq_mult"] = seq_mult
+            out_par["seq_q12"] = seq_q12
+            out_par["seq_mxy"] = seq_mxy
+            out_par["seq_ext"] = seq_ext
         if volt["act_events"] is not None and volt["act_mask"] is not None:
             out_par["trig_events"] = volt["act_events"]
             out_par["trig_mask"] = volt["act_mask"]
@@ -1883,15 +2437,58 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
         dc = d1 + c.cascade_d_extra_km
         f1 = (jac_deg[:, None, :] / depth_span) * d1 / (2.0 * math.pi * ((r2 + d1 * d1) ** 1.5))
         fc = (jac_deg[:, None, :] / depth_span) * dc / (2.0 * math.pi * ((r2 + dc * dc) ** 1.5))
+        if "seq_q12" in par and "seq_mxy" in par:
+            q12 = par["seq_q12"][:, : pev.shape[1]]
+            mxy = par["seq_mxy"][:, : pev.shape[1]]
+            eb = par["seq_ext"][:, None, : pev.shape[1]] if "seq_ext" in par else None
+            d1_pe = d1.squeeze(1)
+            if eb is not None:
+                d_ext = (9.0 + 0.032 * (10.0 ** (0.5 * mg_p.clamp_min(2.8))))[:, None, :]
+                f1_ext = (jac_deg[:, None, :] / depth_span) * d_ext / (2.0 * math.pi * ((r2 + d_ext * d_ext) ** 1.5))
+                fc_ext = (jac_deg[:, None, :] / depth_span) * (d_ext + c.cascade_d_extra_km) / (2.0 * math.pi * ((r2 + (d_ext + c.cascade_d_extra_km) ** 2) ** 1.5))
+                f1 = (1.0 - eb) * f1 + eb * f1_ext
+                fc = (1.0 - eb) * fc + eb * fc_ext
+                d_eff_1 = (1.0 - eb.squeeze(1)) * d1_pe + eb.squeeze(1) * d_ext.squeeze(1)
+            else:
+                d_eff_1 = d1_pe
+            z_n1 = self._aniso_polar_normalizer(d_eff_1, q12, mxy)
+            z_nc = self._aniso_polar_normalizer(d_eff_1 + c.cascade_d_extra_km, q12, mxy)
+            phi_ev = self._aniso_tilt_factor(
+                dx, dy, q12[:, None, :, 0], q12[:, None, :, 1], mxy[:, None, :, 0], mxy[:, None, :, 1]
+            )
+            f1 = f1 * (phi_ev / z_n1[:, None, :])
+            fc = fc * (phi_ev / z_nc[:, None, :])
         trig_dens = ((w1[:, None, :] * f1 + wc[:, None, :] * fc) * pmk.to(lon.dtype)[:, None, :]).sum(dim=-1)
         f_box_1 = self._hkj06_parent_box_mass(la_p, lo_p, mg_p, pmk)
-        tot_box = (par["bg_count"] + ((w1 + wc) * f_box_1).sum(dim=-1)).clamp_min(1e-12)
+        sub_tot = par["sub_trig_cells"].sum(dim=-1) if "sub_trig_cells" in par else 0.0
+        if "sub_trig_cells" in par:
+            cell_area = ((c.max_lon - c.min_lon) / c.n_grid_lon) * ((c.max_lat - c.min_lat) / c.n_grid_lat)
+            i_lat = ((lat - c.min_lat) / (c.max_lat - c.min_lat) * c.n_grid_lat).long().clamp(0, c.n_grid_lat - 1)
+            i_lon = ((lon - c.min_lon) / (c.max_lon - c.min_lon) * c.n_grid_lon).long().clamp(0, c.n_grid_lon - 1)
+            c_idx = i_lat * c.n_grid_lon + i_lon
+            b_idx = torch.arange(lon.shape[0], device=lon.device)[:, None].expand_as(c_idx)
+            trig_dens = trig_dens + par["sub_trig_cells"][b_idx, c_idx] / (cell_area * depth_span)
+        tot_box = (par["bg_count"] + ((w1 + wc) * f_box_1).sum(dim=-1) + sub_tot).clamp_min(1e-12)
         bg_dens = par["bg_count"][:, None] * torch.exp(bg_lp.clamp(-60.0, 40.0))
         return torch.log((bg_dens + trig_dens).clamp_min(1e-30)) - torch.log(tot_box)[:, None]
 
-    def log_magnitude(self, par: dict[str, torch.Tensor], mag: torch.Tensor) -> torch.Tensor:
+    def log_magnitude(
+        self,
+        par: dict[str, torch.Tensor],
+        mag: torch.Tensor,
+        lon: torch.Tensor | None = None,
+        lat: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         # Baker 2022 Eq. 3.19 incl. the support indicator m <= mmax (-inf above mmax).
         mmax = torch.maximum(par["mmax"], self.mmax_obs)
+        if "d_bval_cell" in par and lon is not None and lat is not None:
+            c = self.cfg
+            i_lat = ((lat - c.min_lat) / (c.max_lat - c.min_lat) * c.n_grid_lat).long().clamp(0, c.n_grid_lat - 1)
+            i_lon = ((lon - c.min_lon) / (c.max_lon - c.min_lon) * c.n_grid_lon).long().clamp(0, c.n_grid_lon - 1)
+            c_idx = i_lat * c.n_grid_lon + i_lon
+            b_idx = torch.arange(lon.shape[0], device=lon.device)[:, None].expand_as(c_idx)
+            b_loc = (par["b_val"][:, None] + par["d_bval_cell"][b_idx, c_idx]).clamp(0.55, 1.48)
+            return truncated_gr_logpdf(mag, b_loc * LN10, self.cfg.mag_min, mmax)
         return truncated_gr_logpdf(mag, par["beta"][:, None], self.cfg.mag_min, mmax)
 
     @staticmethod
@@ -2001,6 +2598,15 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
                 bg_lp_3d = self._log_bg_space_depth(par, lon, lat, dep)
                 lam_3d = mu_bg[:, None] * torch.exp(bg_lp_3d.clamp(-60.0, 40.0))  # [day^-1 deg^-2 km^-1]
                 comp_tf = mu_bg * horizon_days.to(dtype)
+                if "sub_trig_cells" in par:
+                    cell_area = ((c.max_lon - c.min_lon) / c.n_grid_lon) * ((c.max_lat - c.min_lat) / c.n_grid_lat)
+                    i_lat = ((lat - c.min_lat) / (c.max_lat - c.min_lat) * c.n_grid_lat).long().clamp(0, c.n_grid_lat - 1)
+                    i_lon = ((lon - c.min_lon) / (c.max_lon - c.min_lon) * c.n_grid_lon).long().clamp(0, c.n_grid_lon - 1)
+                    c_idx = i_lat * c.n_grid_lon + i_lon
+                    b_idx = torch.arange(lon.shape[0], device=lon.device)[:, None].expand_as(c_idx)
+                    h_safe = horizon_days.to(dtype).clamp_min(1e-4)[:, None]
+                    lam_3d = lam_3d + par["sub_trig_cells"][b_idx, c_idx] / (h_safe * cell_area * depth_span)
+                    comp_tf = comp_tf + par["sub_trig_cells"].sum(dim=-1)
 
                 if past_events is not None and past_mask is not None and bool(past_mask.any()):
                     if past_mask.ndim == 2 and past_mask.shape[1] > 1:
@@ -2013,6 +2619,8 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
                     p_lon = past_events[..., 2].to(dtype)
                     p_mag = past_events[..., 4].to(dtype)
                     p_prod = k_eff[:, None] * (10.0 ** (alpha_etas * (p_mag - c.mag_min).clamp(0.0, dm_max))) * past_mask.to(dtype)
+                    if "seq_mult" in par:
+                        p_prod = p_prod * par["seq_mult"][:, : p_prod.shape[1]].to(dtype)
                     dt_pe = p_ages[:, None, :] + tau_ev[:, :, None]  # (B, M, E_past)
                     om_pe = _omori_pdf(dt_pe, c_days, p_omori)
 
@@ -2022,6 +2630,22 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
                     dy_pe = (lat[:, :, None] - p_lat[:, None, :]) * 110.57
                     d_pe = _hkj06_d_km(p_mag, c.hkj06_d0_km, c.hkj06_fd)[:, None, :]
                     pl_pe = jac_p[:, None, :] * d_pe / (2.0 * math.pi * ((dx_pe * dx_pe + dy_pe * dy_pe + d_pe * d_pe) ** 1.5))
+                    if "seq_q12" in par and "seq_mxy" in par:
+                        q12 = par["seq_q12"][:, : p_lat.shape[1]]
+                        mxy = par["seq_mxy"][:, : p_lat.shape[1]]
+                        eb_p = par["seq_ext"][:, None, : p_lat.shape[1]] if "seq_ext" in par else None
+                        if eb_p is not None:
+                            d_ext_p = (9.0 + 0.032 * (10.0 ** (0.5 * p_mag.clamp_min(2.8))))[:, None, :]
+                            pl_ext_p = jac_p[:, None, :] * d_ext_p / (2.0 * math.pi * ((dx_pe * dx_pe + dy_pe * dy_pe + d_ext_p * d_ext_p) ** 1.5))
+                            pl_pe = (1.0 - eb_p) * pl_pe + eb_p * pl_ext_p
+                            d_eff_p = (1.0 - eb_p.squeeze(1)) * d_pe.squeeze(1) + eb_p.squeeze(1) * d_ext_p.squeeze(1)
+                        else:
+                            d_eff_p = d_pe.squeeze(1)
+                        z_np = self._aniso_polar_normalizer(d_eff_p, q12, mxy)
+                        phi_pe = self._aniso_tilt_factor(
+                            dx_pe, dy_pe, q12[:, None, :, 0], q12[:, None, :, 1], mxy[:, None, :, 0], mxy[:, None, :, 1]
+                        )
+                        pl_pe = pl_pe * (phi_pe / z_np[:, None, :])
                     lam_3d = lam_3d + (p_prod[:, None, :] * om_pe * pl_pe).sum(dim=-1)
 
                     i0_past, _ = _omori_panel_moments(p_ages, p_ages + horizon_days[:, None].to(dtype), c_days, p_omori)
@@ -2043,7 +2667,7 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
                 f_box_in = self._hkj06_parent_box_mass(lat, lon, mag.to(dtype), mask)
                 comp_tf = comp_tf + ht * (f_prod * _omori_cdf((horizon_days[:, None].to(dtype) - tau_ev).clamp_min(0.0), c_days, p_omori) * f_box_in).sum(dim=-1)
 
-                ll_ev_tf = torch.log(lam_3d.clamp_min(1e-30)) + self.log_magnitude(par, mag)
+                ll_ev_tf = torch.log(lam_3d.clamp_min(1e-30)) + self.log_magnitude(par, mag, lon=lon, lat=lat)
                 return ht * (ll_ev_tf * mask_f).sum(dim=-1) - comp_tf
 
             lam_ev = mu_bg[:, None].expand_as(tau_ev)  # (B, M)
@@ -2091,7 +2715,7 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
             n_ev = n_sub if future_count is None else future_count.to(par["total"].dtype)
             ll_marks = (
                 self.log_space_depth(par, lon, lat, dep)
-                + self.log_magnitude(par, mag)
+                + self.log_magnitude(par, mag, lon=lon, lat=lat)
                 + log_time_density
             )
             # A1+A2: Horvitz-Thompson unbiased mark sum consistent with uncapped n_ev!
@@ -2099,7 +2723,7 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
 
         ll_ev = (
             self.log_space_depth(par, lon, lat, dep)
-            + self.log_magnitude(par, mag)
+            + self.log_magnitude(par, mag, lon=lon, lat=lat)
             + torch.log(par["total"].clamp_min(1e-12))[:, None]
             + log_time_density
         )
@@ -2132,14 +2756,20 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
 
     def secular_moment_rate_nm_yr(self, par: dict[str, torch.Tensor]) -> torch.Tensor:
         """Long-run stationary Hawkes secular moment rate ``(mu_sec / (1 - n)) * 365.25 * E[M_0]`` (A4/T1-1)."""
-        mu_sec = par.get("mu_sec", par["mu_bg"])
+        mu_ref = par["mu_bg"] if self.cfg.enable_spatial_field_jepa else par.get("mu_sec", par["mu_bg"])
         n_b = par["branching_ratio"].clamp(0.0, 0.95)
-        secular_annual_count = (mu_sec / (1.0 - n_b)) * 365.25
+        secular_annual_count = (mu_ref / (1.0 - n_b)) * 365.25
         return secular_annual_count * self._mean_event_moment_nm(par)
 
-    def _decomposed_cell_rates(self, par: dict[str, torch.Tensor]) -> torch.Tensor:
-        """Expected counts per spatial cell ``(B, n_cells)``: background + per-parent HKJ06/Volterra."""
+    def _decomposed_cell_rates(
+        self,
+        par: dict[str, torch.Tensor],
+        precomputed_iso: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        """Expected counts per spatial cell ``(B, n_cells)``: background + sub-M2.8 micro-triggering + per-parent HKJ06/Volterra."""
         bg_cells = par["bg_count"][:, None] * par["bg_cell_dist"]
+        if "sub_trig_cells" in par:
+            bg_cells = bg_cells + par["sub_trig_cells"]
         if "trig_events" not in par or "trig_mask" not in par:
             return bg_cells
         pev = par["trig_events"]
@@ -2147,8 +2777,17 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
         w1 = par["trig_w_1st"]
         wc = par["trig_w_casc"]
         la_p, lo_p, mg_p = pev[..., 1], pev[..., 2], pev[..., 4]
-        f1_cells = self._hkj06_parent_cell_masses(la_p, lo_p, mg_p, pmk, extra_d_km=0.0)
-        fc_cells = self._hkj06_parent_cell_masses(la_p, lo_p, mg_p, pmk, extra_d_km=self.cfg.cascade_d_extra_km)
+        q12 = par["seq_q12"][:, : pev.shape[1]] if "seq_q12" in par else None
+        mxy = par["seq_mxy"][:, : pev.shape[1]] if "seq_mxy" in par else None
+        eb = par["seq_ext"][:, : pev.shape[1]] if "seq_ext" in par else None
+        p_iso1 = precomputed_iso[0] if precomputed_iso is not None else None
+        p_isoc = precomputed_iso[1] if precomputed_iso is not None else None
+        f1_cells = self._hkj06_parent_cell_masses(
+            la_p, lo_p, mg_p, pmk, extra_d_km=0.0, q12=q12, mxy=mxy, ext_blend=eb, precomputed_iso=p_iso1
+        )
+        fc_cells = self._hkj06_parent_cell_masses(
+            la_p, lo_p, mg_p, pmk, extra_d_km=self.cfg.cascade_d_extra_km, q12=q12, mxy=mxy, ext_blend=eb, precomputed_iso=p_isoc
+        )
         trig_cells = torch.einsum("be,bec->bc", w1, f1_cells) + torch.einsum("be,bec->bc", wc, fc_cells)
         return bg_cells + trig_cells
 
@@ -2167,10 +2806,35 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
             + 1.2 * self.trig_gain_res.weight.pow(2).sum()
             + 2.0 * self.bval_res.weight.pow(2).sum()
         )
-        if self.cfg.tectonic_floor_additive:
-            out_l1 = db.abs().mean() + 0.45 * dz.abs().mean() + ds.abs().mean()
-            return 0.018 * out_l1 + 0.035 * out_l2 + 0.015 * w_l2
-        return 0.04 * out_l2 + 0.015 * w_l2
+        pen = (
+            0.018 * (db.abs().mean() + 0.45 * dz.abs().mean() + ds.abs().mean()) + 0.035 * out_l2 + 0.015 * w_l2
+            if self.cfg.tectonic_floor_additive
+            else 0.04 * out_l2 + 0.015 * w_l2
+        )
+        if "pos_c_prop" in par:
+            cp = par["pos_c_prop"]
+            cn = par["pos_c_nuc"]
+            cs = par["pos_c_sub"]
+            cb = par["d_bval_cell"]
+            pen = pen + (
+                0.010 * (cp.abs().mean() + 0.6 * cn.abs().mean() + 0.4 * cs.abs().mean())
+                + 0.015 * (cp.pow(2).mean() + 0.4 * cn.pow(2).mean() + 0.3 * cs.pow(2).mean() + 2.0 * cb.pow(2).mean())
+                + 0.008 * (
+                    self.cell_bg_prop_res.weight.pow(2).sum()
+                    + self.cell_bg_nuc_res.weight.pow(2).sum()
+                    + self.cell_sub_trig_res.weight.pow(2).sum()
+                    + 2.0 * self.cell_bval_res.weight.pow(2).sum()
+                )
+            )
+        if "d_k_seq" in par:
+            dk = par["d_k_seq"]
+            sq = par["seq_q12"]
+            sm = par["seq_mxy"]
+            pen = pen + (
+                0.016 * (dk.pow(2).mean() + 0.45 * sq.pow(2).mean() + 0.6 * sm.pow(2).mean())
+                + 0.008 * (self.seq_vital_res.weight.pow(2).sum() + 0.5 * self.seq_aniso_res.weight.pow(2).sum())
+            )
+        return pen
 
     def spatial_cell_probs(self, par: dict[str, torch.Tensor]) -> torch.Tensor:
         """Normalized spatial cell probabilities ``(B, n_cells)`` including background floor."""
@@ -2182,18 +2846,40 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
         fg = torch.einsum("bk,bck->bc", w, par["cell_k"])
         return (1.0 - c.bg_uniform_eps) * fg + c.bg_uniform_eps * self.bg_cell_probs[None, :]
 
-    def grid_rates(self, par: dict[str, torch.Tensor], mag_edges: torch.Tensor) -> torch.Tensor:
-        beta = par["beta"][:, None]
+    def grid_rates(
+        self,
+        par: dict[str, torch.Tensor],
+        mag_edges: torch.Tensor,
+        precomputed_iso: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         mmax = torch.maximum(par["mmax"], self.mmax_obs)
         m0 = self.cfg.mag_min
+        if bool(self.etas_decomposed_active.item()) and "bg_cell_dist" in par:
+            cell_rates = self._decomposed_cell_rates(par, precomputed_iso=precomputed_iso)
+            if "d_bval_cell" in par:
+                b_cell = (par["b_val"][:, None] + par["d_bval_cell"]).clamp(0.55, 1.48)
+                beta_c = (b_cell * LN10)[:, :, None]  # (B, n_cells, 1)
+                c_edges = mag_edges.to(device=beta_c.device, dtype=beta_c.dtype)[None, None, :].clamp(
+                    min=m0, max=float(mmax.detach())
+                )
+                denom_c = (1.0 - torch.exp(-beta_c * (mmax - m0))).clamp_min(1e-8)
+                cdf_c = (1.0 - torch.exp(-beta_c * (c_edges - m0))) / denom_c
+                pm_c = (cdf_c[:, :, 1:] - cdf_c[:, :, :-1]).clamp_min(0.0)
+                pm_c = pm_c / pm_c.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+                return cell_rates[:, :, None] * pm_c
+            beta = par["beta"][:, None]
+            clamped_edges = mag_edges.to(device=beta.device, dtype=beta.dtype)[None, :].clamp(min=m0, max=float(mmax.detach()))
+            denom = (1.0 - torch.exp(-beta * (mmax - m0))).clamp_min(1e-8)
+            cdf = (1.0 - torch.exp(-beta * (clamped_edges - m0))) / denom
+            pm = (cdf[:, 1:] - cdf[:, :-1]).clamp_min(0.0)
+            pm = pm / pm.sum(dim=-1, keepdim=True).clamp_min(1e-8)
+            return cell_rates[:, :, None] * pm[:, None, :]
+        beta = par["beta"][:, None]
         clamped_edges = mag_edges.to(device=beta.device, dtype=beta.dtype)[None, :].clamp(min=m0, max=float(mmax.detach()))
         denom = (1.0 - torch.exp(-beta * (mmax - m0))).clamp_min(1e-8)
         cdf = (1.0 - torch.exp(-beta * (clamped_edges - m0))) / denom
         pm = (cdf[:, 1:] - cdf[:, :-1]).clamp_min(0.0)
         pm = pm / pm.sum(dim=-1, keepdim=True).clamp_min(1e-8)
-        if bool(self.etas_decomposed_active.item()) and "bg_cell_dist" in par:
-            cell_rates = self._decomposed_cell_rates(par)
-            return cell_rates[:, :, None] * pm[:, None, :]
         spatial_cell = self.spatial_cell_probs(par)
         return par["total"][:, None, None] * spatial_cell[:, :, None] * pm[:, None, :]
 
@@ -2622,6 +3308,8 @@ class TwoScaleHJEPAConfig:
     moment_budget_weight: float = 0.10
     jepa_loss_weight: float = 0.35
     regime_jepa_weight: float = 1.50
+    cell_jepa_weight: float = 1.60
+    seq_jepa_weight: float = 0.90
     pp: AnisotropicPPConfig = None  # type: ignore[assignment]
 
     def __post_init__(self):
@@ -2725,6 +3413,71 @@ class TwoScaleHJEPA(nn.Module):
             nn.GELU(),
             nn.Linear(16, r_dim),
         )
+
+        # Next-Gen Track 1: 2D Spatial-Corridor Field JEPA (translation-equivariant across all n_lat x n_lon cells)
+        dc_dim = cfg.pp.cell_jepa_dim
+        self._dc_dim = dc_dim
+        self.cell_enc = nn.Sequential(
+            nn.Conv2d(MultiScaleCatalogDataset.CELL_FIELD_DIM, 16, kernel_size=1, bias=False),
+            nn.GELU(),
+            nn.Conv2d(16, 16, kernel_size=3, padding=1, groups=4, bias=False),
+            nn.GELU(),
+            nn.Conv2d(16, dc_dim, kernel_size=1, bias=False),
+        )
+        self.tgt_cell_enc = copy.deepcopy(self.cell_enc)
+        self.tgt_cell_enc.requires_grad_(False)
+        rng_c = np.random.default_rng(202607)
+        c_anch = np.zeros((MultiScaleCatalogDataset.CELL_TARGET_DIM, max(dc_dim, 4)), dtype=np.float64)
+        for j_a in range(min(MultiScaleCatalogDataset.CELL_TARGET_DIM, dc_dim)):
+            c_anch[j_a, j_a] = 1.0
+        if dc_dim > MultiScaleCatalogDataset.CELL_TARGET_DIM:
+            c_anch[:, MultiScaleCatalogDataset.CELL_TARGET_DIM :] = rng_c.standard_normal(
+                (MultiScaleCatalogDataset.CELL_TARGET_DIM, dc_dim - MultiScaleCatalogDataset.CELL_TARGET_DIM)
+            ) * 0.5
+        self.register_buffer("cell_tgt_anchor", torch.tensor(c_anch[:, :dc_dim], dtype=torch.float32), persistent=False)
+        self.onl_cell_tgt_mlp = nn.Sequential(
+            nn.Linear(MultiScaleCatalogDataset.CELL_TARGET_DIM, 12, bias=False),
+            nn.GELU(),
+            nn.Linear(12, dc_dim, bias=False),
+        )
+        self.tgt_cell_tgt_mlp = copy.deepcopy(self.onl_cell_tgt_mlp)
+        self.tgt_cell_tgt_mlp.requires_grad_(False)
+        self.pred_cell_net = nn.Sequential(
+            nn.Conv2d(dc_dim + 1, 16, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv2d(16, dc_dim, kernel_size=1),
+        )
+
+        # Next-Gen Track 2: Per-Parent Sequence Vitality & Fault-Strike Anisotropy Fast-JEPA
+        ds_dim = cfg.pp.seq_jepa_dim
+        self._ds_dim = ds_dim
+        self.seq_enc = nn.Sequential(
+            nn.Linear(MultiScaleCatalogDataset.SEQ_CONTEXT_DIM, 12, bias=False),
+            nn.GELU(),
+            nn.Linear(12, ds_dim, bias=False),
+        )
+        self.tgt_seq_enc = copy.deepcopy(self.seq_enc)
+        self.tgt_seq_enc.requires_grad_(False)
+        s_anch = np.zeros((MultiScaleCatalogDataset.SEQ_TARGET_DIM, max(ds_dim, 3)), dtype=np.float64)
+        for j_s in range(min(MultiScaleCatalogDataset.SEQ_TARGET_DIM, ds_dim)):
+            s_anch[j_s, j_s] = 1.0
+        if ds_dim > MultiScaleCatalogDataset.SEQ_TARGET_DIM:
+            s_anch[:, MultiScaleCatalogDataset.SEQ_TARGET_DIM :] = rng_c.standard_normal(
+                (MultiScaleCatalogDataset.SEQ_TARGET_DIM, ds_dim - MultiScaleCatalogDataset.SEQ_TARGET_DIM)
+            ) * 0.5
+        self.register_buffer("seq_tgt_anchor", torch.tensor(s_anch[:, :ds_dim], dtype=torch.float32), persistent=False)
+        self.onl_seq_tgt_mlp = nn.Sequential(
+            nn.Linear(MultiScaleCatalogDataset.SEQ_TARGET_DIM, 10, bias=False),
+            nn.GELU(),
+            nn.Linear(10, ds_dim, bias=False),
+        )
+        self.tgt_seq_tgt_mlp = copy.deepcopy(self.onl_seq_tgt_mlp)
+        self.tgt_seq_tgt_mlp.requires_grad_(False)
+        self.pred_seq_net = nn.Sequential(
+            nn.Linear(ds_dim + 1, 12),
+            nn.GELU(),
+            nn.Linear(12, ds_dim),
+        )
         torch.set_rng_state(_rng_reg)
 
         self._register_load_state_dict_pre_hook(self._fill_missing_target_head)
@@ -2741,6 +3494,14 @@ class TwoScaleHJEPA(nn.Module):
                 or k.startswith("tgt_reg_")
                 or k.startswith("onl_reg_")
                 or k.startswith("pred_reg")
+                or k.startswith("cell_enc.")
+                or k.startswith("tgt_cell_")
+                or k.startswith("onl_cell_")
+                or k.startswith("pred_cell_")
+                or k.startswith("seq_enc.")
+                or k.startswith("tgt_seq_")
+                or k.startswith("onl_seq_")
+                or k.startswith("pred_seq_")
             ):
                 state_dict[fk] = v.clone()
 
@@ -2772,6 +3533,49 @@ class TwoScaleHJEPA(nn.Module):
         self.tgt_reg_tgt_mlp.train(False)
         flat = regime_target.reshape(regime_target.shape[0], -1)
         return flat @ self.reg_tgt_anchor + 0.20 * self.tgt_reg_tgt_mlp(flat)
+
+    def encode_spatial_and_sequence(
+        self,
+        batch: dict[str, torch.Tensor],
+        target: bool = False,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Encode 24 km spatial-field JEPA latents ``(B, n_cells, d_cell)`` and per-parent sequence latents ``(B, E, d_seq)``."""
+        z_cell: torch.Tensor | None = None
+        z_seq: torch.Tensor | None = None
+        c_pp = self.cfg.pp
+        if c_pp.enable_spatial_field_jepa and "cell_field_context" in batch:
+            cf = batch["cell_field_context"]  # (B, n_cells, F_c)
+            B, nc, fc = cf.shape
+            n_la, n_lo = c_pp.n_grid_lat, c_pp.n_grid_lon
+            grid_in = cf.permute(0, 2, 1).reshape(B, fc, n_la, n_lo)
+            enc_c = self.tgt_cell_enc if target else self.cell_enc
+            if target:
+                enc_c.train(False)
+            z_c_map = enc_c(grid_in)  # (B, d_cell, n_la, n_lo)
+            z_cell = z_c_map.reshape(B, self._dc_dim, nc).permute(0, 2, 1)
+
+        if c_pp.fast_sequence_jepa and "parent_seq_context" in batch:
+            sq = batch["parent_seq_context"]
+            p_mk = batch.get("parent_mask")
+            if p_mk is not None and p_mk.ndim == 2 and p_mk.shape[1] > 1:
+                p_act = max(1, int(p_mk.sum(dim=-1).max().item()))
+                if p_act < sq.shape[1]:
+                    sq = sq[:, :p_act]
+            enc_s = self.tgt_seq_enc if target else self.seq_enc
+            if target:
+                enc_s.train(False)
+            z_seq = enc_s(sq)
+        return z_cell, z_seq
+
+    def encode_future_cell_target(self, cell_field_target: torch.Tensor) -> torch.Tensor:
+        """Full-rank anchored EMA target embedding for post-t0 20x22 cell innovation field."""
+        self.tgt_cell_tgt_mlp.train(False)
+        return cell_field_target @ self.cell_tgt_anchor + 0.20 * self.tgt_cell_tgt_mlp(cell_field_target)
+
+    def encode_future_seq_target(self, parent_seq_target: torch.Tensor) -> torch.Tensor:
+        """Full-rank anchored EMA target embedding for post-t0 active sequence evolution & strike elongation."""
+        self.tgt_seq_tgt_mlp.train(False)
+        return parent_seq_target @ self.seq_tgt_anchor + 0.20 * self.tgt_seq_tgt_mlp(parent_seq_target)
 
     def _encode_regime_context(self, regime_context: torch.Tensor, target: bool = False) -> torch.Tensor:
         B, S, Z, F_in = regime_context.shape
@@ -2850,6 +3654,10 @@ class TwoScaleHJEPA(nn.Module):
             (self.reg_zone_temporal, self.tgt_reg_zone_temporal),
             (self.reg_head, self.tgt_reg_head),
             (self.onl_reg_tgt_mlp, self.tgt_reg_tgt_mlp),
+            (self.cell_enc, self.tgt_cell_enc),
+            (self.onl_cell_tgt_mlp, self.tgt_cell_tgt_mlp),
+            (self.seq_enc, self.tgt_seq_enc),
+            (self.onl_seq_tgt_mlp, self.tgt_seq_tgt_mlp),
         )
         for online, tgt in pairs:
             for p, q in zip(online.parameters(), tgt.parameters()):
@@ -2871,6 +3679,7 @@ class TwoScaleHJEPA(nn.Module):
             batch.get("excitation"),
             regime_context=batch.get("regime_context"),
         )
+        z_cell, z_seq = self.encode_spatial_and_sequence(batch, target=False)
         h = batch["horizon_days"] if horizon_days is None else horizon_days
         # Audit L0 F04: use long-lookback parent buffer for Hawkes triggering when present.
         p_ev = batch.get("parent_events", batch["events"])
@@ -2883,9 +3692,16 @@ class TwoScaleHJEPA(nn.Module):
             event_mask=p_mk,
             n_volterra_grid=n_volterra_grid,
             t_max_override=t_max_override,
+            cell_latents=z_cell,
+            sub_trig_mass=batch.get("sub_trig_mass"),
+            seq_latents=z_seq,
         )
         par["z_slow"] = z_slow
         par["z_fast"] = z_fast
+        if z_cell is not None:
+            par["z_cell"] = z_cell
+        if z_seq is not None:
+            par["z_seq"] = z_seq
         return par
 
     def loss(
@@ -2901,6 +3717,7 @@ class TwoScaleHJEPA(nn.Module):
             batch.get("excitation"),
             regime_context=batch.get("regime_context"),
         )
+        z_cell, z_seq = self.encode_spatial_and_sequence(batch, target=False)
         with torch.no_grad():
             # A3: Evaluate EMA target encoder at shifted issue time t0 + Delta on identical input manifold
             if "target_events" in batch and "target_mask" in batch:
@@ -2921,6 +3738,16 @@ class TwoScaleHJEPA(nn.Module):
             tgt_reg = (
                 self.encode_future_regime_target(batch["regime_target"])
                 if "regime_target" in batch
+                else None
+            )
+            tgt_cell = (
+                self.encode_future_cell_target(batch["cell_field_target"])
+                if (z_cell is not None and "cell_field_target" in batch)
+                else None
+            )
+            tgt_seq = (
+                self.encode_future_seq_target(batch["parent_seq_target"][:, : z_seq.shape[1]])
+                if (z_seq is not None and "parent_seq_target" in batch)
                 else None
             )
 
@@ -2947,37 +3774,87 @@ class TwoScaleHJEPA(nn.Module):
             loss_jepa_reg = z_slow.new_zeros(())
             loss_jepa = loss_jepa_base
 
-        p_ev = batch.get("parent_events", batch["events"])
-        p_mk = batch.get("parent_mask", batch["event_mask"])
-        par = self.pp_head(z_slow, z_fast, h, events=p_ev, event_mask=p_mk, skip_volterra_psi=True)
-        fut = batch["future_events"]
-        ll = self.pp_head.log_likelihood(
-            par,
-            lon=fut[..., 2],
-            lat=fut[..., 1],
-            dep=fut[..., 3],
-            mag=fut[..., 4],
-            mask=batch["future_mask"],
-            horizon_days=h,
-            future_count=batch.get("future_count"),
-            ht_scale=batch.get("ht_scale"),
-            fut_dt=fut[..., 0],
-            past_events=p_ev,
-            past_mask=p_mk,
-            teacher_forced_hawkes=True,
-        )
-        reg_pen = self.pp_head.regime_modulation_penalty(par)
-        loss_pp = -ll.mean() / 12.0 + reg_pen
+        loss_jepa_cell = z_slow.new_zeros(())
+        if z_cell is not None and tgt_cell is not None:
+            B_c, nc_c, dc_c = z_cell.shape
+            n_la, n_lo = self.cfg.pp.n_grid_lat, self.cfg.pp.n_grid_lon
+            z_map = z_cell.permute(0, 2, 1).reshape(B_c, dc_c, n_la, n_lo)
+            h_map = torch.log(h.clamp_min(1e-6))[:, None, None, None].expand(B_c, 1, n_la, n_lo)
+            pred_c = self.pred_cell_net(torch.cat([z_map, h_map], dim=1)).reshape(B_c, dc_c, nc_c).permute(0, 2, 1)
+            cft = batch["cell_field_target"]
+            onl_c_tgt = cft @ self.cell_tgt_anchor + 0.20 * self.onl_cell_tgt_mlp(cft)
+            act_w = 1.0 + 3.0 * (cft[..., 0] > 0.05).to(z_cell.dtype)
+            mse_c = ((pred_c - tgt_cell).pow(2).mean(dim=-1) * act_w).mean()
+            loss_jepa_cell = mse_c + 0.10 * F.mse_loss(onl_c_tgt, pred_c.detach()) + 0.04 * z_cell.pow(2).mean()
+            loss_jepa = loss_jepa + self.cfg.cell_jepa_weight * loss_jepa_cell
 
-        # A4 + T1-1: Kostrov moment-rate constraint on long-run stationary Hawkes secular rate
-        # (mu_bg / (1 - n)) * 365.25 * E[M_0] (interval hinge [0.5, 1.6]), leaving transient
-        # crisis-window aftershock cascades unconstrained!
-        m0_full_rate = self.pp_head.implied_moment_rate_nm_yr(par, h)
-        m0_sec_rate = self.pp_head.secular_moment_rate_nm_yr(par).mean()
-        target_m0 = self.cfg.pp.target_moment_rate_nm_yr
-        log_ratio_sec = torch.log(m0_sec_rate.clamp_min(1e12) / target_m0)
-        loss_moment = F.relu(math.log(0.5) - log_ratio_sec).pow(2) + F.relu(log_ratio_sec - math.log(1.6)).pow(2)
-        m0_rate = m0_full_rate
+        loss_jepa_seq = z_slow.new_zeros(())
+        if z_seq is not None and tgt_seq is not None:
+            p_mk_s = batch.get("parent_mask", batch["event_mask"])[:, : z_seq.shape[1]].to(z_seq.dtype)
+            h_seq = torch.log(h.clamp_min(1e-6))[:, None, None].expand(z_seq.shape[0], z_seq.shape[1], 1)
+            pred_s = self.pred_seq_net(torch.cat([z_seq, h_seq], dim=-1))
+            pst = batch["parent_seq_target"][:, : z_seq.shape[1]]
+            onl_s_tgt = pst @ self.seq_tgt_anchor + 0.20 * self.onl_seq_tgt_mlp(pst)
+            denom_s = p_mk_s.sum().clamp_min(1.0)
+            mse_s = ((pred_s - tgt_seq).pow(2).mean(dim=-1) * p_mk_s).sum() / denom_s
+            mse_s_onl = ((onl_s_tgt - pred_s.detach()).pow(2).mean(dim=-1) * p_mk_s).sum() / denom_s
+            vib_s = (z_seq.pow(2).mean(dim=-1) * p_mk_s).sum() / denom_s
+            loss_jepa_seq = mse_s + 0.10 * mse_s_onl + 0.04 * vib_s
+            loss_jepa = loss_jepa + self.cfg.seq_jepa_weight * loss_jepa_seq
+
+        fc_w = float(getattr(self, "_fc_w", 1.0))
+        jepa_w = float(getattr(self, "_jepa_w", self.cfg.jepa_loss_weight))
+        if fc_w > 0.0:
+            p_ev = batch.get("parent_events", batch["events"])
+            p_mk = batch.get("parent_mask", batch["event_mask"])
+            par = self.pp_head(
+                z_slow,
+                z_fast,
+                h,
+                events=p_ev,
+                event_mask=p_mk,
+                skip_volterra_psi=True,
+                cell_latents=z_cell,
+                sub_trig_mass=batch.get("sub_trig_mass"),
+                seq_latents=z_seq,
+            )
+            fut = batch["future_events"]
+            ll = self.pp_head.log_likelihood(
+                par,
+                lon=fut[..., 2],
+                lat=fut[..., 1],
+                dep=fut[..., 3],
+                mag=fut[..., 4],
+                mask=batch["future_mask"],
+                horizon_days=h,
+                future_count=batch.get("future_count"),
+                ht_scale=batch.get("ht_scale"),
+                fut_dt=fut[..., 0],
+                past_events=p_ev,
+                past_mask=p_mk,
+                teacher_forced_hawkes=True,
+            )
+            reg_pen = self.pp_head.regime_modulation_penalty(par)
+            loss_pp = -ll.mean() / 12.0 + reg_pen
+
+            m0_full_rate = self.pp_head.implied_moment_rate_nm_yr(par, h)
+            m0_sec_rate = self.pp_head.secular_moment_rate_nm_yr(par).mean()
+            target_m0 = self.cfg.pp.target_moment_rate_nm_yr
+            log_ratio_sec = torch.log(m0_sec_rate.clamp_min(1e12) / target_m0)
+            loss_moment = F.relu(math.log(0.5) - log_ratio_sec).pow(2) + F.relu(log_ratio_sec - math.log(1.6)).pow(2)
+            m0_rate = m0_full_rate
+            mean_pred_c = float(par["total"].mean().detach())
+            mean_r_d = float(par["r_disp"].mean().detach())
+            med_m0 = float(m0_rate.median().detach())
+            pp_nll_val = float((-ll.mean()).detach())
+        else:
+            loss_pp = z_slow.new_zeros(())
+            reg_pen = z_slow.new_zeros(())
+            loss_moment = z_slow.new_zeros(())
+            mean_pred_c = 0.0
+            mean_r_d = 1.0
+            med_m0 = float(self.cfg.pp.target_moment_rate_nm_yr)
+            pp_nll_val = 0.0
 
         # Backbone anti-collapse: VICReg covariance decorrelation + LeJEPA SIGReg on core representations
         # (NEVER apply variance-floor inflation to z_reg = z_slow[:, -r_dim:], so z_reg shrinks to 0 when no regime exists!)
@@ -2993,8 +3870,6 @@ class TwoScaleHJEPA(nn.Module):
         else:
             loss_sigreg = z_fast.new_zeros(())
 
-        fc_w = float(getattr(self, "_fc_w", 1.0))
-        jepa_w = float(getattr(self, "_jepa_w", self.cfg.jepa_loss_weight))
         self._terms = (loss_pp, loss_jepa)
         total = (
             fc_w * loss_pp
@@ -3005,16 +3880,18 @@ class TwoScaleHJEPA(nn.Module):
         )
         metrics = {
             "loss": float(total.detach()),
-            "pp_nll": float((-ll.mean()).detach()),
+            "pp_nll": pp_nll_val,
             "jepa_nll": float(loss_jepa.detach()),
             "jepa_reg_nll": float(loss_jepa_reg.detach()),
+            "jepa_cell_nll": float(loss_jepa_cell.detach()),
+            "jepa_seq_nll": float(loss_jepa_seq.detach()),
             "regime_pen": float(reg_pen.detach()),
             "moment_pen": float(loss_moment.detach()),
             "vicreg": float(loss_vicreg.detach()),
             "sigreg": float(loss_sigreg.detach()),
-            "mean_pred_count": float(par["total"].mean().detach()),
-            "mean_r_disp": float(par["r_disp"].mean().detach()),
-            "median_m0_rate": float(m0_rate.median().detach()),
+            "mean_pred_count": mean_pred_c,
+            "mean_r_disp": mean_r_d,
+            "median_m0_rate": med_m0,
         }
         return total, metrics
 

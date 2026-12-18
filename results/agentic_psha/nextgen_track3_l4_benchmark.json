@@ -1,0 +1,77 @@
+{
+  "runtime_s": 2856.93,
+  "n_seeds": 20,
+  "variance_efficiency_vs_matched_hf_crude_mc": 8.577258197977576,
+  "variance_efficiency_vs_no_jepa_ucb": 1.0134100196854299,
+  "paired_fz_diff_vs_no_jepa_mean": 0.40887257188948034,
+  "paired_fz_diff_vs_no_jepa_ci95_upper": 1.0969299929719498,
+  "gates": {
+    "i5_pass_rate_ge_95pct": true,
+    "variance_efficiency_vs_matched_mc_ge_25x": true,
+    "beats_no_jepa_ucb_rmse": true,
+    "oos_fz_strictly_better_than_no_jepa": false,
+    "all_passed": false
+  },
+  "methods": {
+    "crude_mc_matched_hf": {
+      "n_seeds": 20,
+      "i5_pass_count": 20,
+      "i5_pass_rate": 1.0,
+      "cvar_rmse": 0.2520040699853058,
+      "cvar_mse": 0.06350605128915889,
+      "cvar_mae": 0.18320293454641184,
+      "cvar_mae_se": 0.03969802862846494,
+      "mean_oos_fz_score": 9.147638147943189,
+      "median_psis_k_hat": 0.0,
+      "mean_hf_calls": 91.55
+    },
+    "ungated_overtilted_is": {
+      "n_seeds": 20,
+      "i5_pass_count": 19,
+      "i5_pass_rate": 0.95,
+      "cvar_rmse": 0.1225835429762944,
+      "cvar_mse": 0.015026725008621015,
+      "cvar_mae": 0.09923999174917948,
+      "cvar_mae_se": 0.016508608673314093,
+      "mean_oos_fz_score": 0.17078488902016759,
+      "median_psis_k_hat": 0.26863075566666383,
+      "mean_hf_calls": 99.3
+    },
+    "no_jepa_ucb_gated_agent": {
+      "n_seeds": 20,
+      "i5_pass_count": 20,
+      "i5_pass_rate": 1.0,
+      "cvar_rmse": 0.08662154188360165,
+      "cvar_mse": 0.007503291518292554,
+      "cvar_mae": 0.07477875222725745,
+      "cvar_mae_se": 0.010030033146891217,
+      "mean_oos_fz_score": -1.3773236813138108,
+      "median_psis_k_hat": 0.12088201142458903,
+      "mean_hf_calls": 102.55
+    },
+    "cold_start_jepa_gated_agent": {
+      "n_seeds": 20,
+      "i5_pass_count": 20,
+      "i5_pass_rate": 1.0,
+      "cvar_rmse": 0.0839380546907093,
+      "cvar_mse": 0.007045597025260505,
+      "cvar_mae": 0.07294988385326148,
+      "cvar_mae_se": 0.00952534422932665,
+      "mean_oos_fz_score": -1.392126074342738,
+      "median_psis_k_hat": 0.14236314437597508,
+      "mean_hf_calls": 102.5
+    },
+    "pretrained_cross_layer_jepa_agent": {
+      "n_seeds": 20,
+      "i5_pass_count": 20,
+      "i5_pass_rate": 1.0,
+      "cvar_rmse": 0.08604652045928708,
+      "cvar_mse": 0.00740400368315051,
+      "cvar_mae": 0.07271680259064044,
+      "cvar_mae_se": 0.010553797780256367,
+      "mean_oos_fz_score": -0.9684511094243305,
+      "median_psis_k_hat": 0.1455576884011679,
+      "mean_hf_calls": 91.55
+    }
+  }
+}

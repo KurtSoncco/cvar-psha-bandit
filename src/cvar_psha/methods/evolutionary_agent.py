@@ -231,6 +231,7 @@ class StructuralStrategyProposer:
             fault_focus=float(np.clip(cfg.fault_focus, 0.0, 1.0)),
             fault_focus_scale=float(np.clip(cfg.fault_focus_scale, 0.18, 1.0)),
             use_action_conditioned_jepa=bool(cfg.use_action_conditioned_jepa),
+            use_pretrained_cross_layer_jepa=bool(getattr(cfg, "use_pretrained_cross_layer_jepa", False)),
             use_dm_amis=bool(getattr(cfg, "use_dm_amis", True)),
         )
 
@@ -274,15 +275,17 @@ class StructuralStrategyProposer:
             )
         )
 
-        # 2b. Structural Operator: Agentic-JEPA Action-Conditioned Proposal Lookahead
+        # 2b. Structural Operator: Agentic-JEPA Action-Conditioned & Cross-Layer Tail-JEPA Proposal Lookahead
+        jepa_pareto_kw = dict(CANONICAL_PARETO_L4_KWARGS)
+        jepa_pareto_kw["use_action_conditioned_jepa"] = True
+        jepa_pareto_kw["use_pretrained_cross_layer_jepa"] = True
         candidates.append(
             ProposalHypothesis(
                 name=f"gen{generation}_agentic_jepa_pareto",
                 config=self.clamp_config(
                     replace(
                         base_cfg,
-                        **CANONICAL_PARETO_L4_KWARGS,  # type: ignore[arg-type]
-                        use_action_conditioned_jepa=True,
+                        **jepa_pareto_kw,  # type: ignore[arg-type]
                     )
                 ),
                 source="agentic_jepa_lookahead",
@@ -298,11 +301,14 @@ class StructuralStrategyProposer:
                     config=self.clamp_config(
                         replace(
                             base_cfg,
-                            defensive_eps=base_cfg.defensive_eps + 0.08,
-                            max_eps_tilt=base_cfg.max_eps_tilt * 0.82,
-                            max_zgm_tilt=base_cfg.max_zgm_tilt * 0.80,
+                            defensive_eps=max(0.18, base_cfg.defensive_eps + 0.08),
+                            max_eps_tilt=min(1.22, base_cfg.max_eps_tilt * 0.80),
+                            max_zgm_tilt=min(0.42, base_cfg.max_zgm_tilt * 0.80),
                             weight_aware_hf_gate=True,
                             crossfit_cv_beta=True,
+                            use_action_conditioned_jepa=True,
+                            use_pretrained_cross_layer_jepa=True,
+                            use_dm_amis=True,
                         )
                     ),
                     source="tail_stabilizer",
@@ -435,7 +441,7 @@ class LatentArchiveCriticJEPA:
     ``ParetoCertificationGatekeeper`` strictly non-bypassable.
     """
 
-    def __init__(self, seed: int = 91):
+    def __init__(self, seed: int = 91, pretrain: bool = False, n_pretrain: int = 240):
         # D8 fix: enable rolling replay buffer (n >= 16) so VICReg variance regularization is genuinely active!
         self.jepa = ActionConditionedLightweightJEPA(
             theta_dim=6,
@@ -445,9 +451,98 @@ class LatentArchiveCriticJEPA:
             lr=0.05,
             seed=seed,
             use_replay=True,
-            replay_capacity=64,
+            replay_capacity=96,
         )
         self.n_updates = 0
+        if pretrain:
+            self.pretrain_offline(n_transitions=n_pretrain, seed=seed + 700)
+
+    def pretrain_offline(self, n_transitions: int = 240, seed: int = 202611) -> dict[str, float]:
+        """Pretrain Proposal-Critic JEPA offline on synthetic importance-sampling stability transitions.
+
+        Learns the latent geometry separating heavy-tailed Girsanov proposals (low defensive_eps,
+        aggressive max_eps_tilt -> PSIS k_hat > 0.50, ESS collapse) from Invariant-I5-safe,
+        cross-fitted control-variate proposals prior to spending any Fid-2 OpenSees NLTHA calls.
+        """
+        rng = np.random.default_rng(seed)
+        s_list, a_list, f_list, gw_list = [], [], [], []
+        for _ in range(max(int(n_transitions), 32)):
+            # Sample diverse prior diagnostic states (from degraded heavy-tail to healthy)
+            ess0 = float(rng.uniform(0.04, 0.55))
+            tail0 = float(rng.uniform(3.0, 26.0))
+            k0 = float(rng.uniform(0.18, 0.92))
+            hf0 = float(rng.uniform(0.12, 0.65))
+            se0 = float(rng.uniform(0.022, 0.14))
+            obj0 = se0 * math.sqrt(600.0 + 4800.0 * hf0) + 0.08
+            s_vec = np.array(
+                [ess0, math.tanh(tail0 / 20.0), math.tanh(k0), hf0, math.tanh(se0 * 10.0), math.tanh(obj0 / 4.0)],
+                dtype=np.float64,
+            )
+
+            # Sample candidate EpistemicHJEPAConfig action parameters
+            def_eps = float(rng.uniform(0.05, 0.32))
+            eps_tilt = float(rng.uniform(0.65, 1.95))
+            zgm_tilt = float(rng.uniform(0.15, 0.82))
+            hf_max = float(rng.uniform(0.34, 0.80))
+            k_tilt = int(rng.integers(1, 6))
+            ht_cf = float(rng.random() < 0.65)
+            act_j = float(rng.random() < 0.55)
+            a_vec = np.array(
+                [def_eps / 0.35, eps_tilt / 2.0, zgm_tilt / 0.85, hf_max / 0.85, k_tilt / 6.0, ht_cf, act_j],
+                dtype=np.float64,
+            )
+
+            # Physical IS stability surrogate law (Hesterberg defensive mixture + Girsanov chi^2 divergence):
+            tilt_sq = (eps_tilt ** 2) + 0.85 * k_tilt * ((zgm_tilt / 1.4) ** 2)
+            k_next = max(
+                0.10,
+                0.22 + 0.24 * tilt_sq - 1.55 * def_eps - 0.09 * act_j + 0.18 * max(k0 - 0.50, 0.0) + float(rng.normal(0.0, 0.03)),
+            )
+            ess_next = float(
+                np.clip(0.58 * math.exp(-0.35 * tilt_sq) + 0.55 * def_eps + 0.05 * act_j + rng.normal(0.0, 0.02), 0.03, 0.92)
+            )
+            tail_ess_next = max(2.0, 22.0 * ess_next * (0.45 + 0.75 * hf_max) * (1.0 + 0.20 * min(eps_tilt, 1.35)))
+            se_next = max(
+                0.015,
+                0.078
+                * (1.0 - 0.28 * ht_cf - 0.14 * act_j)
+                * (1.0 + 0.45 * max(k_next - 0.42, 0.0))
+                / math.sqrt(max(hf_max, 0.20) / 0.45)
+                + float(rng.normal(0.0, 0.003)),
+            )
+            hf_frac_next = float(np.clip(0.42 * hf_max + 0.03, 0.08, 0.75))
+            passed = (ess_next >= 0.15) and (k_next <= 0.50) and (tail_ess_next >= 9.0) and (hf_frac_next <= 0.55) and (se_next <= 0.075)
+            obj_next = se_next * math.sqrt(600.0 + 4800.0 * hf_frac_next) + 0.075
+
+            f_vec = np.array(
+                [
+                    1.0 if passed else -1.0,
+                    math.tanh(2.0 / max(obj_next, 0.1)),
+                    math.tanh(0.05 / max(se_next, 1e-3)),
+                    math.tanh(2.0 * (0.50 - k_next)),
+                    math.tanh(2.5 * (ess_next - 0.15)),
+                ],
+                dtype=np.float64,
+            )
+            gw = (1.0 / max(obj_next, 0.05)) if passed else 0.0
+            s_list.append(s_vec)
+            a_list.append(a_vec)
+            f_list.append(f_vec)
+            gw_list.append(gw)
+
+        S = np.vstack(s_list)
+        A = np.vstack(a_list)
+        F_mat = np.vstack(f_list)
+        GW = np.asarray(gw_list, dtype=np.float64)
+        last_stats = {"loss_pred": 0.0, "loss_var": 0.0}
+        for _ in range(12):
+            perm = rng.permutation(len(S))
+            for i0 in range(0, len(S), 32):
+                sl = perm[i0 : i0 + 32]
+                if sl.size >= 16:
+                    last_stats = self.jepa.train_step(S[sl], A[sl], F_mat[sl], goal_weights=GW[sl])
+                    self.n_updates += 1
+        return last_stats
 
     @staticmethod
     def encode_diag_state(diag: DiagnosticReport) -> np.ndarray:
@@ -524,7 +619,8 @@ class GatedEvolutionaryAgent:
         gatekeeper: ParetoCertificationGatekeeper | None = None,
         ucb_exploration: float = 0.08,
         use_jepa_critic: bool = True,
-        jepa_critic_weight: float = 0.06,
+        pretrain_critic: bool = True,
+        jepa_critic_weight: float = 0.14,
         seed: int = 0,
     ):
         self.inspector = inspector or DiagnosticInspector()
@@ -532,10 +628,11 @@ class GatedEvolutionaryAgent:
         self.gatekeeper = gatekeeper or ParetoCertificationGatekeeper()
         self.ucb_exploration = float(ucb_exploration)
         self.use_jepa_critic = bool(use_jepa_critic)
+        self.pretrain_critic = bool(pretrain_critic and use_jepa_critic)
         self.jepa_critic_weight = float(jepa_critic_weight)
         self.rng = np.random.default_rng(seed)
         self.proposer = StructuralStrategyProposer(self.rng, configurator=configurator)
-        self.critic = LatentArchiveCriticJEPA(seed=seed + 91)
+        self.critic = LatentArchiveCriticJEPA(seed=seed + 91, pretrain=self.pretrain_critic)
         self.archive: list[ArchiveEntry] = []
         self.family_counts: dict[str, int] = {}
         self.family_gains: dict[str, float] = {}
@@ -561,6 +658,16 @@ class GatedEvolutionaryAgent:
             scored.append((mean_gain + bonus + j_bonus, -idx, h))
         scored.sort(reverse=True)
         selected = [item[2] for item in scored[:max_keep]]
+        # Never slice off tail-stabilizing operators when DiagnosticInspector flags heavy PSIS tails or ESS collapse!
+        if (
+            curr_diag is not None
+            and max_keep >= 2
+            and ("PSIS_HEAVY_TAIL" in curr_diag.failure_modes or "ESS_COLLAPSE" in curr_diag.failure_modes)
+            and not any(h.source in ("tail_stabilizer", "psis_regularizer") for h in selected)
+        ):
+            stab_scored = [item for item in scored if item[2].source in ("tail_stabilizer", "psis_regularizer")]
+            if stab_scored:
+                selected[-1] = stab_scored[0][2]
         if (
             self.configurator is not None
             and max_keep >= 2
@@ -569,7 +676,8 @@ class GatedEvolutionaryAgent:
         ):
             llm_hyps = [h for h in hyps if h.source == "llm_configurator"]
             if llm_hyps:
-                selected[-1] = llm_hyps[0]
+                rep_idx = -2 if (max_keep >= 3 and selected[-1].source in ("tail_stabilizer", "psis_regularizer")) else -1
+                selected[rep_idx] = llm_hyps[0]
         return selected
 
     def propose_candidates(

@@ -1,0 +1,242 @@
+{
+  "runtime_s": 508.44,
+  "epochs": 24,
+  "gates": {
+    "c2_neg_zero_noise_pass": true,
+    "c2_pos_oracle_80pct_pass": false,
+    "c3_full_oracle_75pct_pass": false,
+    "c3_full_non_incremental_026_pass": false,
+    "all_passed": false
+  },
+  "c2_negative_control": {
+    "n_seeds": 3,
+    "n_events": 1641.0,
+    "a_ig_mean": 0.48742934681940947,
+    "a_ig_per_seed": [
+      0.48859461151736266,
+      0.48660920765187804,
+      0.48708422128898754
+    ],
+    "c_ig_mean": 0.48737906668073006,
+    "c_ig_per_seed": [
+      0.48843877086412996,
+      0.4870471580103603,
+      0.4866512711677
+    ],
+    "d_etas_ig": 0.2692925921010622,
+    "a_minus_c_mean": 5.028013867932243e-05,
+    "a_minus_c_seed_se": 0.0002568878990859587,
+    "a_minus_c_block_ci95": [
+      -0.0003351604681246334,
+      0.0004152820302605486
+    ],
+    "a_minus_etas_mean": 0.21813675471834726,
+    "a_minus_etas_block_ci95": [
+      0.1257494988019971,
+      0.3144247414414172
+    ],
+    "latent_gain_share_over_etaslite": 0.00023049824292216544,
+    "seeds_ahead_of_c": 2,
+    "csep_w_test_vs_c": {
+      "wins": 97,
+      "n_windows": 154,
+      "win_fraction": 0.6298701298701299,
+      "median_window_nats": 0.0031753417057984734,
+      "wilcoxon_p_greater": 0.00550273455624774
+    },
+    "mean_pred_a": 10.459964501655508,
+    "mean_obs": 10.655844155844155
+  },
+  "c2_positive_control": {
+    "n_seeds": 3,
+    "n_events": 1723.0,
+    "a_ig_mean": 0.40648762221014506,
+    "a_ig_per_seed": [
+      0.40624870970353094,
+      0.40762804968768834,
+      0.40558610723921595
+    ],
+    "c_ig_mean": 0.3798276562965656,
+    "c_ig_per_seed": [
+      0.3791408288914109,
+      0.3794241156813838,
+      0.3809180243169021
+    ],
+    "d_etas_ig": 0.27071658756396433,
+    "a_minus_c_mean": 0.026659965913579498,
+    "a_minus_c_seed_se": 0.001044993068444392,
+    "a_minus_c_block_ci95": [
+      0.004990488743707683,
+      0.04880502548456336
+    ],
+    "a_minus_etas_mean": 0.13577103464618073,
+    "a_minus_etas_block_ci95": [
+      0.078782145130692,
+      0.1774730356083263
+    ],
+    "latent_gain_share_over_etaslite": 0.19635974626734898,
+    "seeds_ahead_of_c": 3,
+    "csep_w_test_vs_c": {
+      "wins": 94,
+      "n_windows": 154,
+      "win_fraction": 0.6103896103896104,
+      "median_window_nats": 0.35689013251987944,
+      "wilcoxon_p_greater": 0.0004589169180319115
+    },
+    "mean_pred_a": 11.54938790076283,
+    "mean_obs": 11.188311688311689,
+    "oracle": {
+      "omniscient_ig": 0.5432831639566483,
+      "causal_bayes_ig": 0.5406193464229233,
+      "true_stationary_etas_ig": 0.4443218826344097,
+      "bayes_ceiling_above_c": 0.1607916901263577,
+      "bayes_ceiling_above_true_stat": 0.09629746378851362,
+      "oracle_recovery_vs_c": 0.16580437641167178,
+      "oracle_recovery_total_vs_stat": -0.39288947949195635
+    }
+  },
+  "c3_multiscale_aniso_m28_only": {
+    "n_seeds": 3,
+    "n_events": 1935.0,
+    "a_ig_mean": 0.18954866462249306,
+    "a_ig_per_seed": [
+      0.19034262833819782,
+      0.19898370733204943,
+      0.17931965819723192
+    ],
+    "c_ig_mean": 0.11289990786937244,
+    "c_ig_per_seed": [
+      0.11304894140237978,
+      0.11274200354590849,
+      0.11290877865982905
+    ],
+    "d_etas_ig": 0.08253524911577596,
+    "a_minus_c_mean": 0.0766487567531206,
+    "a_minus_c_seed_se": 0.005733740745258138,
+    "a_minus_c_block_ci95": [
+      0.05591476942899723,
+      0.10169354231019521
+    ],
+    "a_minus_etas_mean": 0.1070134155067171,
+    "a_minus_etas_block_ci95": [
+      0.06352513606506038,
+      0.1443532510061886
+    ],
+    "latent_gain_share_over_etaslite": 0.7162537181920846,
+    "seeds_ahead_of_c": 3,
+    "csep_w_test_vs_c": {
+      "wins": 130,
+      "n_windows": 154,
+      "win_fraction": 0.8441558441558441,
+      "median_window_nats": 0.6501284955816651,
+      "wilcoxon_p_greater": 1.071315740026841e-19
+    },
+    "mean_pred_a": 13.334768204034459,
+    "mean_obs": 12.564935064935066,
+    "oracle": {
+      "omniscient_ig": 0.603257898859948,
+      "causal_bayes_ig": 0.4885173935983318,
+      "true_stationary_etas_ig": 0.1379905667214062,
+      "bayes_ceiling_above_c": 0.37561748572895937,
+      "bayes_ceiling_above_true_stat": 0.3505268268769256,
+      "oracle_recovery_vs_c": 0.20406067253330518,
+      "oracle_recovery_total_vs_stat": 0.1470874522228496
+    }
+  },
+  "c3_multiscale_aniso_full_m20": {
+    "n_seeds": 3,
+    "n_events": 1935.0,
+    "a_ig_mean": 0.33217272956797855,
+    "a_ig_per_seed": [
+      0.33002377718220927,
+      0.34070209893688225,
+      0.32579231258484403
+    ],
+    "c_ig_mean": 0.11289990786937244,
+    "c_ig_per_seed": [
+      0.11304894140237978,
+      0.11274200354590849,
+      0.11290877865982905
+    ],
+    "d_etas_ig": 0.08253524911577596,
+    "a_minus_c_mean": 0.21927282169860607,
+    "a_minus_c_seed_se": 0.004501341684112267,
+    "a_minus_c_block_ci95": [
+      0.16220496525408865,
+      0.28306084382601576
+    ],
+    "a_minus_etas_mean": 0.24963748045220258,
+    "a_minus_etas_block_ci95": [
+      0.18232613598899175,
+      0.3154212012293255
+    ],
+    "latent_gain_share_over_etaslite": 0.8783649847026462,
+    "seeds_ahead_of_c": 3,
+    "csep_w_test_vs_c": {
+      "wins": 134,
+      "n_windows": 154,
+      "win_fraction": 0.8701298701298701,
+      "median_window_nats": 1.9015516588446548,
+      "wilcoxon_p_greater": 2.3287330824315644e-20
+    },
+    "mean_pred_a": 13.49284591197553,
+    "mean_obs": 12.564935064935066,
+    "oracle": {
+      "omniscient_ig": 0.603257898859948,
+      "causal_bayes_ig": 0.4885173935983318,
+      "true_stationary_etas_ig": 0.1379905667214062,
+      "bayes_ceiling_above_c": 0.37561748572895937,
+      "bayes_ceiling_above_true_stat": 0.3505268268769256,
+      "oracle_recovery_vs_c": 0.5837662782739312,
+      "oracle_recovery_total_vs_stat": 0.5539723295265848
+    }
+  },
+  "c3_multiscale_aniso_2stage_frozen_ssl": {
+    "n_seeds": 3,
+    "n_events": 1935.0,
+    "a_ig_mean": 0.35110306816690695,
+    "a_ig_per_seed": [
+      0.3583187189557954,
+      0.35389356074138334,
+      0.3410969248035419
+    ],
+    "c_ig_mean": 0.11289990786937244,
+    "c_ig_per_seed": [
+      0.11304894140237978,
+      0.11274200354590849,
+      0.11290877865982905
+    ],
+    "d_etas_ig": 0.08253524911577596,
+    "a_minus_c_mean": 0.23820316029753444,
+    "a_minus_c_seed_se": 0.005146692015430061,
+    "a_minus_c_block_ci95": [
+      0.17568826994773368,
+      0.30565751082256515
+    ],
+    "a_minus_etas_mean": 0.268567819051131,
+    "a_minus_etas_block_ci95": [
+      0.20067068491931495,
+      0.33590704429298973
+    ],
+    "latent_gain_share_over_etaslite": 0.8869385808736243,
+    "seeds_ahead_of_c": 3,
+    "csep_w_test_vs_c": {
+      "wins": 135,
+      "n_windows": 154,
+      "win_fraction": 0.8766233766233766,
+      "median_window_nats": 2.377075027058467,
+      "wilcoxon_p_greater": 5.741325211469453e-21
+    },
+    "mean_pred_a": 12.609670285606613,
+    "mean_obs": 12.564935064935066,
+    "oracle": {
+      "omniscient_ig": 0.603257898859948,
+      "causal_bayes_ig": 0.4885173935983318,
+      "true_stationary_etas_ig": 0.1379905667214062,
+      "bayes_ceiling_above_c": 0.37561748572895937,
+      "bayes_ceiling_above_true_stat": 0.3505268268769256,
+      "oracle_recovery_vs_c": 0.6341641945535483,
+      "oracle_recovery_total_vs_stat": 0.6079777212610528
+    }
+  }
+}

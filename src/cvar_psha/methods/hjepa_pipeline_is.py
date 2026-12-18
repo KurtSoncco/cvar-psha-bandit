@@ -44,7 +44,7 @@ from cvar_psha.eq_jepa.l2_generator import (
     hypocentral_distance_km,
 )
 from cvar_psha.eq_jepa.l3_multifidelity import AssetCapacityState, MultiFidelityL3
-from cvar_psha.jepa import LightweightJEPA, build_target_features
+from cvar_psha.jepa import ActionConditionedLightweightJEPA, LightweightJEPA, build_target_features
 
 
 @dataclass
@@ -73,6 +73,7 @@ class EpistemicHJEPAConfig:
     weight_aware_hf_gate: bool = True
     crossfit_cv_beta: bool = True
     use_action_conditioned_jepa: bool = False
+    use_pretrained_cross_layer_jepa: bool = False
     site_lat: float = 34.0522
     site_lon: float = -118.2437
     apply_psis: bool = False
@@ -93,7 +94,154 @@ CANONICAL_PARETO_L4_KWARGS: dict[str, object] = {
     "weight_aware_hf_gate": True,
     "crossfit_cv_beta": True,
     "use_dm_amis": True,
+    "use_action_conditioned_jepa": True,
+    "use_pretrained_cross_layer_jepa": True,
 }
+
+
+class CrossLayerTailJEPA:
+    """F_0-measurable pretrained Cross-Layer Hazard-to-Collapse JEPA (L1->L2->L3->L4).
+
+    Encodes ``(M, ln R_hyp, theta_ep, eps, z_gm[0:4], y_lf, p_coll_lf)`` into an 8-D
+    joint embedding trained self-supervisedly against EMA target embeddings of nonlinear
+    MDOF response discrepancy ``(y_hf - y_lf, y_hf, collapsed_hf)``. Because offline
+    weights are frozen prior to batch 0 (and online residual updates condition strictly on
+    past batches ``< t``), the resulting surrogate ``y_tilde_{t,i}`` is strictly
+    ``F_t``-measurable, preserving exact Horvitz-Thompson unbiasedness ``E[xi/p | F_t] == 1``
+    (Hard Invariant I5) while slashing multi-fidelity residual variance.
+    """
+
+    def __init__(self, k_gm: int = 10, embed_dim: int = 8, seed: int = 202609):
+        self.k_gm = int(k_gm)
+        self.k_z = min(4, self.k_gm)
+        self.in_dim = 6 + self.k_z
+        self.embed_dim = int(embed_dim)
+        self.jepa = LightweightJEPA(
+            theta_dim=self.in_dim,
+            feat_dim=3,
+            embed_dim=self.embed_dim,
+            ema_tau=0.96,
+            var_weight=0.8,
+            var_target=0.35,
+            lr=0.045,
+            seed=seed,
+            use_replay=True,
+            replay_capacity=128,
+        )
+        self.w_res = np.zeros(3 + self.embed_dim, dtype=np.float64)
+        self.is_pretrained = False
+
+    def build_context(
+        self,
+        mag: np.ndarray,
+        r_hyp: np.ndarray,
+        theta_ep: np.ndarray,
+        sigma_ep: float,
+        eps: np.ndarray,
+        z_gm: np.ndarray,
+        y_lf: np.ndarray,
+        p_coll_lf: np.ndarray,
+    ) -> np.ndarray:
+        z_sub = z_gm[:, : self.k_z] if z_gm.shape[1] >= self.k_z else np.pad(z_gm, ((0, 0), (0, self.k_z - z_gm.shape[1])))
+        return np.column_stack(
+            [
+                (mag - 5.8) / 1.0,
+                (np.log(np.maximum(r_hyp, 1.0)) - 3.1) / 0.9,
+                theta_ep / max(sigma_ep, 1e-4),
+                eps / 1.5,
+                y_lf * 2.0 - 0.5,
+                p_coll_lf * 2.0 - 0.5,
+                z_sub / 1.5,
+            ]
+        )
+
+    def predict_control_variate(self, ctx: np.ndarray, y_lf: np.ndarray, p_coll_lf: np.ndarray, w_override: np.ndarray | None = None) -> np.ndarray:
+        w = self.w_res if w_override is None else w_override
+        if not self.is_pretrained and w_override is None:
+            return np.asarray(y_lf, dtype=np.float64)
+        z_lat = self.jepa.encode_context(ctx, use_ema=True)
+        design = np.column_stack([np.ones(len(y_lf)), y_lf - 0.25, p_coll_lf - 0.15, z_lat])
+        delta = design @ w
+        return np.clip(y_lf + delta, 0.0, 1.0)
+
+    def fit_ridge_head(self, ctx: np.ndarray, y_lf: np.ndarray, p_coll_lf: np.ndarray, y_hf: np.ndarray, ridge: float = 2.5) -> np.ndarray:
+        z_lat = self.jepa.encode_context(ctx, use_ema=True)
+        X = np.column_stack([np.ones(len(y_lf)), y_lf - 0.25, p_coll_lf - 0.15, z_lat])
+        target = np.asarray(y_hf, dtype=np.float64) - np.asarray(y_lf, dtype=np.float64)
+        reg = ridge * np.eye(X.shape[1], dtype=np.float64)
+        reg[0, 0] = 0.25  # light shrink on intercept
+        return np.linalg.solve(X.T @ X + reg, X.T @ target)
+
+
+_CROSS_LAYER_JEPA_CACHE: dict[tuple, CrossLayerTailJEPA] = {}
+
+
+def get_pretrained_cross_layer_tail_jepa(
+    l2_gen: LatentL2Generator,
+    l3_eval: MultiFidelityL3,
+    theta_a: AssetCapacityState,
+    high_fidelity_level: int = 2,
+    sigma_epistemic: float = 0.18,
+    n_pretrain: int = 220,
+    seed: int = 202609,
+    frame_graph=None,
+) -> CrossLayerTailJEPA:
+    """Pretrain and cache an F_0-frozen CrossLayerTailJEPA on synthetic multi-physics draws."""
+    key = (
+        int(l2_gen.cfg.k_gm),
+        int(high_fidelity_level),
+        round(float(theta_a.eta), 3),
+        round(float(theta_a.alpha_pv), 3),
+        round(float(theta_a.damage), 3),
+        int(n_pretrain),
+        int(seed),
+    )
+    if key in _CROSS_LAYER_JEPA_CACHE:
+        return _CROSS_LAYER_JEPA_CACHE[key]
+
+    rng = np.random.default_rng(seed)
+    k_gm = l2_gen.cfg.k_gm
+    model = CrossLayerTailJEPA(k_gm=k_gm, embed_dim=8, seed=seed)
+
+    # Stratified synthetic hazard-spectrum draws spanning moderate to extreme near-fault shaking
+    mag = rng.uniform(5.0, 7.5, size=n_pretrain)
+    r_hyp = np.exp(rng.uniform(math.log(6.0), math.log(95.0), size=n_pretrain))
+    depth = rng.uniform(4.0, 18.0, size=n_pretrain)
+    theta_ep = rng.normal(0.10, sigma_epistemic, size=n_pretrain)
+    eps = rng.normal(0.65, 1.15, size=n_pretrain)
+    z_gm = rng.normal(0.0, 1.05, size=(n_pretrain, k_gm))
+
+    spec = l2_gen.generate_spectra(mag, r_hyp, eps, z_gm, epistemic_ln_scale=0.0, hypo_depth_km=depth)
+    sa_g = spec["sa_g"] * np.exp(theta_ep)[:, None]
+    res_lf = l3_eval.evaluate(sa_g, theta_a, fidelity=0)
+    res_hf = l3_eval.evaluate(
+        sa_g, theta_a, fidelity=high_fidelity_level, l2_gen=l2_gen, z_gm=z_gm,
+        frame_graph=frame_graph, mag=mag, r_hyp_km=r_hyp,
+    )
+    y_lf = res_lf["loss"]
+    pc_lf = res_lf["p_collapse"]
+    y_hf = res_hf["loss"]
+    coll_hf = res_hf["collapsed"].astype(np.float64)
+
+    ctx = model.build_context(mag, r_hyp, theta_ep, sigma_epistemic, eps, z_gm, y_lf, pc_lf)
+    feats = np.column_stack(
+        [
+            np.tanh(2.5 * (y_hf - y_lf)),
+            np.tanh(2.0 * y_hf - 0.5),
+            2.0 * coll_hf - 1.0,
+        ]
+    )
+    for _ in range(18):
+        perm = rng.permutation(n_pretrain)
+        for s0 in range(0, n_pretrain, 32):
+            sl = perm[s0 : s0 + 32]
+            if sl.size >= 8:
+                model.jepa.train_step(ctx[sl], feats[sl])
+
+    model.w_res = model.fit_ridge_head(ctx, y_lf, pc_lf, y_hf, ridge=3.0)
+    model.is_pretrained = True
+    _CROSS_LAYER_JEPA_CACHE[key] = model
+    return model
 
 
 def _weighted_ridge_matrix(
@@ -343,21 +491,41 @@ def run_hjepa_mfis_pipeline(
     """4-Level Hierarchical Epistemic JEPA + Cornuet DM-AMIS + SeisGNO-Guided MFIS (Phase 3)."""
     rng = np.random.default_rng(cfg.seed + 33)
     k_gm = l2_gen.cfg.k_gm
-    k_tilt = min(4, k_gm)
+    k_tilt = min(max(1, int(cfg.k_tilt)), k_gm)
     m = cfg.batch_size
     use_seisgno = (cfg.low_fidelity_level == 3) and (l3_eval.seisgno_model is not None)
     lf_level = 3 if use_seisgno else 0
 
+    cross_jepa: CrossLayerTailJEPA | None = None
+    if (cfg.use_pretrained_cross_layer_jepa or cfg.use_action_conditioned_jepa) and not use_seisgno:
+        cross_jepa = get_pretrained_cross_layer_tail_jepa(
+            l2_gen=l2_gen,
+            l3_eval=l3_eval,
+            theta_a=theta_a,
+            high_fidelity_level=cfg.high_fidelity_level,
+            sigma_epistemic=cfg.sigma_epistemic,
+            frame_graph=frame_graph,
+        )
+
     jepa_coarse = LightweightJEPA(theta_dim=2, feat_dim=3, embed_dim=3, seed=cfg.seed + 1, lr=0.06)
     jepa_fine = LightweightJEPA(theta_dim=3 + 3, feat_dim=3, embed_dim=6, seed=cfg.seed + 2, lr=0.06)
+    act_jepa = (
+        ActionConditionedLightweightJEPA(theta_dim=4, action_dim=2, feat_dim=3, embed_dim=5, seed=cfg.seed + 5, use_replay=True)
+        if cfg.use_action_conditioned_jepa
+        else None
+    )
 
     mu_ep = 0.0
     mag_tilt = 0.75
-    spatial_temp = 0.70
+    spatial_temp = float(np.clip(0.70 - 0.32 * cfg.fault_focus, 0.25, 0.85))
     W_tilt = np.zeros((6, 1 + k_tilt), dtype=np.float64)
     b_tilt = np.zeros(1 + k_tilt, dtype=np.float64)
     b_tilt[0] = 0.95
     v_running = 0.15
+    past_cv_ctx: list[np.ndarray] = []
+    past_cv_ylf: list[np.ndarray] = []
+    past_cv_pclf: list[np.ndarray] = []
+    past_cv_yhf: list[np.ndarray] = []
 
     # Per-batch snapshots for exact joint 4-level Cornuet DM-AMIS weights (A27)
     batch_snapshots: list[dict] = []
@@ -486,8 +654,26 @@ def run_hjepa_mfis_pipeline(
             sg_fb = None
             sg_qb = None
 
-        y_lf = res_lf["loss"]
+        y_lf_raw = res_lf["loss"]
         p_coll_lf = res_lf["p_collapse"]
+
+        # F_t-measurable Cross-Layer JEPA control variate (strictly frozen F_0 + causal < t batches, ZERO xi_t leakage!)
+        if cross_jepa is not None and cfg.crossfit_cv_beta:
+            cv_ctx_t = cross_jepa.build_context(
+                scen["mag"], r_hyp, theta_ep, cfg.sigma_epistemic, eps, z_gm, y_lf_raw, p_coll_lf
+            )
+            w_causal = cross_jepa.w_res
+            if past_cv_ctx:
+                ctx_prev = np.vstack(past_cv_ctx)
+                if len(ctx_prev) >= 24:
+                    w_online = cross_jepa.fit_ridge_head(
+                        ctx_prev, np.concatenate(past_cv_ylf), np.concatenate(past_cv_pclf), np.concatenate(past_cv_yhf), ridge=4.0
+                    )
+                    w_causal = 0.65 * cross_jepa.w_res + 0.35 * w_online
+            y_lf = cross_jepa.predict_control_variate(cv_ctx_t, y_lf_raw, p_coll_lf, w_override=w_causal)
+        else:
+            cv_ctx_t = None
+            y_lf = y_lf_raw
 
         if step_idx == 0:
             v_running = max(0.05, weighted_quantile(y_lf, iw_batch, cfg.alpha))
@@ -496,7 +682,7 @@ def run_hjepa_mfis_pipeline(
             p_hf = np.zeros(m, dtype=np.float64)
             xi = np.zeros(m, dtype=bool)
             tier_a = np.zeros(m, dtype=bool)
-            y_hf = np.zeros(m, dtype=np.float64)
+            y_hf = np.zeros(m, dtype=float)
             coll_hf = np.zeros(m, dtype=bool)
         else:
             p_hf, tier_a = query_probability(
@@ -506,7 +692,7 @@ def run_hjepa_mfis_pipeline(
                 hf_prob_floor=cfg.hf_prob_floor,
                 hf_prob_max=cfg.hf_prob_max,
                 max_hh_leverage=cfg.max_hh_leverage,
-                weights=iw_batch,
+                weights=iw_batch if cfg.weight_aware_hf_gate else None,
                 seisgno_fallback=sg_fb,
                 seisgno_q_bound=sg_qb,
             )
@@ -530,6 +716,11 @@ def run_hjepa_mfis_pipeline(
                 y_hf[idx_hf] = res_sub["loss"]
                 coll_hf[idx_hf] = res_sub["collapsed"]
                 hf_calls += int(idx_hf.size)
+                if cv_ctx_t is not None:
+                    past_cv_ctx.append(cv_ctx_t[idx_hf])
+                    past_cv_ylf.append(y_lf_raw[idx_hf])
+                    past_cv_pclf.append(p_coll_lf[idx_hf])
+                    past_cv_yhf.append(y_hf[idx_hf])
 
         # Online CE & JEPA proposal adaptation
         y_best = np.where(xi, y_hf, y_lf)
@@ -539,13 +730,42 @@ def run_hjepa_mfis_pipeline(
 
         if float(tail_w.sum()) > 1e-12:
             wn = tail_w / float(tail_w.sum())
-            mu_ep = float(np.clip(0.5 * mu_ep + 0.5 * float(np.sum(wn * theta_ep)), -2.0 * cfg.sigma_epistemic, 2.0 * cfg.sigma_epistemic))
+            mu_ep_cand = float(np.clip(float(np.sum(wn * theta_ep)), -2.0 * cfg.sigma_epistemic, 2.0 * cfg.sigma_epistemic))
             mean_tail_dm = float(np.sum(wn * (scen["mag"] - cfg.min_engineering_mag)))
             beta_target = np.clip(1.0 / max(mean_tail_dm, 0.45), 0.45, beta_p_ref)
-            mag_tilt = float(0.5 * mag_tilt + 0.5 * max(0.0, beta_p_ref - beta_target))
-            W_new, b_new = _weighted_ridge_matrix(z_fine, z_joint[:, : 1 + k_tilt], tail_w, ridge=0.25)
-            W_tilt = 0.45 * W_tilt + 0.55 * W_new
-            b_tilt = 0.45 * b_tilt + 0.55 * b_new
+            mag_tilt_cand = float(max(0.0, beta_p_ref - beta_target))
+            ridge_val = float(max(cfg.ridge_zgm, 0.05))
+            W_new, b_new = _weighted_ridge_matrix(z_fine, z_joint[:, : 1 + k_tilt], tail_w, ridge=ridge_val)
+
+            step_blend = 0.50
+            if act_jepa is not None:
+                ess_b = float((iw_batch.sum() ** 2) / max(float(np.sum(iw_batch ** 2)), 1e-12)) / float(m)
+                max_w_ratio = float(np.max(iw_batch) / max(float(np.mean(iw_batch)), 1e-12))
+                s_act = np.array([[ess_b, math.tanh(max_w_ratio / 15.0), math.tanh(v_running), float((y_best > v_running).mean() * 5.0)]])
+                a_taken = np.array([[mu_ep / max(2.0 * cfg.sigma_epistemic, 1e-4), float(np.linalg.norm(b_tilt)) / 2.0]])
+                f_act = np.array([[math.tanh(2.5 * (ess_b - 0.18)), math.tanh((12.0 - max_w_ratio) / 8.0), math.tanh(float(tail_w.mean()) * 10.0)]])
+                gw_act = np.array([1.0 if (ess_b >= 0.18 and max_w_ratio <= 25.0) else 0.05])
+                act_jepa.train_step(s_act, a_taken, f_act, goal_weights=gw_act)
+                if ess_b < 0.22 or max_w_ratio > 20.0:
+                    # Action-conditioned damping prevents weight degeneracy across subsequent AMIS batches
+                    step_blend = 0.30
+                    W_new = 0.80 * W_new
+                    b_new = 0.85 * b_new
+                elif act_jepa.has_goal:
+                    cand_scales = np.array([0.35, 0.50, 0.62], dtype=np.float64)
+                    cand_acts = np.column_stack(
+                        [
+                            ((1.0 - cand_scales) * mu_ep + cand_scales * mu_ep_cand) / max(2.0 * cfg.sigma_epistemic, 1e-4),
+                            np.array([float(np.linalg.norm((1.0 - cs) * b_tilt + cs * b_new)) / 2.0 for cs in cand_scales]),
+                        ]
+                    )
+                    scores_a = act_jepa.score_candidate_actions(s_act, cand_acts, anchor_action=a_taken[0], trust_l2=0.10)
+                    step_blend = float(cand_scales[int(np.argmax(scores_a))])
+
+            mu_ep = float((1.0 - step_blend) * mu_ep + step_blend * mu_ep_cand)
+            mag_tilt = float((1.0 - step_blend) * mag_tilt + step_blend * mag_tilt_cand)
+            W_tilt = (1.0 - step_blend) * W_tilt + step_blend * W_new
+            b_tilt = (1.0 - step_blend) * b_tilt + step_blend * b_new
 
         r_max = max(float(np.max(tail_w)), 1e-8)
         feats = np.array(

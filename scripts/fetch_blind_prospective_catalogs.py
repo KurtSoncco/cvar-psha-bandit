@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 from pathlib import Path
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -38,13 +39,29 @@ def _fetch_fdsn_csv(base_url: str, start_iso: str, end_iso: str, min_lat: float,
     }
     url = f"{base_url}?{urllib.parse.urlencode(params)}"
     req = urllib.request.Request(url, headers={"User-Agent": "eqjepa-csep-blind-audit/1.0"})
-    with urllib.request.urlopen(req, timeout=90) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
-    lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.startswith("#")]
-    if len(lines) <= 1:
+    try:
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            if getattr(resp, "status", 200) == 204:
+                return pd.DataFrame(columns=["id", "time", "lat", "lon", "depth", "mag", "magtype"])
+            raw = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 204:
+            return pd.DataFrame(columns=["id", "time", "lat", "lon", "depth", "mag", "magtype"])
+        raise
+    raw_lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    header_line = None
+    data_lines = []
+    for ln in raw_lines:
+        if ln.startswith("#"):
+            low = ln.lstrip("#").strip().lower()
+            if "latitude" in low and "longitude" in low and "|" in low:
+                header_line = ln.lstrip("#").strip()
+        elif "|" in ln:
+            data_lines.append(ln)
+    if header_line is None or not data_lines:
         return pd.DataFrame(columns=["id", "time", "lat", "lon", "depth", "mag", "magtype"])
-    header = [h.strip().lower() for h in lines[0].split("|")]
-    rows = [ln.split("|") for ln in lines[1:]]
+    header = [h.strip().lower() for h in header_line.split("|")]
+    rows = [ln.split("|")[: len(header)] for ln in data_lines]
     df_raw = pd.DataFrame(rows, columns=header)
     col_map = {
         "eventid": "id",
@@ -125,10 +142,11 @@ def main() -> None:
     ingv_url = "https://webservices.ingv.it/fdsnws/event/1/query"
     it_chunks = []
     for yr in range(2005, 2026):
-        s_t = f"{yr}-01-01T00:00:00"
-        e_t = f"{yr + 1}-01-01T00:00:00" if yr < 2025 else "2026-01-01T00:00:00"
-        print(f"[INGV Italy] Fetching {s_t} -> {e_t} ...", flush=True)
-        it_chunks.append(_fetch_fdsn_csv(ingv_url, s_t, e_t, 36.0, 47.0, 6.0, 19.0, 1.8, 65.0))
+        for s_md, e_md in (("01-01", "05-01"), ("05-01", "09-01"), ("09-01", "01-01")):
+            s_t = f"{yr}-{s_md}T00:00:00"
+            e_t = f"{yr + 1}-{e_md}T00:00:00" if e_md == "01-01" else f"{yr}-{e_md}T00:00:00"
+            print(f"[INGV Italy] Fetching {s_t} -> {e_t} ...", flush=True)
+            it_chunks.append(_fetch_fdsn_csv(ingv_url, s_t, e_t, 36.0, 47.0, 6.0, 19.0, 1.8, 65.0))
     df_it = pd.concat(it_chunks, ignore_index=True).drop_duplicates(subset=["id"]).sort_values("time")
     it_path = OUT_DIR / "italy_ingv_2005_2025_m18_blind.csv"
     df_it.to_csv(it_path, index=False)

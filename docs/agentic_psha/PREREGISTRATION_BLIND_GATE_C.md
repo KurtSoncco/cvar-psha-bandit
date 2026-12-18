@@ -33,7 +33,7 @@ At the moment this pre-registration document is committed and pushed to GitHub:
 ### Frozen Source File SHA-256 Digests
 - `src/cvar_psha/eq_jepa/model_hjepa.py`: `26f0b28b582e37b8be7e51b8d46b55a80870bb1c21feb4fc0273d82328e1bac5`
 - `scripts/run_nextgen_jepa_experiments.py`: `30c53c68cbaaf4058687c9c023c2abb2e0c54127873067174d9b4fdb835b6115`
-- `scripts/fetch_blind_prospective_catalogs.py`: `a148fff0bb934936b72e48ad75410573aab110f594d5003bf79177005a90fd75`
+- `scripts/fetch_blind_prospective_catalogs.py`: `3b73c8ca3876c1869eb1bb908acc0f1130f7c2e7ae4450f3506d87fea98e05c3`
 
 ### Frozen `Gate B` Validation Checkpoint SHA-256 Digests
 - `eqjepa_v6_gate_b_ssl_marginal_frozen_H1_seed0.pt`: `20eca0f79107583118d1dec0b1ae219f2756420041893603e05b29e1c5569469`

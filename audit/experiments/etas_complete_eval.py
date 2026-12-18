@@ -106,7 +106,9 @@ def etas_forecasts(ev60, train0, test0, windows, H, mode):
     et = ETASLiteBaseline(G, in_window_cascade=cas, decluster_background=dec)
     info = et.fit(ev60, train0, test0)
     rates = np.stack([et.fit_predict([e for e in ev60 if e.time < t], H, issue_time=t) for t in windows])
-    return rates, {k: v for k, v in info.items() if not hasattr(v, "__len__")}
+    info = {k: v for k, v in info.items() if not hasattr(v, "__len__")}
+    info["background_map_mu0"] = [float(x) for x in et.mu0]
+    return rates, info
 
 
 def _sha1(path):
@@ -170,8 +172,12 @@ def test():
     train0 = datetime(1984, 1, 1, tzinfo=timezone.utc); windows = rolling(2019, 2024, 14.0); test0 = windows[0]
     look1 = [json.loads(x) for x in open(RES / LOOK1, encoding="utf-8") if x.strip()]
     look2 = [json.loads(x) for x in open(RES / LOOK2, encoding="utf-8") if x.strip()]
+    import subprocess
+    commit = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
     report = {"catalogue": CAT_REAL.name, "catalogue_sha1": _sha1(CAT_REAL), "train": [str(train0), str(test0)],
-              "n_windows": len(windows), "horizons": {}}
+              "n_windows": len(windows), "horizons": {},
+              "provenance": {"commit": commit, "script": "audit/experiments/etas_complete_eval.py test",
+                             "bootstrap": {"block_len_windows": 4, "reps": 10000, "rng": 20261218, "resample_seeds": True}}}
     for H in (1.0, 7.0):
         obs = obs_counts(ev, windows, H)
         base = HistoricalRateBaseline(G, 0.1).fit_predict([e for e in ev60 if train0 <= e.time < test0], H,

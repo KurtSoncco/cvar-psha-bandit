@@ -27,11 +27,18 @@ numbers match the branch's own table.)
 - Two more 2019–2024 runs in the branch (training from 2006, `h9_decomposed_locked_2019_2024.jsonl` and
   `h9_decomposed_repo2006_w020_2019_2024.jsonl`) are not in the paper's table. In both, (a) − (c) is negative at
   both horizons (for example −0.0024 and −0.0189 for the "locked" one).
+- In these runs the scored forecast depends on the learned representation only through a 4-D latent computed from
+  hand-built regime summaries; the event transformer and slow encoder, which carry the main JEPA losses, have no
+  path to it (§3).
 - ETASLite leaves out the aftershocks triggered inside the forecast window. In the Look #1 7-day windows it
   forecasts 7.6 events per window on average; 20.7 were observed, and kernel (c) forecasts 14.7.
 
-So "beats ETAS" currently means "a complete ETAS-type kernel beats a first-generation-only ETAS". §7 pre-registers
-one test of the obvious follow-up question: does the model beat ETASLite once ETASLite is made complete?
+So "beats ETAS" meant "a complete ETAS-type kernel beats a first-generation-only ETAS". **In a pre-registered
+comparison with ETASLite made complete (in-window cascades, declustered background; §7–8), the gain over ETASLite
+is no longer resolved: (a) − complete = +0.026 nats/event (95% [−0.016, +0.078]) at 1 day and −0.050
+([−0.129, +0.079]) at 7 days. "H-JEPA beats ETAS" is therefore not supported; the data do not show that it is
+worse either.** The 7-day sign depends on the Ridgecrest window alone (without it, +0.048; an outcome-selected
+check, quoted only to show that the sign means little). This baseline still keeps α, c, p and b at HKJ06 values.
 
 ## 1. What is correct
 
@@ -65,6 +72,17 @@ values, while (c) learns n, α, c, p, b and its background terms.
 
 ## 3. The JEPA part
 
+- **In the H9 runs the scored forecast sees the learned representation only through the 4-D regime latent
+  z_reg, and z_reg is not computed by the JEPA encoders.** The warm start calls `fit_etas_anchor`, which switches
+  the head to its decomposed form (`etas_decomposed_active`). In that form the rates, the background map and the
+  b-value read the latents only through `u_reg = tanh(regime_proj(z_reg))` (`model_hjepa.py` lines 1961–2068 and
+  `grid_rates`); `disp_r(z)` feeds only the negative-binomial count term, which the binned Poisson scores do not
+  use. z_reg is produced by a small MLP (`reg_zone_temporal`, `reg_head`) from the hand-built causal regime
+  summaries (16 zones × 6 look-back scales × 3 channels), not by the event transformer or the slow encoder. The
+  transformer and slow encoder are trained with the JEPA losses but have no path to the scored forecasts (the
+  regime encoder that produces z_reg is trained by the regime-prediction loss described below). Model (a) therefore
+  differs from (c) by a time-varying 4-D function of engineered rate summaries, plus head parameters that are
+  fitted separately in the two models; this is consistent with the tiny (a) − (c) differences.
 - **The "4-D VIB" latent is not a variational information bottleneck.** `reg_head` is a deterministic
   `nn.Linear`; there is no stochastic encoder and no KL rate term (compare Kingma & Welling 2014, App. B). z_reg is
   constrained by its dimension, an L2 penalty `0.06 * z_reg^2`, `tanh` in the head and `regime_modulation_penalty`.
@@ -169,7 +187,7 @@ Woessner & Wiemer 2005, Utsu et al. 1995, Kagan & Jackson 1991, Akaike 1973/74; 
 
 ## 7. Pre-registration: one look at 2019–2024 with the complete ETASLite
 
-Written and pushed before the run. Nothing in it will be changed after the results are seen.
+Written and pushed before the run (commit dd978e1). Nothing in it was changed after the results were seen.
 
 - **Question.** Do Kurt's stored Look #1 models beat ETASLite once ETASLite includes in-window cascades and a
   declustered background?
@@ -229,7 +247,40 @@ legacy one (0.87); 1-day windows hold few events.
 
 ## 8. Results of the pre-registered run
 
-To be added in the next commit, after the run.
+Run once at commit dd978e1 after it was pushed (pushed 23:34 JST on 18 Dec; output written 00:18 on 19 Dec;
+`etas_complete_eval.py test`, 44 min on one CPU); output in `results/etas_complete_2019_2024.json`. That run did
+not record its commit, bootstrap settings or the fitted background map; a `provenance` entry was added to the JSON
+afterwards (marked as such), and the script now records these for future runs.
+
+**Harness check: passed.** The re-implemented scoring reproduces the stored n_w exactly and llb_w to 3e-14; the
+legacy ETASLite reproduces the stored (d) per-window log-likelihoods to 1.2e-12; the windows of (a) and (c) are
+identical. **Fits** (1984–2018, 31,226 events; EM converged in every case): legacy and cascade_only μ_s =
+0.6115/day, k = 0.1724, n = 0.783; complete μ_s = 0.6041/day, k = 0.1731, n = 0.786.
+
+| 2019–2024, 154 windows | 1 day | 7 days |
+|---|---|---|
+| IG per event, ETASLite legacy / cascade_only / complete | 1.586 / 1.626 / 1.706 | 0.294 / 0.641 / 0.623 |
+| IG per event, H-JEPA (a) / kernel (c), Look #1 | 1.732 / 1.728 | 0.573 / 0.584 |
+| Mean forecast per window: legacy, complete, (a), (c) (observed) | 1.27, 2.25, 1.94, 2.02 (1.82) | 7.63, 16.56, 14.56, 14.70 (20.71) |
+| **Primary: (a) − complete** | **+0.026 [−0.016, +0.078], not resolved** | **−0.050 [−0.129, +0.079], not resolved** |
+| (c) − complete | +0.022 [−0.017, +0.069], not resolved | −0.039 [−0.107, +0.078], not resolved |
+| Look #2 (a) − complete | +0.027 [−0.015, +0.078], not resolved | −0.048 [−0.125, +0.083], not resolved |
+| (a) − cascade_only | +0.107 [+0.033, +0.187], better | −0.068 [−0.187, +0.127], not resolved |
+| (a) − legacy (the stored comparison) | +0.146 [+0.044, +0.231], better | +0.278 [+0.122, +0.353], better |
+
+(nats per event; 95% block bootstrap over test windows and seeds.)
+
+**Verdict under the pre-registered rule: (a) − complete is not "better" at either horizon, so "H-JEPA beats ETAS"
+is not supported.** Neither interval excludes 0, so the data also do not show that H-JEPA is worse. Completing
+ETASLite removes 82% of the 1-day gap (+0.146 → +0.026) and the whole 7-day gap (+0.278 → −0.050, not resolved).
+The kernel alone (c) is in the same position. Sensitivity (outcome-selected, not evidence either way): the 7-day
+sign is set by the Ridgecrest window, which contributes −260 nats to the seed-averaged (a) − complete sum; without
+it the 7-day value is +0.048. Without the largest 1-day window (w = 36) the 1-day value is +0.042.
+
+Observations outside the decision rule: the in-window cascade is what matters at 7 days (IG 0.294 → 0.641);
+declustering the background helps at 1 day (1.626 → 1.706) and costs a little at 7 days (0.641 → 0.623). Every
+model still under-forecasts the 7-day counts on average, mostly because of the Ridgecrest window. The complete
+ETASLite keeps α, c, p and b at HKJ06 values; a fully fitted ETAS was not tested.
 
 ## 9. What would support "H-JEPA beats ETAS"
 

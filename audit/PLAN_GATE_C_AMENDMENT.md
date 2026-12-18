@@ -25,20 +25,33 @@ help" from "JEPA helps".
 Gate C is already this idea (`context_mag_min = 2.0`), and its blind data (California 2024-04-01 → 2026-03-30,
 Italy 2018–2025) can be scored only once. As written, its comparisons cannot separate the two effects:
 
-1. **The kernel-only model (c) gets none of the M 2.0–2.8 information.** In the Gate B/C runner the sub-threshold
-   triggering mass is passed only when the latents are learned (`scripts/run_nextgen_jepa_experiments.py:241`;
-   the marginal-readout (c) at line 509 passes neither it nor the cell latents). In the head, that triggering term
-   is multiplied by a gate computed from the cell latent, which is zero when the latent is zero
-   (`src/cvar_psha/eq_jepa/model_hjepa.py:2055–2056`). The kernel's own parents are M ≥ 2.8 only
-   (`mag_min=2.8`, `max_parents=512`, runner lines 618–619). So (a) − (c) measures *the value of the small
-   earthquakes plus the value of the learned latent*, not the latent alone. The Gate B gains quoted in the
-   pre-registration (+0.094 at 1 day, +0.114 at 7 days) are therefore not yet evidence that JEPA adds anything
-   beyond an ETAS given the same data.
-2. **ETASLite is fitted and conditioned on M ≥ 2.8 only** (`ev28`, runner lines 743, 880, 1266) and, on
+1. **The kernel-only model (c) gets none of the M 2.0–2.8 information; (a) gets it through four inputs.** In
+   (a), small earthquakes enter through the cell field (all ten channels count them, three are small-event only),
+   the parent-sequence context, the sub-threshold triggering mass, and the self-supervised targets
+   (`src/cvar_psha/eq_jepa/model_hjepa.py:543–548, 653–713, 786–818`). In (c), every input is built from the
+   M ≥ 2.8 catalogue (`mag_min=2.8`, `max_parents=512`, runner lines 618–619); the runner passes the triggering
+   mass and cell latents only when the latents are learned (`scripts/run_nextgen_jepa_experiments.py:241`; the
+   marginal-readout (c) at line 509 passes neither), and the triggering term is gated by the cell latent, which is
+   zero when the latent is zero (`model_hjepa.py:2055–2056`). (c) is also built without the spatial-field track,
+   so its stationary background cap is 0.85 rather than 1.25 (`model_hjepa.py:1969`). So (a) − (c) measures *the
+   value of the small earthquakes, plus extra capacity, plus the learned latent*, not the latent alone. The Gate B
+   gains quoted in the pre-registration (+0.094 at 1 day, +0.114 at 7 days) are therefore not yet evidence that
+   JEPA adds anything beyond an ETAS given the same data.
+
+   Kurt's Gate B already contains a telling arm: the same JEPA model *without* small earthquakes
+   (`m28_only_field_aniso_jepa`, 3 seeds) gives (a) − (c) = +0.0028 [−0.0070, +0.0119] at 1 day and +0.0170
+   [−0.0041, +0.0344] at 7 days (`results/nextgen_gate_b_validation_summary.json`), both not resolved. This suggests
+   that most of the Gate B gain comes from the small earthquakes, although that arm used a different recipe
+   (λ = 0.8, joint training). Gate A already ran controls (C2−, C3+); none tested whether small-event inputs can
+   produce a spurious gain, because C2− used `context_mag_min = 2.8` (runner line 735).
+2. **ETASLite is fitted and conditioned on M ≥ 2.8 only** (`ev28`, runner lines 880 for Gate B and 1266 for
+   Gate C; 743 for Gate A) and, on
    `kurt/jepa-beats-etas-h9`, forecasts the first generation only (`audit/H9_REVIEW.md` §2). Endpoint 2,
    (a) − ETASLite, and the "latent gain share" are measured against a baseline with less information and no
    in-window cascade. If PR #5 is merged, `ETASLiteBaseline(grid)` becomes the complete version, which changes
-   Gate C's baseline relative to its frozen pre-registration; either way this must be declared.
+   Gate C's baseline relative to its frozen pre-registration; either way this must be declared. The pre-registration
+   pins SHA-256 hashes of the model and runner files, and the runner refuses to run if they differ
+   (runner lines 1214–1219), but `baselines.py` is not pinned; any amendment has to re-pin the hashes and add it.
 3. **The secondary endpoint is the per-window Wilcoxon test with one-sided p.** It is not the W-test of Rhoades
    et al. 2011, which works per earthquake (`audit/H9_REVIEW.md` §4).
 4. The kernel's parent cap is 512 in Gate C (2,048 in H9); whether it binds during a large sequence should be
@@ -49,11 +62,15 @@ Italy 2018–2025) can be scored only once. As written, its comparisons cannot s
 - **B0 — full-strength ETAS, M ≥ 2.8 parents and targets.** In-window cascade and declustered background (as in
   PR #5), plus α, c and p fitted by maximum likelihood and b by the Aki–Utsu estimator on the training years. New
   code: ETASLite currently fixes α, c, p and b at HKJ06 values.
-- **B1 — the same ETAS with M ≥ 2.0 earthquakes as parents** (targets stay M ≥ 2.8). This is ETAS given the same
-  information as (a), and it is the primary comparator.
-- **(c′) — Gate C's kernel with the sub-threshold triggering term switched on**, with a learned constant gain instead
-  of the latent gate, and constant latents otherwise.
+- **B1 — the same ETAS fitted on all M ≥ 2.0 earthquakes** (full likelihood, parents and offspring M ≥ 2.0), with
+  the forecast integrated to M ≥ 2.8 and the in-window cascade running through future small earthquakes too. This is
+  ETAS given the same events as (a), and it is the primary comparator. Its settings (fitted parameters, handling of
+  incompleteness) are fixed on training and validation years and committed before the blind run, as (a)'s were.
+- **(a₀) — the same model and inputs as (a), trained without the JEPA objective** (likelihood only; same head,
+  same small-earthquake inputs, same capacity). (a) − (a₀) isolates what the self-supervised JEPA objective adds,
+  given identical information.
 - **(a) — Gate C's frozen model**, unchanged.
+- **(c) — Gate C's constant-latent kernel**, kept for continuity with the original endpoints.
 - *Optional, secondary, only if agreed:* **(a_sim)** — the encoder pre-trained self-supervised on ETAS simulations
   (parameters drawn around B1's fit, plus simulated swarms and time-varying background) and on the real training
   catalogue, then frozen, reading out only bounded multipliers on B1. This addresses the small number of training
@@ -64,9 +81,10 @@ Italy 2018–2025) can be scored only once. As written, its comparisons cannot s
 Pass rules are written into this plan before the controls run.
 - **Negative:** simulated ETAS with M ≥ 2.0 parents, so all information is already in ETAS. (a) − B1 must include
   0. If (a) beats B1 here, the comparison is broken.
-- **Positive:** Kurt's C3+ generator (sub-threshold swarms, fault anisotropy), in which the small earthquakes carry
-  information beyond ETAS. (a) − B1 must be above 0. If it is not, this design cannot show that JEPA extracts more
-  than ETAS, and that is the finding.
+- **Positive:** Kurt's C3+ generator (sub-threshold swarms, sequence vitality, fault anisotropy). Its swarms also
+  produce M ≥ 2.0 events, so B1 may capture part of them; the expected size of (a) − B1 and the number of seeds
+  needed to detect it are estimated (on C3+ simulations only) before the rule is fixed. (a) − B1 must then be above
+  0. If it is not, this design cannot show that JEPA extracts more than ETAS, and that is the finding.
 - **Completeness drift:** a simulated catalogue in which the detection of M 2.0–2.8 events changes over time with
   no change in the M ≥ 2.8 seismicity. (a) − B1 must include 0.
 
@@ -78,8 +96,9 @@ Pass rules are written into this plan before the controls run.
 - **Decision:** "JEPA adds value beyond ETAS with the same data" only if the interval lies above 0 at both
   horizons in California; Italy is reported as an out-of-region replication under the same rule. Below 0 at a
   horizon means "worse"; anything else is "not supported".
-- **Secondary:** B1 − B0 (what the small earthquakes are worth to ETAS itself), (a) − (c′), (c′) − B1, (a) − B0, and
-  Gate C's original endpoints for continuity, clearly labelled as such.
+- **Co-primary:** (a) − (a₀), same rule: does the JEPA objective help when the inputs are identical?
+- **Secondary:** B1 − B0 (what the small earthquakes are worth to ETAS itself), (a₀) − B1, (a) − B0, and Gate C's
+  original endpoints for continuity, clearly labelled as such.
 - **Not evidence:** the per-window Wilcoxon test, and equal-window or outcome-weighted scores. If a W-test is
   wanted, use the per-earthquake test of Rhoades et al. 2011 with two-sided p.
 
@@ -88,13 +107,17 @@ Pass rules are written into this plan before the controls run.
 - **Blind data:** Gate C's two suites, scored once, with all models in the same run. Before anything else, confirm
   and record that no blind data has been downloaded or inspected; if any has, list what and when.
 - **Choices:** made on California up to 2018 only (train 1984–2015, validate 2016–2018); 2019–2024 stays retired.
-- **Completeness of the M 2.0 inputs:** settled on training years only, before the run. Either estimate Mc(t) by
-  region and restrict the inputs to where Mc ≤ 2.0, or model the incompleteness (Hainzl 2021; Mizrahi 2021).
+- **Completeness of the M 2.0 inputs:** one choice, applied identically to every model, settled on training years
+  only, before the run. Either all models keep (a)'s current M ≥ 2.0 inputs and B1 models the incompleteness
+  (Hainzl 2021; Mizrahi 2021), or the inputs are restricted to where Mc ≤ 2.0 for all models, in which case (a) and
+  (a₀) are retrained on the training years before the blind run. Incompleteness that varies in time and space
+  biases the ETAS productivity fit, and missing small aftershocks favour (a); the completeness-drift control (§4)
+  checks the net effect.
 - **Italy:** INGV catalogue, same settings, no tuning.
 
 ## 7. Independent checking
 
-- **Before the run:** a fresh session or a different model checks the code of B0, B1 and (c′), and the harness,
+- **Before the run:** a fresh session or a different model checks the code of B0, B1 and (a₀), and the harness,
   against the papers, with the brief "find what is wrong". The review and its fixes are committed.
 - **After the run:** someone other than the person who ran it recomputes the endpoints from the raw per-window
   outputs.
@@ -106,6 +129,8 @@ Pass rules are written into this plan before the controls run.
    unseen data)?
 2. Include the simulation-pretrained encoder (a_sim) now, or later?
 3. Primary horizons: both 1 and 7 days, or one?
-4. Who implements B0 and B1 (fitted α, c, p, b; M ≥ 2.0 parents) and (c′)? About 1–2 days of code, plus checks.
+4. Who implements B0 and B1 (fitted α, c, p, b; M ≥ 2.0 likelihood) and (a₀)? About 1–2 days of code, plus checks.
 5. Has any Gate C blind data already been downloaded or looked at?
-6. Agree which ETASLite Gate C uses (the complete version from PR #5, or B0), and record it.
+6. Agree which ETASLite Gate C uses (the complete version from PR #5, or B0), and re-pin the frozen hashes,
+   adding `baselines.py`.
+7. Which completeness option in §6.

@@ -316,7 +316,7 @@ def main() -> None:
                 }
                 continue
 
-            rates = np.stack([et.fit_predict(ev_fit[: bisect_left(ts_fit, t)], h_days, issue_time=t) for t in te_dates])
+            rates = et.predict_windows(ev_fit, te_dates, h_days)
             sc = _score_forecast(rates, obs, base)
 
             harness_chk: dict[str, Any] = {
@@ -359,7 +359,7 @@ def main() -> None:
             }
 
             if s_name == "gate_b_ca_2016_2018":
-                rows_gb = gate_b_pw[h_tag]["ssl_marginal"]
+                rows_gb = gate_b_pw[h_tag]["full_m20_ssl_marginal"]
                 A_sw = np.asarray([r["a"]["ll_w"] for r in rows_gb], dtype=np.float64)
                 C_sw = np.asarray([r["c"]["ll_w"] for r in rows_gb], dtype=np.float64)
                 D_w = sc["ll_w"]

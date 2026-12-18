@@ -247,3 +247,21 @@ def test_cauchy_bg_cascade_spread_diffuses_interior_source_without_mass_gain():
     assert abs(r_loc.sum() - r_loc[center_cell].sum()) < 1e-12
     assert r_cau.sum() - r_cau[center_cell].sum() > 0.01
     assert 0.997 * r_loc.sum() <= r_cau.sum() <= r_loc.sum() + 1e-12
+
+
+def test_predict_windows_exact_parity_with_fit_predict():
+    """Batched predict_windows matches per-window fit_predict to machine precision."""
+    grid = RegionGrid(**H9_GRID)
+    t0 = datetime(2010, 1, 1, tzinfo=timezone.utc)
+    rng = np.random.default_rng(42)
+    evs = [
+        EarthquakeEvent(t0 + timedelta(days=float(rng.uniform(0, 40))), float(rng.uniform(33, 41)), float(rng.uniform(-123, -115)), 8.0, float(rng.uniform(2.0, 5.5)))
+        for _ in range(120)
+    ]
+    evs.sort(key=lambda e: e.time)
+    windows = [t0 + timedelta(days=10 + 5 * k) for k in range(6)]
+    for cas_flag, spread, md in ((True, "in_cell_local", 2.8), (True, "cauchy_convolved", 2.0), (False, "in_cell_local", 2.8)):
+        et = ETASLiteBaseline(grid, k=0.11, mu_s=0.8, in_window_cascade=cas_flag, bg_cascade_spread=spread, m_d=md)
+        ref = np.stack([et.fit_predict([e for e in evs if e.time < tw], 7.0, issue_time=tw) for tw in windows])
+        bat = et.predict_windows(evs, windows, 7.0)
+        np.testing.assert_allclose(bat, ref, rtol=1e-12, atol=1e-13)

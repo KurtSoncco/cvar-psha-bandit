@@ -21,26 +21,27 @@ While modern deep world models (such as LeCun's Hierarchical Joint-Embedding Pre
 - Action-conditioned world models let structural actions perturb top-level hazard latents, breaking physical exogeneity ($\partial \lambda_{\mathrm{eq}}/\partial a \equiv 0$).
 - Heuristic horizon conditioning resets Omori decay clocks and omits secondary aftershock cascades, under-predicting multi-day and annual counts by $1.6\times$ to $4\times$.
 - Even with a 100%-coverage split-conformal error indicator ($r = 0.831$), deterministically substituting finite-element solvers only on high-residual draws induces a **$-14.49\%$ downward selection bias** in $\mathrm{CVaR}_{0.99}$.
-- High-dimensional isotropic self-supervised embeddings (`VICReg`/`SIGReg`) impose a severe small-sample Stein/Akaike overfitting tax when coupled naively into point-process spatial readouts, and uncalibrated particle filters leak hidden states or erase bimodal collapse tails.
+- High-dimensional isotropic self-supervised embeddings (`VICReg`/`SIGReg`) impose an empirical `-0.0814 nats/event` overfitting penalty on small 337-window training catalogues when coupled naively into point-process spatial readouts, and uncalibrated particle filters leak hidden states or erase bimodal collapse tails.
 - Ungated LLM or greedy proposal adaptation chases low apparent Monte Carlo variance into under-dispersed, heavy-tailed importance distributions ($\hat{k}_{\mathrm{PSIS}} = 0.807 > 0.70$, $0/4$ seeds passing `I5`), requiring an explicit Pareto PSIS/ESS diagnostic gatekeeper to refuse uncertified promotions.
 
 ### The Five Non-Negotiable Architectural Invariants (`I1–I5`) & Exact Gate/Test Accounting
 
 **EQ-JEPA** resolves these failure modes by partitioning the world model into **six separately falsifiable layers (`L0–L5`)** governed by **five hard mathematical invariants (`I1–I5`)**:
 - **29 Named Mathematical Verification Gates (`G01–G29`):** Formal acceptance criteria spanning `L0–L5` (tabulated in Supplementary Table S2).
-- **122 Collected Automated `pytest` Cases (`101` Python test functions, `21` of which expand across `@pytest.mark.parametrize` inputs):**
+- **139 Collected Automated `pytest` Cases Across 10 Test Modules:**
   - **`17` Core Gate Tests:** `test_hjepa_g01_g05_and_ingestion.py` (`6`), `test_seisgno_and_mfis_gates.py` (`7`), `test_t1_1_and_t1_3_gates.py` (`4`).
   - **`89` Independent-Truth Audit Tests:** `test_audit_fixes.py` (`76` parametrized cases across OpenQuake, OpenSees, ArviZ, SciPy, and analytic closed forms) + `test_audit_fixes_phase2.py` (`13` cases, including `G26–G27`).
-  - **`16` Post-Audit H9, Next-Gen Multi-Scale JEPA & Multi-Agent Tests:** `test_h9_decomposed_hawkes_jepa.py` (`4`) + `test_nextgen_jepa_tracks.py` (`5`) + `test_agentic_evolution_and_rollout.py` (`7`).
-  - *(Why `29` gates and `122` tests overlap rather than summing to `151`: the `29` gates are mathematical criteria, not a separate test binary; several single `pytest` cases verify multiple `G01–G29` gates simultaneously alongside `scripts/run_seisgno_hjepa_verification.py`.)*
+  - **`6` SDOF Mechanics Unit Tests:** `src/cvar_psha/eq_jepa/test_sdof.py` (`6`).
+  - **`27` Complete-ETAS, Post-Audit H9, Next-Gen Multi-Scale JEPA & Multi-Agent Tests:** `test_etaslite_complete.py` (`11` cases verifying multi-generation Volterra cascades, EM declustering, `b = 0.5` continuity, `M >= 2.0` sub-threshold branching parity, Cauchy cascade spread, and `predict_windows` parity) + `test_h9_decomposed_hawkes_jepa.py` (`4`) + `test_nextgen_jepa_tracks.py` (`5`) + `test_agentic_evolution_and_rollout.py` (`7`).
+  - *(Why `29` gates and `139` tests overlap rather than summing to `168`: the `29` gates are mathematical criteria, not a separate test binary; several single `pytest` cases verify multiple `G01–G29` gates simultaneously alongside `scripts/run_seisgno_hjepa_verification.py`.)*
 
 | Invariant | Name | Formal Mathematical Guarantee | Primary Verification Gates |
 | :--- | :--- | :--- | :--- |
 | **`I1`** | **Exogenous Hazard Separation** | Physical interventions, inspections, and semantic agent calls update only asset capacity $\theta_a$, belief $b_t(\theta_a)$, or frame graph $G$ — **never** seismicity intensity ($\|\Delta\Lambda_{\mathrm{L0}}\|_\infty \equiv 0.0$). | `G01–G05`, `G12`, `Agent-1` |
 | **`I2`** | **Prospective Seismicity Coherence & Dispersion** | Exact interval additivity $\Lambda_t([0,\Delta_1]) + \Lambda_t([\Delta_1,\Delta_1+\Delta_2]) = \Lambda_t([0,\Delta_1+\Delta_2])$, Chapman–Kolmogorov Volterra tower consistency, Helmstetter dynamic completeness $M_c(t)$, and frozen-encoder OOF Negative-Binomial dispersion $r(z_t)$. | `G01–G05`, `G15`, `G24–G25` |
 | **`I3`** | **Jointly Elicitable Tail Scoring** | Because $\mathrm{CVaR}_\alpha$ alone is not elicitable, all tail forecasts and proposal promotions are scored out-of-sample via the strictly proper **Fissler–Ziegel (2016)** joint loss $S_{\mathrm{FZ}}(v, c; Y)$ on $(\mathrm{VaR}_\alpha, \mathrm{CVaR}_\alpha)$. | `G10–G12`, `Agent-2` |
-| **`I4`** | **Multi-Fidelity Oracle Unbiasedness** | Fast surrogates (`F0`, `F1`, `SeisGNO`) share exact elastic calibration with the OpenSees-verified `Fid-2` frame NLTHA oracle and enter risk estimation exclusively through unbiased two-phase Horvitz–Thompson control variates (`Tier-A + Tier-B MFIS`). | `G09`, `G16–G22` |
-| **`I5`** | **Tail Weight Stability & Pareto Certification** | Defensive Radon–Nikodym / Cornuet DM-AMIS mixtures guarantee finite analytic weight ceilings $w_i/\bar{w} \le W_{\max}$, audited Vehtari–Zhang–Stephens PSIS $\hat{k}_{\mathrm{PSIS}} \le 0.50$, and effective sample size $\mathrm{ESS}/N \ge 0.15$. | `G08`, `G10–G11'`, `G22`, `Agent-2` |
+| **`I4`** | **Multi-Fidelity Physical Consistency** | Fast surrogates (`F0`, `F1`, `SeisGNO`) share exact unit linear-elastic slope calibration with the OpenSees-verified `Fid-2` frame NLTHA oracle (`G16–G19`, `G26–G27`). | `G09`, `G16–G21`, `G26–G27` |
+| **`I5`** | **Unbiasedness & Tail Weight Stability** | Two-phase Horvitz–Thompson control variates (`Tier-A + Tier-B MFIS`) preserve oracle unbiasedness while defensive Radon–Nikodym / Cornuet DM-AMIS mixtures guarantee $w_i/\bar{w} \le W_{\max}$, Vehtari–Zhang–Stephens PSIS $\hat{k}_{\mathrm{PSIS}} \le 0.50$, and $\mathrm{ESS}/N \ge 0.15$. | `G08`, `G10–G11'`, `G22`, `Agent-2` |
 
 ---
 
@@ -49,7 +50,7 @@ While modern deep world models (such as LeCun's Hierarchical Joint-Embedding Pre
 ```mermaid
 flowchart LR
   subgraph Hazard["Action-Free Exogenous Hazard World Model (Left of Barrier I1)"]
-    L0["L0: Hawkes-Volterra + 4-D VIB Innovation-JEPA\n(Tectonic Floor, Exact GR Mmax=7.20, OOF NB r=2.99)"]
+    L0["L0: Hawkes-Volterra + 4-D L2-Reg. Bottleneck & Multi-Scale Aux.\n(Tectonic Floor, Exact GR Mmax=7.20, OOF NB r=2.99)"]
     L1["L1: 40 Rotated Anisotropic Fault Lineaments\n(Exact Cond.-Normal Cell/Disc Quadrature, Zechar S-Test)"]
     L2["L2: OpenQuake BSSA14 + BJ08/JB09 Correlations\n(Dynamic D5-95 <= 60s, Exact Sa(T1), Defensive Girsanov)"]
     L0 --> L1 --> L2
@@ -68,7 +69,7 @@ flowchart LR
   L2 == "Exogeneity Barrier I1 (dLambda_L0 / da = 0)" ==> L3
 ```
 
-### 2.1 `L0–L1`: Subcritical Hawkes–Volterra Seismicity & Decomposed VIB Innovation-JEPA
+### 2.1 `L0–L1`: Subcritical Hawkes–Volterra Seismicity & Decomposed L2-Regularized Innovation Bottleneck
 
 - **Why Undeclustered Sequences Are Essential:** Auditing California ComCat shows that classical declustering drops weekly count variance-to-mean dispersion from **$146.73$ to $1.019$** and lag-1 monthly autocorrelation to $-0.08$, erasing the short-term triggering signal. EQ-JEPA therefore operates directly on undeclustered sequences while separating short-term parent-localized triggering from regional background innovations.
 - **Unified Subcritical Hawkes–ETAS Kernel & Exact Volterra Renewal (`T1-1`, `G24–G25`):**
@@ -110,76 +111,87 @@ flowchart LR
 
 ---
 
-## 3. Deep-Dive Scientific Investigation of Hypothesis H9: Test-Set Chronology, Why Physics Carries ~97% of the Gain Over `ETASLite`, and What the Learned Latent Actually Adds
+## 3. Deep-Dive Scientific Investigation of Hypothesis H9 & Locally Pre-Registered ASTRA v0.1 Complete-ETAS Multiverse (`Look R1/R2`, Local Commit `a5ece60`, Push Held)
 
-### 3.1 Transparent Chronology of 2019–2024 Test-Set Exposures (`Look #0 → Look #1 → Exploratory Look #2`)
+> **Governance & Executable Multiverse Specification:** Reconciled under `AGENTS.md §0` (Research-Integrity Protocol), [`../astra.yaml`](../astra.yaml) (`astra validate --verify-evidence`: `0` errors, `6/6` verbatim quotes verified against cached PDFs), [`../critique/PR5_CRITIQUE_AND_PREREGISTRATION.md`](../critique/PR5_CRITIQUE_AND_PREREGISTRATION.md), and [`../critique/LECUN_ACTION_CONSEQUENCE_AND_HIERARCHICAL_LATENTS.md`](../critique/LECUN_ACTION_CONSEQUENCE_AND_HIERARCHICAL_LATENTS.md).
 
-To prevent any ambiguity about multiple looks at the 2019–2024 California test set, we document the exact chronological sequence of evaluations:
+### 3.1 Transparent Chronology of 2019–2024 Test-Set Exposures (`Look #0 → Look #1 → Look #2 → Look R1/R2`)
 
-1. **`Look #0` (Blind Pre-Registered First Look — Failed, `audit/EXPLORATION.md`):** Our genuine blind first look at 2019–2024 evaluated the legacy pooled-intensity Two-Scale H-JEPA (`C1` at $w=0.20$; `E2b/C3` at validation-tuned $\lambda=0.95$). It **failed**: losing to fitted HKJ06 `ETASLite` at 1 day ($\Delta\mathrm{IG} = -1.141$), losing to its own constant-latent kernel at 1 day ($-0.199$ and $-0.047$), and failing a synthetic two-state hidden-regime positive control (`C2+`: $-0.087$; negative control `C2-`: $-0.186$).
-2. **`Look #1` (Locked Post-Audit Redesign — Second Exposure of 2019–2024):** *After* observing `Look #0`'s failure, we diagnosed four structural mechanisms (`M1–M4` below), expanded USGS ComCat to 1981–2024, tuned strictly on synthetic `C2` + `2016–2018` validation without re-touching `2019–2024` during development, and ran one locked evaluation (`h9_decomposed_1984_s7_lam085_2019_2024.jsonl`). **`Look #1` is therefore locked, but it is a post-audit second exposure of `2019–2024`, not a blind first look.**
-3. **`Look #2` (Exploratory Post-Hoc Tectonic Floor — Third Exposure of 2019–2024):** *After* inspecting `Look #1`'s per-window 7-day log-likelihoods and finding that window `w = 13` (pre-Ridgecrest onset) caused the $-0.0111$ pooled Poisson deficit, we tested an additive secular tectonic floor (`tectonic_floor_additive=True`, `h9_tectonic_floor_1984_s7_2019_2024.jsonl`). **`Look #2` is explicitly an exploratory post-hoc hypothesis test, not primary pre-registered evidence.** Truly blind prospective confirmation will require future post-2025 California seismicity or an untouched out-of-region CSEP catalogue.
+To prevent any ambiguity about multiple looks at the 2019–2024 California test set, we document the exact chronological sequence of evaluations (`audit/EXPLORATION.md`):
 
-### 3.2 Four Diagnosed Failure Modes (`M1–M4`) & Honest Credit Attribution (Physics Structure vs. Learned Latent)
+1. **`Look #0` (Blind Pre-Registered First Look — Failed, `audit/EXPLORATION.md`):** Evaluated the legacy pooled-intensity Two-Scale H-JEPA (`C1` at $w=0.20$; `E2b/C3` at validation-tuned $\lambda=0.95$). It **failed**: losing to fitted HKJ06 `ETASLite` at 1 day ($\Delta\mathrm{IG} = -1.141$), losing to its own constant-latent kernel at 1 day ($-0.199$ and $-0.047$), and failing a synthetic two-state hidden-regime positive control (`C2+`: $-0.087$; negative control `C2-`: $-0.186$).
+2. **`Look #1` (Post-Audit Redesign — Second Exposure of 2019–2024):** *After* observing `Look #0`'s failure, we diagnosed four structural mechanisms (`M1–M4` below), expanded USGS ComCat to 1981–2024, selected on synthetic `C2` + `2016–2018` validation, and evaluated 2019–2024 (`h9_decomposed_1984_s7_lam085_2019_2024.jsonl` plus 2006-start runs `h9_decomposed_locked_2019_2024.jsonl` and `h9_decomposed_repo2006_w020_2019_2024.jsonl`). **`Look #1` is a post-audit second exposure of `2019–2024` (exploratory wrt `2019–2024`, not a blind first look).**
+3. **`Look #2` (Exploratory Post-Hoc Tectonic Floor — Third Exposure of 2019–2024):** *After* inspecting `Look #1`'s per-window 7-day log-likelihoods (`w = 13`), we tested an additive secular tectonic floor (`tectonic_floor_additive=True`, `h9_tectonic_floor_1984_s7_2019_2024.jsonl`). **`2019–2024` California was then permanently retired from model selection.**
+4. **`Look R1` & `Look R2` (Locally Pre-Registered Complete-`ETASLite` Re-Tests, Commit `a5ece60`, Push Held; Zero Retraining of `(a)` or `(c)`):** PR #5 (`audit/H9_REVIEW.md`, `Look R1`) and our ASTRA v0.1 multiverse (`astra.yaml`, `Look R2`) completed `ETASLiteBaseline` with multi-generation Volterra renewal cascades (`in_window_cascade=True`), EM stochastic declustering (`decluster_background=True`), cell-centroid Cauchy background cascades (`cauchy_bg_cascade`), and `M >= 2.0` sub-threshold parent conditioning (`m20_info_matched_etas`).
 
-Controlled ablations on synthetic `C2` and `2016–2018` validation isolated why `Look #0` failed:
+### 3.2 Four Diagnosed Mechanisms (`M1–M4`), Methodological Label Corrections (`AGENTS.md §0` Rules 9–10), and Complete-ETAS Attribution
+
+Controlled ablations on synthetic `C2` and `2016–2018` validation isolated four mechanisms in `Look #0`:
 1. **`M1` — Spatial Smearing of Parent-Localized Omori Triggering:** Summing $\Lambda_{\mathrm{bg}} + \Lambda_{\mathrm{trig}}$ into a scalar before multiplying by 24 regional Gaussians smeared 1-day triggered aftershocks across $\sim 35\,\mathrm{km}$ instead of each parent $i$'s exact HKJ06 isotropic power-law cell integral $F_i(c)$ ($d(M_i) = 0.5 + 6\times 10^{-5}10^{0.5 M_i} \approx 0.5\text{--}3\,\mathrm{km}$).
 2. **`M2` — Statewide Spatial Blindness & 99.8% Target Overlap (`F27`):** Statewide monthly counts erased regional fault-zone coordinates while `future_long_history` overlapped `long_history` by $3{,}643/3{,}650$ days.
-3. **`M3` — The $-0.0814$ `VICReg`/`SIGReg` Noise-Overfitting Tax:** Feeding 192 unit-variance dimensions $[z_{\mathrm{slow}}, z_{\mathrm{fast}}]$ into a 337-window head incurred a Stein/Akaike excess risk $-d_{\mathrm{eff}}/(2N_{\mathrm{train}}) \approx -0.0814\,\mathrm{nats/event}$ (`C2+ = +0.0023` vs. `C2- = -0.0814`).
-4. **`M4` — Small-Sample BYOL EMA Target Stagnation:** Fixed $\tau_{\mathrm{base}} = 0.992$ over $K \approx 308$ steps left $\prod_{k=1}^{308}\tau_k \approx 0.54$ at random initialization.
+3. **`M3` — Empirical $-0.0814$ `VICReg`/`SIGReg` High-Dimensional Overfitting Penalty:** Feeding 192 unit-variance dimensions $[z_{\mathrm{slow}}, z_{\mathrm{fast}}]$ into a 337-window head incurred an empirical $-0.0814\,\mathrm{nats/event}$ variance penalty (`C2+ = +0.0023` vs. `C2- = -0.0814`), resolved by a **4-D deterministic linear bottleneck (`reg_head`) with L2 shrinkage (`0.06 * ||z_reg||^2`)** predicting a **fixed 4-harmonic linear spatial projection (`reg_tgt_anchor`) plus `0.20 *` a small EMA MLP of post-$t_0$ zone counts** (*note per `AGENTS.md §0` Rules 9–10: `reg_head` is a deterministic L2 bottleneck, not a stochastic Variational Information Bottleneck with KL divergence, and `reg_tgt_anchor` is supervised future-count auxiliary prediction rather than EMA-encoder I-JEPA*).
+4. **`M4` — Small-Sample EMA Target Decay (`K < 1250`):** `update_target_ema` lowers $\tau_{\mathrm{base}} = 0.992$ via $\max(0.85, 1 - 10/K)$ only when $K < 1250$ (active on 10-yr `2006–2015` runs with $K \approx 308$; **a no-op** on 1984-start H9 runs with $K = 1596$ and 2016–2018 ablations with $K = 1456$).
 
-**Honest Attribution of What Drives the `Look #1` Improvement:**
-- **`~97%` of the gain over `ETASLite` comes from the physics-based point-process structure, NOT from the learned JEPA latent.** On `Look #1`, the full model beats `ETASLite` by **`+0.1462`** at 1 day and **`+0.2783`** at 7 days, **but `+0.1420` (97.1%) of the 1-day gain and `+0.2894` (100%) of the 7-day event-pooled gain are already achieved by our constant-latent Hawkes–Volterra + per-parent HKJ06 physics kernel `(c)`** trained on the 1984–2018 historical fault prior.
-- **The learned 4-D VIB latent adds a modest 1-day refinement and trails `(c)` on 7-day event-pooled Poisson scoring.** Relative to its own physics kernel `(c)`, the learned latent adds **`+0.0042` nats/event** at 1 day (`95% CI [+0.0020, +0.0064]`, `7/8` seeds, `104/154` windows), while at 7 days its **event-pooled independent-Poisson score is negative (`-0.0111`, CI `[-0.0173, -0.0048]`; `-0.0086` in exploratory `Look #2`)**, even though per-window median differences are positive (`91/154 = 59.1%` windows in `Look #1`, $p=0.0058$; `112/154 = 72.7%` in post-hoc `Look #2`).
+**Honest Attribution Under Complete `ETASLite` (`Look R1/R2`) & Joint Block-Bootstrap CIs:**
+- **Completing `ETASLite` closes H9 `Look #1`'s apparent gain over `ETASLite`.** Legacy `ETASLite` omitted secondary in-window cascades and EM background declustering (predicting `7.63` vs. `20.71` observed events/7d). Once `ETASLite` is completed (`results/baseline/h9_retest_eval.json`), `ETASLite` IG rises from `1.5860 → 1.7061` at 1 d (`1.7652` when conditioned on `M >= 2.0` parents) and from `0.2944 → 0.6229` at 7 d, changing `Look #1` `(a) - ETASLite` from `+0.1462 / +0.2783` to **`+0.0261` (`95% joint block CI [-0.0157, +0.0777]`, `not resolved`) at 1 d** (`-0.0330 [-0.1049, +0.0372]` vs. `M >= 2.0` complete `ETASLite`) and **`-0.0502` (`[-0.1286, +0.0792]`, `not resolved`) at 7 d**.
+- **Including test-catalogue uncertainty leaves H9 `(a) - (c)` unresolved at both horizons.** Under joint 4-window + seed block bootstrap (`AGENTS.md §0` Rule 7), `Look #1` `(a) - (c)` is **`+0.0042` (`[-0.0040, +0.0142]`, `not resolved`; seed-only $t_7$ `[+0.0020, +0.0064]`)** at 1 day and **`-0.0111` (`[-0.0251, +0.0056]`, `not resolved`; seed-only `[-0.0173, -0.0048]`)** at 7 days; both 2006-start runs (`locked_2006`, `repo2006_w020`) are negative at both horizons (`-0.0024 / -0.0189` and `-0.0022 / -0.0024`).
 
-| Chronological Gate / 2019–2024 Forecast Metric (154 Windows, 8 Seeds) | `Look #0`: Blind Pre-Fix Audit (1st Look) | `Look #1`: Post-Audit Locked (2nd Look — Primary) | `Look #2`: Post-Hoc Tectonic Floor (3rd — Exploratory) |
-| :--- | :---: | :---: | :---: |
-| **Gate A `C2-`** (No Hidden Regime — Noise-Overfitting Check) | $-0.186$ (`[-0.234, -0.137]`) | $+0.0001$ (`[-0.0001, +0.0002]`) | $0.0000$ (`[-0.0000, +0.0000]`) |
-| **Gate A `C2+`** (2-State 180-Day Hidden Regime, 5 seeds) | $-0.087$ (`[-0.151, -0.024]`) | **`+0.0619`** (`[+0.0555, +0.0684]`, 5/5) | $+0.0604$ (`[+0.0532, +0.0675]`, 5/5) |
-| **Gate B `2016–2018` Validation** (`1 d` / `7 d` vs. Kernel `(c)`) | `—` / $+0.021$ | $+0.0122$ / $+0.0132$ | $+0.0128$ / $+0.0077$ |
-| **`1 d` Test: Full `(a)` $-$ `ETASLite`** (*~97% from physics kernel `(c)`*) | $-1.141$ (`[-1.826, -0.570]`) | **`+0.1462`** (`[+0.0437, +0.2325]`) | $+0.1466$ (`[+0.0442, +0.2327]`) |
-| **`1 d` Test: Learned Latent `(a)` $-$ Kernel `(c)`** (Paired $t_7$ 95% CI) | $-0.047$ (`[-0.068, -0.026]`) | **`+0.0042`** (`[+0.0020, +0.0064]`, 7/8) | $+0.0046$ (`[+0.0020, +0.0073]`, 7/8) |
-| **`1 d` CSEP Wilcoxon `W-test` vs. Kernel `(c)`** | `—` | $104/154$ ($67.5\%$, $p=0.0011$) | $105/154$ ($68.2\%$, $p=8.5\times 10^{-4}$) |
-| **`7 d` Test: Full `(a)` $-$ `ETASLite`** (*100% from physics kernel `(c)`*) | $+0.045$ (`[-1.086, +0.711]`) | **`+0.2783`** (`[+0.1223, +0.3525]`) | $+0.2808$ (`[+0.1251, +0.3556]`) |
-| **`7 d` Event-Pooled Indep.-Poisson: Latent `(a)` $-$ Kernel `(c)`** | $+0.030$ (`[-0.026, +0.085]`) | **`-0.0111`** (`[-0.0173, -0.0048]`) | $-0.0086$ (`[-0.0109, -0.0063]`) |
-| **`7 d` CSEP Wilcoxon `W-test` vs. Kernel `(c)`** (All 154 Windows) | `—` | $91/154$ ($59.1\%$, $p=0.0058$) | $112/154$ ($72.7\%$, $p = 1.06\times 10^{-8}$) |
-| **`7 d` Excl. `w = 13`** (Other 153 Windows vs. Kernel `(c)`) | `—` | $+0.0024$ (`[+0.0001, +0.0047]`, 7/8) | $+0.0039$ (`[+0.0029, +0.0050]`, 8/8) |
-| **`7 d` Equal-Window Proper Score** (All 154 Incl. `w = 13`) | `—` | $+0.0032$ (`[-0.0037, +0.0100]`, 7/8) | $+0.0084$ (`[+0.0056, +0.0113]`, 8/8) |
-| **`7 d` Invariant-`I2` NB Cluster Score** ($r_{\mathrm{med}}=2.994$, All 154) | `—` | $+0.0021$ (`[-0.0002, +0.0044]`, 7/8) | $+0.0037$ (`[+0.0027, +0.0046]`, 8/8) |
+| Chronological Gate / 2019–2024 Forecast Metric (154 Windows, 8 Seeds) | `Look #0`: Blind Pre-Fix Audit (1st Look) | `Look #1`: `1984_s7_lam085` (2nd Look) | `Look #1`: 2006-Start (`locked` / `w020`) | `Look #2`: Post-Hoc Tectonic Floor (3rd, Expl.) |
+| :--- | :---: | :---: | :---: | :---: |
+| **Gate A `C2-` / `C2+`** (Synthetic 7 d, 5 seeds) | $-0.186$ / $-0.087$ | $+0.0001$ / **`+0.0619`** (5/5) | $+0.0001$ / $+0.0619$ | $0.0000$ / $+0.0604$ (5/5) |
+| **`1 d` `(a)` $-$ Complete `M>=2.8` `ETASLite`** (`Look R1/R2` Joint Block CI) | `—` | **`+0.0261`** (`[-0.0157, +0.0777]`, **not res.**) | $+0.0291$ / $+0.0294$ (**not res.**) | $+0.0265$ (`[-0.0151, +0.0782]`, **not res.**) |
+| **`1 d` `(a)` $-$ Complete `M>=2.0` `ETASLite`** (`Look R2` Joint Block CI) | `—` | **`-0.0330`** (`[-0.1049, +0.0372]`, **not res.**) | $-0.0299$ / $-0.0297$ (**not res.**) | $-0.0326$ (`[-0.1047, +0.0375]`, **not res.**) |
+| **`1 d` `(a)` $-$ Legacy 1st-Gen `ETASLite`** (`1984–2018` ETAS Ref.\*) | $-1.141$ (`[-1.826, -0.570]`) | $+0.1462$ (`[+0.0435, +0.2312]`) | $+0.1492$ / $+0.1495$ (`2006` ETAS: $+0.1285$/$+0.1287$) | $+0.1466$ (`[+0.0443, +0.2318]`) |
+| **`1 d` Latent `(a)` $-$ Kernel `(c)`** (Joint Block CI; Seed $t_7$ CI) | $-0.047$ (`[-0.068, -0.026]`) | **`+0.0042`** (`[-0.0040, +0.0142]`, **not res.**; $t_7$ `[+0.0020, +0.0064]`) | $-0.0024$ / $-0.0022$ | $+0.0046$ (`[-0.0036, +0.0148]`, **not res.**) |
+| **`1 d` Per-Window Wilcoxon vs. `(c)`** (Two-Sided $p$) | `—` | $104/154$ ($67.5\%$, $p=0.0023$) | $53/154$ / $62/154$ | $105/154$ ($68.2\%$, $p=0.0017$) |
+| **`7 d` `(a)` $-$ Complete `M>=2.8` `ETASLite`** (`Look R1/R2` Joint Block CI) | `—` | **`-0.0502`** (`[-0.1286, +0.0792]`, **not res.**) | $-0.0676$ / $-0.0511$ (**not res.**) | $-0.0477$ (`[-0.1252, +0.0827]`, **not res.**) |
+| **`7 d` `(a)` $-$ Complete `M>=2.0` `ETASLite`** (`Look R2` Joint Block CI) | `—` | **`+0.0178`** (`[-0.0135, +0.0535]`, **not res.**) | $+0.0004$ / $+0.0169$ (**not res.**) | $+0.0203$ (`[-0.0133, +0.0569]`, **not res.**) |
+| **`7 d` `(a)` $-$ Legacy 1st-Gen `ETASLite`** (`1984–2018` ETAS Ref.\*) | $+0.045$ (`[-1.086, +0.711]`) | $+0.2783$ (`[+0.1223, +0.3534]`) | $+0.2610$ / $+0.2775$ (`2006` ETAS: $+0.5160$/$+0.5325$) | $+0.2808$ (`[+0.1251, +0.3559]`) |
+| **`7 d` Event-Pooled Poisson: `(a)` $-$ Kernel `(c)`** (Joint Block CI) | $+0.030$ (`[-0.026, +0.085]`) | **`-0.0111`** (`[-0.0251, +0.0056]`, **not res.**; $t_7$ `[-0.0173, -0.0048]`) | $-0.0189$ / $-0.0024$ | $-0.0086$ (`[-0.0192, +0.0061]`, **not res.**) |
+| **`7 d` Per-Window Wilcoxon vs. `(c)`** (All 154 Windows, Two-Sided $p$) | `—` | $91/154$ ($59.1\%$, $p=0.0115$) | $113/154$ / $101/154$ | $112/154$ ($72.7\%$, $p = 2.12\times 10^{-8}$) |
+| **`7 d` Excl. `w = 13`** (*Outcome-Selected, Exploratory Only*, $t_7$ CI) | `—` | $+0.0024$ (`[-0.00003, +0.0048]`, **not res.**) | $+0.0073$ / $+0.0091$ | $+0.0039$ (`[+0.0029, +0.0050]`) |
 
-### Why `w = 13` Explains 100% of the 7-Day Pooled Independent-Poisson Deficit (Law of Total Expectation)
+### Forensic Explanation of Window `w = 13` & Scoring-Rule Qualifications (`AGENTS.md §0` Rules 8 & 10)
 
-Window `w = 13` (`2019-07-02 → 2019-07-09`, issued 58 hours before the unheralded July 4 M6.4 foreshock and July 5 M7.1 Ridgecrest mainshock during Searles Valley microseismic quiescence) contains **$N_{13} = 1{,}130$ of all $3{,}190$ events ($35.42\%$) in the entire 6-year 2019–2024 test catalogue**. By maximum-likelihood rate conservation on the training set,
-$$\mu_{\mathrm{stat}}^{(c)} = \mu_{\mathrm{sec}}^{(a)} + \mathbb{E}_{\mathrm{train}}\!\big[\Delta\mu_{\mathrm{swarm}}(u_{\mathrm{reg}})\big] > \mu_{\mathrm{sec}}^{(a)}.$$
-Consequently, during pre-mainshock quiescence ($\Delta\mu_{\mathrm{swarm}} \approx 0$), *any* calibrated time-varying forecast sits slightly below a separately fitted constant-rate baseline ($a/c = 0.9691$ in `Look #2`). An **independent-Poisson** 7-day marginal score multiplies $\ln(0.9691) \approx -0.0314$ linearly by $1{,}130$ correlated intra-window aftershocks ($-35.47\,\mathrm{nats} = -0.0111\,\mathrm{IG/ev}$ across the 6-year dataset), accounting for $>100\%$ of the $-0.0086$ pooled deficit even while `Look #2` wins **$112/154$ windows ($72.7\%$, $p = 1.06 \times 10^{-8}$)** and **8/8 seeds** under Invariant-`I2` Negative-Binomial cluster scoring (which weights correlated bursts logarithmically).
+Window `w = 13` (`2019-07-02 → 2019-07-09`, issued 58 hours before the unheralded July 4 M6.4 foreshock and July 5 M7.1 Ridgecrest mainshock during Searles Valley quiescence) contains **$N_{13} = 1{,}130$ of all $3{,}190$ events ($35.42\%$) in the 2019–2024 test catalogue**. By maximum-likelihood rate conservation on the training set,
+$$\mu_{\mathrm{stat}}^{(c)} = \mu_{\mathrm{sec}}^{(a)} + \mathbb{E}_{\mathrm{train}}\!\big[\Delta\mu_{\mathrm{swarm}}(u_{\mathrm{reg}})\big] > \mu_{\mathrm{sec}}^{(a)},$$
+so during pre-mainshock quiescence ($\Delta\mu_{\mathrm{swarm}} \approx 0$), $(a)/(c) = 0.9651$ (`Look #1`, $-40.19\,\mathrm{nats}$) and $0.9691$ (`Look #2`, $-35.47\,\mathrm{nats}$). Note per `AGENTS.md §0` Rules 8 & 10: (i) the per-window Wilcoxon signed-rank test above ($91/154$, two-sided $p=0.0115$) is a per-window diagnostic, not Rhoades et al. (2011)'s per-earthquake W-test (and Savran et al. 2020 defines no W-test); (ii) dropping `w = 13` (`argmax N_w`) is post-hoc outcome selection (and its $t_7$ CI `[-0.00003, +0.00478]` still includes zero in `Look #1`); and (iii) dividing per-window log-likelihoods by realized count `max(N_w, 1)` ("equal-window score", `+0.0057 [-0.0003, +0.0117]` in `Look #1`) is an improper score that rewards under-forecasting and is excluded as primary evidence in `astra.yaml`.
 
-### 7.08-GPU-Hour NVIDIA A10 CUDA H9 JEPA Ablations (`JEPA-1..4`)
+### 7.08-GPU-Hour NVIDIA A10 CUDA H9 Ablations (`JEPA-1..4`, `2016–2018` Validation)
 
-Executed at full production capacity (`dim_slow=64, dim_fast=128`, 28 epochs, 4 seeds, `1984–2015 → 2016–2018` validation so `2019–2024` remains untouched):
+Executed at full production capacity (`dim_slow=64, dim_fast=128`, 28 epochs, 4 seeds, `1984–2015 → 2016–2018` validation):
 
-1. **`JEPA-1` (Pure Self-Supervised Representation Proof):** A **two-stage frozen pure-JEPA probe** ($\lambda = 1.0$, encoder trained strictly on self-supervised $\mathcal{L}_{\mathrm{JEPA}}$ with **zero** point-process likelihood gradients, then frozen for readout fitting) achieves the **#1 skill at both horizons** (`1 d`: **`+0.00275`** vs. `(c)`, **`66.1%`** windows, **`+0.08815`** vs. `ETASLite`; `7 d`: **`+0.00653`** vs. `(c)`, **`72.4%`** windows, **`+0.11501`** vs. `ETASLite`). Conversely, ablating $\mathcal{L}_{\mathrm{JEPA}}$ ($w_{\mathrm{JEPA}} = 0$, MLE-only) turns `1 d` skill negative (`-0.00266`) and drops window wins by **20.8 percentage points** (`62.2% → 41.4%`).
-2. **`JEPA-2` (Monotone Stein/Akaike VIB Bottleneck Curve):** `1 d` kernel-relative skill decays strictly monotonically with bottleneck dimension $d_{\mathrm{reg}}$: **`1` (`+0.00643`, `69.4%`; `7 d` `84.5%` wins!)** $\to$ **`2` (`+0.00303`)** $\to$ **`4` (`+0.00026`)** $\to$ **`16` (`-0.00159`)** $\to$ **`48` (`-0.00375`)** $\to$ **`192-D` coupled `VICReg`/`SIGReg` (`-0.04700`)**.
-3. **`JEPA-3` (Physical HKJ06 Decoder & Tectonic Floor):** Replacing per-parent HKJ06 + Volterra triggering with the legacy pooled 24-Gaussian head collapses skill to **`-0.33153`** (`1 d`) and **`-0.33206`** (`7 d`, `20.7%` windows) — proving a **`+0.332 nats/ev`** physical structural gain — while the additive secular tectonic floor adds **`+0.00317 nats/ev`** at `1 d` over two-sided `softmax` (`+0.00026` vs. `-0.00291`).
-4. **`JEPA-4` (Multi-Decade Seismic-Cycle Scaling):** Expanding training history from `2006–2015` (10 yr, `7 d` raw LL `-4.2642`, `(a)-(c) = -0.0257`) to `1994–2015` (22 yr, `7 d` raw LL `-4.2047`, **`+0.0595 nats/ev`** raw gain, `+0.0766` at `1 d`) and `1984–2015` (32 yr) flips kernel-relative validation skill positive at **both** `1 d` (`+0.0003`) and `7 d` (`+0.0037`).
+1. **`JEPA-1` (Two-Stage Anchored Auxiliary Pretraining vs. MLE-Only):** A **two-stage frozen anchored-target probe** ($\lambda = 1.0$, Stage 1 trained on anchored post-$t_0$ zone-count projections with zero point-process likelihood gradients, then frozen for readout fitting) achieves the highest validation skill (`1 d`: **`+0.00275`** vs. `(c)`, **`66.1%`** windows; `7 d`: **`+0.00653`** vs. `(c)`, **`72.4%`** windows), whereas removing the auxiliary loss ($w_{\mathrm{JEPA}} = 0$, MLE-only) turns `1 d` skill negative (`-0.00266`, `41.4%` windows).
+2. **`JEPA-2` (Deterministic L2-Regularized Bottleneck Dimensionality Curve):** `1 d` kernel-relative validation skill decays strictly monotonically with bottleneck dimension $d_{\mathrm{reg}}$: **`1` (`+0.00643`)** $\to$ **`2` (`+0.00303`)** $\to$ **`4` (`+0.00026`)** $\to$ **`16` (`-0.00159`)** $\to$ **`48` (`-0.00375`)** $\to$ **`192-D` coupled `VICReg`/`SIGReg` (`-0.04700`)**.
+3. **`JEPA-3` (Physical HKJ06 Decoder & Tectonic Floor):** Replacing per-parent HKJ06 + Volterra triggering with the legacy pooled 24-Gaussian head collapses validation skill to **`-0.33153`** (`1 d`) and **`-0.33206`** (`7 d`) — proving a **`+0.332 nats/ev`** physical structural gain — while the additive secular tectonic floor adds `+0.00317 nats/ev` at `1 d` over two-sided `softmax`.
+4. **`JEPA-4` (Multi-Decade Seismic-Cycle Scaling):** Expanding training history from `2006–2015` (`7 d` raw LL `-4.2642`, `(a)-(c) = -0.0257`) to `1994–2015` (`-4.2047`, `+0.0595` raw gain) and `1984–2015` flips kernel-relative validation skill positive at both `1 d` (`+0.0003`) and `7 d` (`+0.0037`).
 
-### 3.3 Next-Gen Multi-Scale Frozen-SSL `EQ-JEPA` & Cryptographically Sealed First-Look `Blind Gate C` (`commit 74296e2`)
+### 3.3 Next-Gen Multi-Scale Two-Stage Anchored `EQ-JEPA`, First-Look `Blind Gate C` (`commit 74296e2`), and ASTRA `Look R2` Complete-ETAS Audit
 
-To resolve both prior `2019–2024` test exposure and the `~97%` physics dominance of `Look #1`, we permanently retired `2019–2024` from selection and diagnosed why `L0` JEPA had been starved of signal on `1984–2015 → 2016–2018` validation:
-1. **Sub-Threshold Microseismic & Spatial Starvation:** `28.3%` (`380 / 1,343`) of $M \ge 2.8$ earthquakes in `2016–2018` had *zero* prior 7-day $M \ge 2.8$ parents in their `24 km` CSEP cell yet occurred inside the `6.0%` of cells with active $2.0 \le M < 2.8$ microseismic swarms.
-2. **Training-vs.-Forecast Objective Mismatch:** Teacher-forced Stage-2 training omitted the marginal Volterra cascade multiplier $\int_0^\Delta W(v)\,\mathrm{d}v \approx 1.45\Delta$ used by `grid_rates`, inflating 7-day predicted counts (`12.55` vs. `8.68`) and costing `~0.06–0.08 nats/ev`.
+Permanently retiring `2019–2024` from selection, pre-2019 diagnostics showed (1) `28.3%` (`380 / 1,343`) of $M \ge 2.8$ earthquakes in `2016–2018` occurred in `24 km` CSEP cells with zero prior 7-day $M \ge 2.8$ parents yet active $2.0 \le M < 2.8$ microseismicity, and (2) teacher-forced readout fitting omitted the marginal Volterra cascade multiplier $\int_0^\Delta W(v)\,\mathrm{d}v \approx 1.45\Delta$ (`12.55` vs. `8.68` predicted 7-day events). Keeping scored CSEP targets at $M \ge 2.8$, Next-Gen `(a)` added `cell_enc` ($20 \times 22 \times 6$), `seq_enc` ($d_{\mathrm{seq}}=4$, cell-mass-conserving anisotropic HKJ06 kernel), and two-stage training (`lam = 1.0`) with Stage-2 marginal Volterra `grid_rates` CSEP Poisson readout calibration (`marginal_csep_readout = True`).
 
-Keeping scored CSEP targets strictly at $M \ge 2.8$, we introduced (i) a translation-equivariant 2D convolutional spatial-field JEPA (`cell_enc`, $20 \times 22 \times 6$) over completeness-normalized $2.0 \le M < 2.8$ bursts and sub-threshold Omori potentials above the secular tectonic floor ($\mu_{\mathrm{bg},c} \ge \mu_{\mathrm{sec},c}$); (ii) a fast sequence vitality and quadrupole-strike JEPA (`seq_enc`, $d_{\mathrm{seq}}=4$) driving a cell-mass-conserving anisotropic + extended-corridor HKJ06 kernel; and (iii) a **2-stage pure self-supervised protocol (`lam = 1.0`, zero Stage-1 forecast labels)** with Stage-2 exact marginal Volterra `grid_rates` CSEP Poisson calibration (`marginal_csep_readout = True`, applied identically to `(a)` and `(c)`). Frozen checkpoints and SHA-256 digests (`docs/agentic_psha/PREREGISTRATION_BLIND_GATE_C.md`) were committed and pushed (`commit 74296e2`) *before* `experiments/blind_2026/` existed on disk, and **First-Look `Blind Gate C` was executed strictly once** (`3` seeds):
+**Mandatory `AGENTS.md §0` Methodological & Baseline Disclosures (`critique/PR5_CRITIQUE_AND_PREREGISTRATION.md`, `results/multiverse_comparison.csv`):**
+1. **Anchored Post-$t_0$ Summary Targets (`Rules 9–10`):** Stage-1 targets in `encode_future_cell_target` and `encode_future_seq_target` project hand-built post-$t_0$ cell/sequence summaries (`cell_tgt_anchor`, `seq_tgt_anchor`, including post-$t_0$ $M \ge 2.8$ counts in channel 3) rather than EMA context-encoder embeddings (`tgt_cell_enc`, `tgt_seq_enc`). Stage 1 is therefore **two-stage anchored post-$t_0$ summary auxiliary pretraining**, not label-free I-JEPA.
+2. **Input Asymmetry vs. `(c)` & Full `Gate A` Verdict (`Rules 4 & 6`):** At `74296e2`, `(a)` ingested $M \in [2.0, 2.8)$ microseismicity (`s_bg_cap = 1.25`) while `(c)` used $M \ge 2.8$ (`s_bg_cap = 0.85`). In `Gate A` (`nextgen_gate_a_oracle_summary.json`, `"all_passed": false`), `C2-` passed (`+0.0001`), while `C2+` (`+0.0267`, `16.6%` vs. `80%` bar) and `C3+` (`+0.2193` joint / `+0.2382` 2-stage, `58.4%` / `63.4%` vs. `75%` and `+0.26` bars) fell below pre-set oracle recovery thresholds.
+3. **ASTRA `Look R2` Complete-ETAS & `M >= 2.0` Information-Matched Multiverse (`results/multiverse_comparison.csv`):**
+   - **`Gate B` (`2016–2018` CA Validation):** Survives both `M >= 2.8` complete `ETASLite` (`+0.1505 [+0.0850, +0.2347]` at 1 d, `62.2%` share; `+0.1706 [+0.1255, +0.2184]` at 7 d, `66.7%` share) and information-matched `M >= 2.0` complete `ETASLite` (`+0.0651 [+0.0120, +0.1244]` at 1 d; `+0.1250 [+0.0863, +0.1649]` at 7 d — **note `Gate B` is the validation split used for model selection, not a blind test confirmation**).
+   - **`Blind Gate C` Prospective CA (`2024-04 → 2026-03` USGS, 1 Blind Look at `74296e2`):** Primary `(a) - (c)` is **not resolved** at either 1 d (`+0.0501 [-0.0110, +0.1069]`) or 7 d (`+0.0210 [-0.0341, +0.0785]`), and completing `ETASLite` shrinks `(a) - ETASLite` point differences from `+0.4753 / +0.3912` (legacy) to **`+0.1096 / +0.0616`** (`M >= 2.8` complete) and **`+0.0859 / +0.0685`** (`M >= 2.0` complete).
+   - **`Blind Gate C` Out-of-Region CSEP Italy (`2018–2025` INGV, 1 Blind Look at `74296e2`):** `(a) - (c)` is `+0.1551 [+0.0783, +0.2500]` (1 d) and `+0.1056 [+0.0700, +0.1465]` (7 d) against `M >= 2.8` `(c)` (**confounded by `M 2.0–2.8` input/capacity asymmetry**), while fixed Southern California HKJ06 parameters yield supercritical branching on Italy (`n = 1.0438` at `M >= 2.8`, `n = 1.0905` at `M >= 2.0` $\implies$ pre-registered **`no_verdict`**), proving out-of-region CSEP evaluations require jointly ML-fitted `(alpha, c, p, b)` ETAS baselines on an untouched region.
 
-| Gate / Dataset & Split (`0` Prior Looks in `Blind Gate C`) | Horizon ($N_{\mathrm{ev}}$, Windows) | Learned Latent `(a) - (c)` [95% Block CI] | Full `(a) - ETASLite` [95% Block CI] | Latent Gain Share $\eta_{\mathrm{JEPA}}$ | CSEP `W-test` vs. `(c)` |
+| Gate / Dataset & Split (`astra.yaml` `Look R2` Reconciled) | Horizon ($N_{\mathrm{ev}}$, Win.) | `(a) - (c)` [95% Block CI / Verdict] | `(a) - Legacy ETASLite` | `(a) - Complete M>=2.8 ETAS` [95% CI / Verdict] | `(a) - Complete M>=2.0 ETAS` [95% CI / Verdict] |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`Gate A` `C2-`** (Stationary Negative Control) | `7 d` (`1,641`, `154`) | `+0.0001` (`[-0.0003, +0.0004]`) | `+0.2181` (`[+0.1257, +0.3144]`) | `0.0%` (noise-free) | `97/154` ($p = 0.0055$) |
-| **`Gate A` `C3+`** (Multi-Scale Aniso., `63.4%` Bayes Oracle) | `7 d` (`1,935`, `154`) | **`+0.2382`** (**`[+0.1757, +0.3057]`**) | **`+0.2686`** (`[+0.2007, +0.3359]`) | **`88.7%`** (`3/3`) | `135/154` ($p = 5.7\times 10^{-21}$) |
-| **`Gate B` Pre-2019 CA Val.** (`1984–2015 → 2016–2018`) | `1 d` (`390`, `302`) | **`+0.0935`** (**`[+0.0496, +0.1490]`**) | **`+0.2188`** (`[+0.0788, +0.3586]`) | **`42.7%`** (`3/3`) | `205/302` ($p = 3.7\times 10^{-7}$) |
-| **`Gate B` Pre-2019 CA Val.** (`1984–2015 → 2016–2018`) | `7 d` (`1,310`, `151`) | **`+0.1139`** (**`[+0.0908, +0.1411]`**) | **`+0.1743`** (`[+0.1059, +0.2279]`) | **`65.4%`** (`3/3`) | `122/151` ($p = 2.4\times 10^{-16}$) |
-| **`Blind Gate C`: Out-of-Region CSEP Italy** (`2018–2025` INGV) | `1 d` (`699`, `832`) | **`+0.1551`** (**`[+0.0783, +0.2500]`**) | **`+0.3632`** (`[+0.2697, +0.4690]`) | **`42.7%`** (`3/3`) | `526/832` (`63.2%`, $p = 9.8\times 10^{-9}$) |
-| **`Blind Gate C`: Out-of-Region CSEP Italy** (`2018–2025` INGV) | `7 d` (`2,312`, `416`) | **`+0.1056`** (**`[+0.0700, +0.1465]`**) | **`+0.3673`** (`[+0.2995, +0.4347]`) | **`28.7%`** (`3/3`) | `281/416` (`67.5%`, $p = 1.1\times 10^{-14}$) |
-| **`Blind Gate C`: Prospective CA** (`2024-04 → 2026-03` USGS) | `1 d` (`442`, `209`) | **`+0.0501`** (`[-0.0110, +0.1069]`) | **`+0.4753`** (`[+0.2617, +0.6404]`) | `10.5%` (`3/3`) | `133/209` (`63.6%`, $p = 2.1\times 10^{-4}$) |
-| **`Blind Gate C`: Prospective CA** (`2024-04 → 2026-03` USGS) | `7 d` (`1,375`, `105`) | **`+0.0210`** (`[-0.0341, +0.0785]`) | **`+0.3912`** (`[+0.2912, +0.4850]`) | `5.4%` (`3/3`) | `74/105` (`70.5%`, $p = 2.5\times 10^{-4}$) |
+| **`Gate A` `C2-`** (Stationary Negative Control) | `7 d` (`1,641`, `154`) | `+0.0001` (`[-0.0003, +0.0004]`, **PASS**) | `+0.2181` | `—` (synthetic) | `—` |
+| **`Gate A` `C2+`** (2-State Telegraph, `16.6%` vs `80%` bar) | `7 d` (`1,723`, `154`) | `+0.0267` (`[+0.0050, +0.0488]`, **bar FAIL**) | `+0.1358` | `—` (synthetic) | `—` |
+| **`Gate A` `C3+`** (Multi-Scale Aniso., `63.4%` vs `75%` bar) | `7 d` (`1,935`, `154`) | `+0.2382` (`[+0.1757, +0.3057]`, **bar FAIL**) | `+0.2686` | `—` (synthetic) | `—` |
+| **`Gate B` CA Val. `M>=2.8` Control** (`m28_only_field_aniso_jepa`) | `1 d` / `7 d` | `+0.0028` (`[-0.0070, +0.0119]`) / `+0.0170` (`[-0.0041, +0.0344]`, **not res.**) | `+0.1757` / `+0.1072` | `+0.1073` / `+0.1036` | `+0.0220` / `+0.0580` |
+| **`Gate B` CA Val.** (`1984–2015 → 2016–2018`, *Selection Split*) | `1 d` (`390`, `302`) | `+0.0935` (`[+0.0482, +0.1522]`, `BETTER`*) | `+0.2188` (`[+0.0890, +0.3583]`) | **`+0.1505`** (`[+0.0850, +0.2347]`, `BETTER`) | **`+0.0651`** (`[+0.0120, +0.1244]`, `BETTER`) |
+| **`Gate B` CA Val.** (`1984–2015 → 2016–2018`, *Selection Split*) | `7 d` (`1,310`, `151`) | `+0.1139` (`[+0.0882, +0.1444]`; `+0.0829` vs TF `(c)`*) | `+0.1742` (`[+0.1093, +0.2312]`) | **`+0.1706`** (`[+0.1255, +0.2184]`, `BETTER`) | **`+0.1250`** (`[+0.0863, +0.1649]`, `BETTER`) |
+| **`Blind Gate C`: CSEP Italy** (`2018–2025` INGV, *1st Blind Look*) | `1 d` (`699`, `832`) | `+0.1551` (`[+0.0783, +0.2500]`, **`M2.0` conf.**\*) | `+0.3632` | **`no_verdict`** (`n = 1.0438 >= 1.0`) | **`no_verdict`** (`n = 1.0905 >= 1.0`) |
+| **`Blind Gate C`: CSEP Italy** (`2018–2025` INGV, *1st Blind Look*) | `7 d` (`2,312`, `416`) | `+0.1056` (`[+0.0700, +0.1465]`, **`M2.0` conf.**\*) | `+0.3673` | **`no_verdict`** (`n = 1.0438 >= 1.0`) | **`no_verdict`** (`n = 1.0905 >= 1.0`) |
+| **`Blind Gate C`: Prospective CA** (`2024-04 → 2026-03`, *1st Blind Look*) | `1 d` (`442`, `209`) | `+0.0501` (`[-0.0110, +0.1069]`, **not res.**) | `+0.4753` | `+0.1096` (point only; no stored `ll_w`) | `+0.0859` (point only; no stored `ll_w`) |
+| **`Blind Gate C`: Prospective CA** (`2024-04 → 2026-03`, *1st Blind Look*) | `7 d` (`1,375`, `105`) | `+0.0210` (`[-0.0341, +0.0785]`, **not res.**) | `+0.3912` | `+0.0616` (point only; no stored `ll_w`) | `+0.0685` (point only; no stored `ll_w`) |
+
+*\*`(c)` in `Gate B` and `Blind Gate C` received `M >= 2.8` (`s_bg_cap = 0.85`) while `(a)` received `M >= 2.0` (`s_bg_cap = 1.25`).*
 
 ---
 
@@ -217,11 +229,11 @@ sequenceDiagram
 | **`Agent-1a`** | Routine post-tremor memo via System-1 `ClefSystemOneClient` (`clef:cloud`) | `output_tokens = 0`, `escalated = False` (`0.03 ms`) | Clamped prior $\mu_D = 0.0568, \sigma_D = 0.083$; exact **`I1`** $\|\Delta\Lambda_{\mathrm{L0}}\|_\infty = 0.0$ (`94.999390` ev/7d) |
 | **`Agent-1b`** | Conflicting post-M6.4 visual-vs-SHM memo (`noul_conflict = 0.94`, $p_{\mathrm{accept}}=0.06$) | Escalates automatically to System-2 reasoner | Reconciled wide-epistemic prior $\mu_D = 0.460, \sigma_D = 0.140$; exact **`I1`** $\|\Delta\Lambda_{\mathrm{L0}}\|_\infty = 0.0$ |
 | **`Agent-1c`** | JEV-as-a-Judge numeric claim verifier & adversarial prompt injection | `100%` interval clamping + claim grounding | Fabricated `0.9999` CVaR claim rejected & deterministically re-grounded to certified JSON |
-| **`Agent-2a`** | **Full 3-Role `GatedEvolutionaryAgent`** (`Inspector` + `JEPA Critic` + `ParetoGatekeeper`, 2 gens, $N=192$) | **`2/4` (`50%`) `I5` Certified**, $\hat{k}_{\mathrm{mean}} = 0.4506$, $\hat{k}_{\max} = 0.5409 > 0.50$, $\min\mathrm{ESS}/N = 0.1572$ | Certifies `2/4` seeds and flags the `2/4` uncertified seeds (`|CVaR_0.99|` err $0.092 \pm 0.029$, noisy 4-seed SE) |
+| **`Agent-2a`** | **Full 3-Role `GatedEvolutionaryAgent`** (`Inspector` + `JEPA Critic` + `ParetoGatekeeper`, 2 gens, $N=192$) & `no_jepa_archive_critic_ucb_only` | **`2/4` (`50%`) `I5` Certified**, $\hat{k}_{\mathrm{mean}} = 0.4506$, $\hat{k}_{\max} = 0.5409 > 0.50$, $\min\mathrm{ESS}/N = 0.1572$ | Certifies `2/4` seeds and flags `2/4` uncertified seeds (`|CVaR_0.99|` err $0.092 \pm 0.029$; note `no_jepa_archive_critic_ucb_only` produces identical 2-gen cold-start metrics) |
 | **`Agent-2b`** | Static unadapted proposal (`0` evolutionary generations, $N=192$) | `0/4` (`0%`) `I5` Certified, $\hat{k}_{\mathrm{mean}} = 0.6256$, $\hat{k}_{\max} = 0.8073$, $\min\mathrm{ESS}/N = 0.0959$ | `|CVaR_0.99|` err $0.113 \pm 0.045$ (overlapping 4-seed SE; heavy-tailed weights) |
 | **`Agent-2c`** | **Ungated greedy agent** (`ParetoCertificationGatekeeper` removed, 2 gens, $N=192$) | `0/4` (`0%`) `I5` Certified, $\hat{k}_{\max} = 0.8073 > 0.70$, $\min\mathrm{ESS}/N = 0.0959 < 0.15$ | Promotes uncertified $\hat{k} = 0.807$ proposals (`|CVaR_0.99|` err $0.129 \pm 0.047$, overlapping SE) |
-| **`Agent-3`** | Closed-loop `L0 → Configurator → VoI → 4-step Bellman MPC` vs. myopic `1-step` greedy | Exact **`I1`** (`0.0` hazard perturbation), 6 Ridgecrest crisis episodes | `H=4` Bellman commits **`6/6`** at step 0 to permanent `seismic_retrofit`; `H=1` defaults **`6/6`** to non-restorative `temporary_closure` |
-| **`Track-3`** | **20-Seed Pretrained `LatentArchiveCriticJEPA` + $\mathcal{F}_0$-Causal `CrossLayerTailJEPA`** (4 CA sites vs. $N_{\mathrm{ref}}=4{,}000$ `Fid-2` IS ref.) | **`20/20` (`100%`) `I5` Certified**, median $\hat{k}_{\mathrm{PSIS}} = 0.1456 \le 0.50$, `91.55` `Fid-2` calls (`-11%` vs. UCB) | **`8.58×` variance-reduction efficiency** over matched-HF Crude MC (`CVaR_0.99` RMSE **`0.0860`** vs. `0.2520` MC and `0.0866` `no_jepa_ucb`) |
+| **`Agent-3`** | Closed-loop `L0 → Configurator → VoI → 4-step Bellman MPC` vs. myopic `H=1` & severed-L0/open-loop arms | Exact **`I1`** (`0.0` hazard perturbation), 6 Ridgecrest crisis episodes | `H=4` Bellman (and open-loop prior) commits **`6/6`** at step 0 to `seismic_retrofit` (`cost 0.623`); `H=1` defaults **`6/6`** to `temporary_closure` (`cost 0.436`; severed-L0 `0.360`) |
+| **`Track-3`** | **20-Seed 5-Arm L2–L4 Tail-JEPA & Proposal-Critic Benchmark** (`nextgen_track3_l4_benchmark.json`, `"all_passed": false` on OOS FZ) | **`20/20` (`100%`) `I5` Certified** across gated arms; `cold_start_jepa` (`RMSE 0.0839`, `9.01×` MC, `102.5` HF, best FZ `-1.3921`); `no_jepa_ucb` (`RMSE 0.0866`, `8.46×` MC, `102.55` HF, FZ `-1.3773`) | `pretrained_cross_layer_jepa` achieves **`8.58×`** vs. Crude MC (`RMSE 0.0860` vs. `0.2520`) with **`-10.7%` fewer `Fid-2` calls (`91.55`)** at worse OOS FZ (`-0.9685`) |
 
 In addition, `src/cvar_psha/mcp_server.py` exposes the stack through **five certified Model Context Protocol (MCP) tools** (`get_certified_seismic_tail_risk`, `assimilate_inspection_and_compute_voi`, `optimize_portfolio_allocation_dp`, `propose_and_certify_jepa_mutation`, and `draft_grounded_engineering_sitrep`), allowing external AI assistants to orchestrate inspections and portfolio budgets while inheriting every hard mathematical guardrail above.
 
@@ -230,37 +242,38 @@ In addition, `src/cvar_psha/mcp_server.py` exposes the stack through **five cert
 ## 5. Complete Manuscript, Code & Artifact Map
 
 ### 5.1 `paper/` Directory Contents
-- `paper/main.tex` & `paper/main.pdf` — Main *npj Natural Hazards* two-column manuscript (7 main figures `fig1`–`fig7`, 2 main tables `Table 1`–`Table 2`).
+- `paper/main.tex` & `paper/main.pdf` — Main *npj Natural Hazards* two-column manuscript (7 main figures `fig1`–`fig7`, 3 main tables `Table 1`–`Table 3`).
 - `paper/supplementary.tex` & `paper/supplementary.pdf` — Single-column Supplementary Information (**Notes S1–S9**, **Supplementary Tables S1–S5**, **Supplementary Figures S1–S2**).
 - `paper/COMPREHENSIVE_WORK_EXPLANATION.md` — This self-contained technical and conceptual guide.
 - `paper/npj_nature.sty` & `paper/references.bib` — Nature Portfolio styling and curated 42-entry BibTeX bibliography.
 - `paper/scripts/generate_paper_figures.py` — Reproducible generator for all 9 publication figures (`fig1`–`fig7`, `figS1`–`figS2` in vector `.pdf` and 300-DPI `.png`).
 
 ### 5.2 Core Source Modules & Reproducible Experiment Scripts
-- **L0–L1 Decomposed Hawkes–Volterra & VIB Innovation-JEPA:** `src/cvar_psha/eq_jepa/model_hjepa.py`, `src/cvar_psha/eq_jepa/hawkes_volterra.py`, `src/cvar_psha/eq_jepa/catalog_1981.py`
-- **L2 Ground Motion & Correlations:** `src/cvar_psha/eq_jepa/bssa14.py`, `src/cvar_psha/eq_jepa/latent_gm.py`
-- **L3 Causal `SeisGNO` & OpenSees-Verified Frame NLTHA:** `src/cvar_psha/eq_jepa/seisgno.py`, `src/cvar_psha/structural.py`
-- **L4 DM-AMIS, PSIS, Three-Tier MFIS & Fissler–Ziegel:** `src/cvar_psha/methods/seisgno_mfis.py`, `src/cvar_psha/diagnostics.py`, `src/cvar_psha/scoring.py`
-- **L5 Bayes-Consistent SHM, Martingale VoI, Bellman MPC & Configurator Agents:** `src/cvar_psha/methods/hjepa_mpc.py`, `src/cvar_psha/methods/llm_configurator.py`, `src/cvar_psha/methods/evolutionary_agent.py`, `src/cvar_psha/mcp_server.py`
-- **Pre-Registered H9 Forensics & CUDA Ablation Runners:** `audit/experiments/analyze.py`, `audit/experiments/forensic_ridgecrest_w13.py`, `scripts/run_jepa_and_agent_ablations.py`
+- **L0–L1 Decomposed Hawkes–Volterra, Multi-Scale Encoders & Complete `ETASLite`:** `src/cvar_psha/eq_jepa/model_hjepa.py`, `src/cvar_psha/eq_jepa/baselines.py`, `src/cvar_psha/eq_jepa/catalog.py`, `src/cvar_psha/eq_jepa/data.py`
+- **L2 Ground Motion & Correlations:** `src/cvar_psha/eq_jepa/bssa14.py`, `src/cvar_psha/eq_jepa/l2_generator.py`
+- **L3 Causal `SeisGNO` & OpenSees-Verified Frame NLTHA:** `src/cvar_psha/eq_jepa/seisgno.py`, `src/cvar_psha/eq_jepa/l3_multifidelity.py`, `src/cvar_psha/eq_jepa/sdof.py`
+- **L4 DM-AMIS, PSIS, Three-Tier MFIS & Fissler–Ziegel:** `src/cvar_psha/methods/hjepa_pipeline_is.py`, `src/cvar_psha/core/psis.py`, `src/cvar_psha/core/scoring.py`
+- **L5 Bayes-Consistent SHM, Martingale VoI, Bellman MPC & Configurator Agents:** `src/cvar_psha/envs/asset_pomdp.py`, `src/cvar_psha/methods/hjepa_mpc.py`, `src/cvar_psha/methods/llm_configurator.py`, `src/cvar_psha/methods/evolutionary_agent.py`, `src/cvar_psha/mcp_server.py`
+- **ASTRA v0.1 Multiverse, Critique & Pre-Registered Runners:** `astra.yaml`, `critique/PR5_CRITIQUE_AND_PREREGISTRATION.md`, `critique/LECUN_ACTION_CONSEQUENCE_AND_HIERARCHICAL_LATENTS.md`, `scripts/astra_h9_etas_retest.py`, `scripts/astra_gate_bc_etas_eval.py`, `scripts/astra_multiverse_summary.py`, `audit/experiments/analyze.py`, `audit/experiments/forensic_ridgecrest_w13.py`, `scripts/run_jepa_and_agent_ablations.py`, `scripts/run_nextgen_jepa_experiments.py`
 - **Archived Certified Results & Checkpoints:**
-  - `experiments/iter3/california_1981_2024_m2_catalog.csv` & `california_1981_2024_mc_audit.json`
+  - `experiments/iter3/california_1981_2024_m2_catalog.csv` & `experiments/iter3/california_1981_2024_mc_audit.json`
   - `results/l0_l3/checkpoints/l0_hjepa_v5_unified.pt` (Unified 1981–2024 ComCat L0 CUDA checkpoint, `A5 err = 0.0`, OOF `r_med = 2.994`)
   - `results/l0_l3/checkpoints/seisgno_v1_unified.pt` & `results/agentic_psha/gpu_training_manifest.json` (Unified 32-epoch coarse-to-fine CUDA `SeisGNO` checkpoint on 64 OpenSees-verified 3–8S frames + 18 calibration frames: train `rrmse = 0.4558`, disjoint conformal coverage `93.75%`, zero-shot 10S `rrmse = 37.1%` / `0.00%` energy gap, zero-shot 12S `rrmse = 27.1%` / `0.01%` energy gap)
-  - `audit/experiments/results/h9_decomposed_1984_s7_lam085_2019_2024.jsonl` (Untouched Locked `Look #1`)
-  - `audit/experiments/results/h9_tectonic_floor_1984_s7_2019_2024.jsonl` (Tectonic-Floor `Look #2`)
+  - `audit/experiments/results/h9_decomposed_1984_s7_lam085_2019_2024.jsonl` (Stored post-audit `Look #1`, 2nd exposure of 2019–2024)
+  - `audit/experiments/results/h9_tectonic_floor_1984_s7_2019_2024.jsonl` (Exploratory Tectonic-Floor `Look #2`, 3rd exposure)
   - `audit/experiments/results/forensic_ridgecrest_w13_summary.json`
   - `audit/experiments/results/jepa_and_agent_ablations.json`
   - `docs/agentic_psha/PREREGISTRATION_BLIND_GATE_C.md` & `experiments/blind_2026/manifest_sha256.json`
-  - `audit/experiments/results/nextgen_gate_a_oracle_summary.json`, `nextgen_gate_b_validation_summary.json`, `nextgen_blind_gate_c_first_look.json`
+  - `audit/experiments/results/nextgen_gate_a_oracle_summary.json`, `audit/experiments/results/nextgen_gate_b_validation_summary.json`, `audit/experiments/results/nextgen_blind_gate_c_first_look.json`
   - `results/agentic_psha/nextgen_track3_l4_benchmark.json`
+  - `results/multiverse_comparison.csv` (Locally pre-registered ASTRA v0.1 `Look R2` multiverse summary)
 
 ### 5.3 Reproducing Figures, PDFs & Verification Suites
 ```bash
 # 1. Run automated verification & audit regression suites
-PYTHONPATH=src pytest -q tests/test_h9_decomposed_hawkes_jepa.py tests/test_audit_fixes_phase2.py tests/test_agentic_evolution_and_rollout.py
+PYTHONPATH=src pytest -q tests/test_etaslite_complete.py tests/test_h9_decomposed_hawkes_jepa.py tests/test_audit_fixes_phase2.py tests/test_agentic_evolution_and_rollout.py
 
-# 2. Reproduce Path A & Path B proper-scoring forensic summary
+# 2. Reproduce w=13 forensic diagnostic summary
 PYTHONPATH=src python audit/experiments/forensic_ridgecrest_w13.py
 
 # 3. Regenerate all 9 vector PDF + 300-DPI PNG figures and compile manuscript PDFs

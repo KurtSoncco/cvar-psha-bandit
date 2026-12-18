@@ -137,6 +137,8 @@ class ETASLiteBaseline(HistoricalRateBaseline):
         self.k, self.alpha, self.c_days, self.p, self.d_km, self.q = k, alpha, c_days, p, d_km, q
         self.f_d, self.b, self.m_max, self.mu_s = f_d, b, m_max, mu_s
         self.m_d = float(grid.magnitude_edges[0] if m_d is None else m_d)
+        if self.m_d >= float(self.m_max):
+            raise ValueError(f"m_d ({self.m_d}) must be strictly less than m_max ({self.m_max})")
         if self.m_d > float(grid.magnitude_edges[0]) + 1e-12:
             raise ValueError(f"m_d ({self.m_d}) cannot exceed lowest target magnitude bin ({grid.magnitude_edges[0]})")
         self.mu0 = np.full(grid.n_cells, 1.0 / grid.n_cells)
@@ -196,7 +198,7 @@ class ETASLiteBaseline(HistoricalRateBaseline):
         return cell.reshape(len(lat), -1)
 
     def _arrays(self, events, t_ref: datetime):
-        ev = [e for e in events if e.magnitude >= self.m_d]
+        ev = [e for e in events if self.m_d <= e.magnitude <= self.m_max]
         t = np.array([_days(e.time - t_ref) for e in ev], dtype=float)
         lat = np.array([e.latitude for e in ev], dtype=float)
         lon = np.array([e.longitude for e in ev], dtype=float)
@@ -253,21 +255,56 @@ class ETASLiteBaseline(HistoricalRateBaseline):
         cos_lon_par = KM_PER_DEG_LON * np.cos(np.radians(lat))
         idx_t = np.flatnonzero(tgt)
         S = np.zeros(idx_t.size)
-        par_chunk = 16384
-        for s0 in range(0, idx_t.size, 256):
-            jj = idx_t[s0:s0 + 256]
-            n_par = int(np.searchsorted(t, t[jj].max(), side="left"))
-            if n_par == 0:
-                continue
-            acc_s = np.zeros(len(jj), dtype=float)
-            for p0 in range(0, n_par, par_chunk):
-                p1 = min(p0 + par_chunk, n_par)
-                dt = t[jj][:, None] - t[None, p0:p1]
-                x = (lon[jj][:, None] - lon[None, p0:p1]) * cos_lon_par[None, p0:p1]
-                y = (lat[jj][:, None] - lat[None, p0:p1]) * KM_PER_DEG_LAT
-                contrib = rho[None, p0:p1] * omori_pdf(dt, self.c_days, self.p) * powerlaw_kernel_density(x, y, dd[None, p0:p1])
-                acc_s += np.where(dt > 0, contrib, 0.0).sum(axis=1)
-            S[s0:s0 + len(jj)] = acc_s
+        if idx_t.size > 5000:
+            import torch
+            t_t = torch.from_numpy(t)
+            lat_t = torch.from_numpy(lat)
+            lon_t = torch.from_numpy(lon)
+            cos_t = torch.from_numpy(cos_lon_par)
+            dd2_t = torch.from_numpy(dd * dd)
+            pref_t = torch.from_numpy(rho * ((self.p - 1.0) * (self.c_days ** (self.p - 1.0))) * dd / (2.0 * math.pi))
+            neg_p = -float(self.p)
+            c_d = float(self.c_days)
+            par_chunk = 32768
+            with torch.no_grad():
+                for s0 in range(0, idx_t.size, 512):
+                    jj = idx_t[s0:s0 + 512]
+                    n_par = int(np.searchsorted(t, t[jj].max(), side="left"))
+                    if n_par == 0:
+                        continue
+                    jj_t = torch.from_numpy(jj)
+                    tj = t_t[jj_t][:, None]
+                    laj = lat_t[jj_t][:, None]
+                    loj = lon_t[jj_t][:, None]
+                    acc_s = torch.zeros(len(jj), dtype=torch.float64)
+                    for p0 in range(0, n_par, par_chunk):
+                        p1 = min(p0 + par_chunk, n_par)
+                        dt = tj - t_t[None, p0:p1]
+                        pos = dt > 0.0
+                        dt_c = torch.where(pos, dt, torch.zeros_like(dt)) + c_d
+                        om = torch.exp(neg_p * torch.log(dt_c))
+                        dx = (loj - lon_t[None, p0:p1]) * cos_t[None, p0:p1]
+                        dy = (laj - lat_t[None, p0:p1]) * KM_PER_DEG_LAT
+                        u_sp = dx * dx + dy * dy + dd2_t[None, p0:p1]
+                        kern = pref_t[None, p0:p1] * om / (u_sp * torch.sqrt(u_sp))
+                        acc_s += torch.where(pos, kern, torch.zeros_like(kern)).sum(dim=1)
+                    S[s0:s0 + len(jj)] = acc_s.numpy()
+        else:
+            par_chunk = 16384
+            for s0 in range(0, idx_t.size, 256):
+                jj = idx_t[s0:s0 + 256]
+                n_par = int(np.searchsorted(t, t[jj].max(), side="left"))
+                if n_par == 0:
+                    continue
+                acc_s = np.zeros(len(jj), dtype=float)
+                for p0 in range(0, n_par, par_chunk):
+                    p1 = min(p0 + par_chunk, n_par)
+                    dt = t[jj][:, None] - t[None, p0:p1]
+                    x = (lon[jj][:, None] - lon[None, p0:p1]) * cos_lon_par[None, p0:p1]
+                    y = (lat[jj][:, None] - lat[None, p0:p1]) * KM_PER_DEG_LAT
+                    contrib = rho[None, p0:p1] * omori_pdf(dt, self.c_days, self.p) * powerlaw_kernel_density(x, y, dd[None, p0:p1])
+                    acc_s += np.where(dt > 0, contrib, 0.0).sum(axis=1)
+                S[s0:s0 + len(jj)] = acc_s
         cell_t = self._cell_of(lat[idx_t], lon[idx_t])
         u = mu0[cell_t] / area[cell_t]
         F_region = np.concatenate([self.cell_masses(lat[s:s + 2048], lon[s:s + 2048], mag[s:s + 2048]).sum(axis=1)
@@ -350,6 +387,64 @@ class ETASLiteBaseline(HistoricalRateBaseline):
                         rate = rate + wc[b] @ self.cell_masses(lat[b], lon[b], mag[b], extra_d_km=cas["d_extra"])
         return rate[:, None] * pm[None, :]
 
+    def predict_windows(self, events: list[EarthquakeEvent], issue_times: list[datetime], horizon_days: float) -> np.ndarray:
+        """Exact batched equivalent of ``[fit_predict([e for e in events if e.time < t], horizon_days, t) for t in issue_times]``.
+
+        Precomputes time-invariant parent cell-mass matrices ``F_i(c)`` and ``F'_i(c)`` once across all
+        issue times rather than recomputing 440-cell arctan integrals per window.
+        """
+        if self.k is None or self.mu_s is None:
+            raise RuntimeError("ETASLiteBaseline: call fit() on a training period first (or pass k and mu_s)")
+        n_win = len(issue_times)
+        pm = self.magnitude_bin_probs()
+        H = float(horizon_days)
+        cas = self._cascade_grid(H) if self.in_window_cascade else None
+        if cas is None or self.bg_cascade_spread == "in_cell_local":
+            bg_rate = self.mu_s * self.mu0 * (cas["bg_int_W"] if cas is not None else H)
+        else:
+            bg_excess = max(float(cas["bg_int_W"]) - H, 0.0)
+            bg_rate = self.mu_s * (self.mu0 * H + bg_excess * (self.mu0 @ cas["bg_transition"]))
+
+        rates = np.broadcast_to(bg_rate[None, :], (n_win, self.grid.n_cells)).copy()
+        if not events or n_win == 0:
+            return rates[:, :, None] * pm[None, None, :]
+
+        t_ref = issue_times[0]
+        t_win = np.array([_days(tw - t_ref) for tw in issue_times], dtype=float)
+        max_win = float(t_win.max())
+        t, lat, lon, mag = self._arrays(events, t_ref)
+        keep = t < max_win
+        t, lat, lon, mag = t[keep], lat[keep], lon[keep], mag[keep]
+        if t.size == 0:
+            return rates[:, :, None] * pm[None, None, :]
+
+        kp = self.k * self.productivity(mag)
+        # Process parent chunks of 2048 so peak memory stays small even for >200,000 M>=2.0 events
+        for s0 in range(0, t.size, 2048):
+            s1 = min(s0 + 2048, t.size)
+            tb = t[s0:s1]
+            kpb = kp[s0:s1]
+            f1_b = self.cell_masses(lat[s0:s1], lon[s0:s1], mag[s0:s1])  # (P_b, n_cells)
+            fc_b = self.cell_masses(lat[s0:s1], lon[s0:s1], mag[s0:s1], extra_d_km=cas["d_extra"]) if cas is not None else None
+
+            ages_mat = t_win[:, None] - tb[None, :]  # (W, P_b)
+            valid = ages_mat > 0.0
+            if not np.any(valid):
+                continue
+            ages_pos = np.where(valid, ages_mat, 0.0)
+            dpsi = np.where(valid, omori_cdf(ages_pos + H, self.c_days, self.p) - omori_cdf(ages_pos, self.c_days, self.p), 0.0)
+            w1 = dpsi * kpb[None, :]
+            rates += w1 @ f1_b
+            if cas is not None and fc_b is not None:
+                flat_valid_ages = ages_mat[valid]
+                psi_valid = self._cascade_psi(flat_valid_ages, H, cas)
+                wc = np.zeros_like(dpsi)
+                wc[valid] = np.maximum(psi_valid - dpsi[valid], 0.0)
+                wc *= kpb[None, :]
+                rates += wc @ fc_b
+
+        return rates[:, :, None] * pm[None, None, :]
+
     # ------------------------------------------------------------------ in-window cascade
     def _cascade_grid(self, horizon_days: float) -> dict:
         """Renewal solution W on a grid up to the horizon (cached per horizon and fitted n)."""
@@ -382,8 +477,8 @@ class ETASLiteBaseline(HistoricalRateBaseline):
         from cvar_psha.eq_jepa.model_hjepa import _eval_volterra_psi
         out = np.empty(age.size)
         f64 = lambda v: torch.tensor(float(v), dtype=torch.float64)
-        for s in range(0, age.size, 4096):
-            a = torch.tensor(np.asarray(age[s:s + 4096], dtype=float), dtype=torch.float64)[None, :]
-            out[s:s + 4096] = _eval_volterra_psi(a, torch.tensor([float(horizon_days)], dtype=torch.float64),
-                                                 cas["tau"], cas["W"], f64(self.c_days), f64(self.p))[0].numpy()
+        for s in range(0, age.size, 65536):
+            a = torch.tensor(np.asarray(age[s:s + 65536], dtype=float), dtype=torch.float64)[None, :]
+            out[s:s + 65536] = _eval_volterra_psi(a, torch.tensor([float(horizon_days)], dtype=torch.float64),
+                                                   cas["tau"], cas["W"], f64(self.c_days), f64(self.p))[0].numpy()
         return out

@@ -40,7 +40,7 @@ Italy 2018–2025) can be scored only once. As written, its comparisons cannot s
 
    Kurt's Gate B already contains a telling arm: the same JEPA model *without* small earthquakes
    (`m28_only_field_aniso_jepa`, 3 seeds) gives (a) − (c) = +0.0028 [−0.0070, +0.0119] at 1 day and +0.0170
-   [−0.0041, +0.0344] at 7 days (`results/nextgen_gate_b_validation_summary.json`), both not resolved. This suggests
+   [−0.0041, +0.0344] at 7 days (`audit/experiments/results/nextgen_gate_b_validation_summary.json`), both not resolved. This suggests
    that most of the Gate B gain comes from the small earthquakes, although that arm used a different recipe
    (λ = 0.8, joint training). Gate A already ran controls (C2−, C3+); none tested whether small-event inputs can
    produce a spurious gain, because C2− used `context_mag_min = 2.8` (runner line 735).

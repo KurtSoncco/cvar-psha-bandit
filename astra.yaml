@@ -79,8 +79,8 @@ decisions:
         label: "In-cell local background cascade (PR #5 default)"
         description: "Keeps mu_s * mu_0 * int_0^H W(v) dv inside each birth cell."
       cauchy_convolved:
-        label: "Cauchy-convolved cross-cell background cascade"
-        description: "Convolves higher-generation background cascade excess (int_0^H W - H) across cells with scale E[d(m)]."
+        label: "Cell-centroid single-scale Cauchy-convolved background cascade"
+        description: "Convolves higher-generation background cascade excess (int_0^H W - H) from cell centroids with scale E[d(m)] (note: cell-centroid single-scale sensitivity test; uniform-in-cell quadrature spills ~3.4x more mass across cell edges)."
         insights: [volterra_secondary_cascades]
 
   etas_parent_cutoff:
@@ -360,3 +360,74 @@ prior_insights:
           exact: >-
             When the proposal distribution is a poor approximation to the target distribution, the distribution of importance ratios can have a heavy right tail. This can lead to unstable importance weighted estimates, sometimes with infinite variance.
         location: {value: "page=2"}
+
+findings:
+  h9_complete_etas_closes_apparent_gain:
+    label: "H9 2019-2024 apparent gain over ETASLite disappears once ETASLite is completed"
+    claim: >-
+      Completing ETASLite with multi-generation Volterra cascades and stochastic
+      declustering EM raises 2019-2024 California ETASLite IG from 1.5860 to 1.7061
+      (1 d) and from 0.2944 to 0.6229 (7 d), leaving H9 Look #1 unresolved against
+      complete ETASLite at both 1 d (+0.0261, 95% joint block CI [-0.0157, +0.0777])
+      and 7 d (-0.0502, [-0.1286, +0.0792]); conditioning ETASLite on M >= 2.0
+      sub-threshold parents raises 1 d ETASLite IG further to 1.7652 (-0.0330 vs Look #1).
+    evidence:
+      - artifact: h9_retest_eval#baseline
+      - artifact: h9_retest_eval#legacy_etaslite
+      - artifact: h9_retest_eval#m20_info_matched_etas
+      - artifact: multiverse_comparison
+
+  cauchy_bg_cascade_approximation_is_benign:
+    label: "In-cell vs cell-centroid Cauchy-convolved background cascade spreading shifts ETASLite IG by <= 0.0012 nats/event"
+    claim: >-
+      Convolving in-window background cascade excess across CSEP cells from cell centroids
+      via the expected child Cauchy scale E[d(m)] shifts complete ETASLite IG by at most
+      0.0004 to 0.0012 nats/event across H9 2019-2024, Gate B 2016-2018, and Prospective CA
+      2024-2026 (note: uniform-in-cell boundary spill is ~3.4x larger than cell-centroid spill,
+      still ~0.004 nats/event and below the 0.005 threshold, altering zero verdicts).
+    evidence:
+      - artifact: h9_retest_eval#cauchy_bg_cascade
+      - artifact: gate_bc_etas_eval#cauchy_bg_cascade
+      - artifact: multiverse_comparison
+
+  gate_b_validation_survives_complete_and_m20_etas:
+    label: "Pre-2019 California validation (Gate B) survives both M>=2.8 and M>=2.0 complete ETASLite"
+    claim: >-
+      On 2016-2018 California time-carved validation (Gate B), Next-Gen multi-scale
+      EQ-JEPA (a) remains strictly above complete M >= 2.8 ETASLite at 1 d (+0.1505,
+      95% joint block CI [+0.0850, +0.2347]) and 7 d (+0.1706, [+0.1255, +0.2184]),
+      and also beats information-matched M >= 2.0 complete ETASLite at 1 d (+0.0651,
+      [+0.0120, +0.1244]) and 7 d (+0.1250, [+0.0863, +0.1649]), though Gate B is a
+      validation split used for model selection rather than a blind test confirmation.
+    evidence:
+      - artifact: gate_bc_etas_eval#baseline
+      - artifact: gate_bc_etas_eval#m20_info_matched_etas
+      - artifact: multiverse_comparison
+
+  prospective_ca_2024_2026_shrinks_and_remains_unresolved:
+    label: "Prospective 2024-2026 California margin over ETASLite shrinks 4-6x under complete ETASLite and (a)-(c) is unresolved"
+    claim: >-
+      On blind prospective 2024-2026 California (Gate C), completing ETASLite raises
+      baseline IG by +0.3658 (1 d: 0.7763 to 1.1420; 1.1657 at M >= 2.0) and +0.3296
+      (7 d: 0.4969 to 0.8264; 0.8196 at M >= 2.0), shrinking (a) - ETASLite point
+      differences from +0.4753/+0.3912 down to +0.1096/+0.0616 (M >= 2.8) and
+      +0.0859/+0.0685 (M >= 2.0), while the primary pre-registered (a) - (c) block-bootstrap
+      intervals include zero at both 1 d ([-0.0110, +0.1069]) and 7 d ([-0.0341, +0.0785]).
+    evidence:
+      - artifact: gate_bc_etas_eval#baseline
+      - artifact: gate_bc_etas_eval#m20_info_matched_etas
+      - artifact: multiverse_comparison
+
+  fixed_hkj06_etas_supercritical_on_italy_requires_joint_ml_fit:
+    label: "Fixed Southern California HKJ06 parameters yield supercritical ETAS branching (n > 1) on CSEP Italy"
+    claim: >-
+      Fitting complete ETASLite on 2005-2017 INGV Italy while holding (alpha=0.8,
+      c=0.0035 d, p=1.18, b=1.0) fixed at Southern California HKJ06 constants produces
+      a supercritical branching ratio n = 1.0438 at M >= 2.8 and n = 1.0905 at M >= 2.0
+      (pre-registered verdict: no_verdict), proving out-of-region CSEP evaluations
+      require jointly ML-fitted subcritical (alpha, c, p, b) ETAS baselines alongside
+      information-matched M >= 2.0 constant-latent (c) controls.
+    evidence:
+      - artifact: gate_bc_etas_eval#baseline
+      - artifact: gate_bc_etas_eval#m20_info_matched_etas
+      - artifact: multiverse_comparison

@@ -108,8 +108,10 @@ def main() -> None:
                         "etas_pred_over_obs": "",
                     })
                     continue
-                ac_ci = hr["a_minus_c_interval"]["ci95"] if "a_minus_c_interval" in hr else hr["a_minus_c_stored_block_ci95"]
+                has_iv = "a_minus_c_interval" in hr
+                ac_ci = hr["a_minus_c_interval"]["ci95"] if has_iv else hr["a_minus_c_stored_block_ci95"]
                 ad_ci = hr["a_minus_etas_interval"]["ci95"] if "a_minus_etas_interval" in hr else None
+                eff_iv_mode = dec["uncertainty_interval"] if has_iv else "stored_6win_window_only_no_ll_w"
                 ad_verdict = (
                     hr["a_minus_etas_interval"]["verdict"]
                     if "a_minus_etas_interval" in hr
@@ -122,7 +124,7 @@ def main() -> None:
                     "cascade_mode": dec["etas_cascade_mode"],
                     "bg_spread": dec["etas_background_cascade_spread"],
                     "parent_cutoff": dec["etas_parent_cutoff"],
-                    "interval_mode": dec["uncertainty_interval"],
+                    "interval_mode": eff_iv_mode,
                     "a_ig": f"{hr['stored_a_ig_mean']:.4f}",
                     "c_ig": f"{hr['stored_c_ig_mean']:.4f}",
                     "etas_ig": f"{hr['etas_universe_ig']:.4f}",

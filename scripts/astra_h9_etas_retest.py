@@ -270,7 +270,7 @@ def main() -> None:
             }
             continue
 
-        rates = np.stack([et.fit_predict(ev_fit[: bisect_left(ts_fit, t)], H, issue_time=t) for t in windows])
+        rates = et.predict_windows(ev_fit, windows, H)
         etas_sc = _score_rates(rates, obs, base)
 
         if (

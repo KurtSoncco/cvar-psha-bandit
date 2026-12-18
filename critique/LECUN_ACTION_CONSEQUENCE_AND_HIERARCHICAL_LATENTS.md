@@ -11,7 +11,7 @@ In Yann LeCun's (2022) **Hierarchical Joint-Embedding Predictive Architecture (H
 In seismic risk and infrastructure resilience (`EQ-JEPA`, `L0–L5`), the latent world state factorizes strictly into two physically distinct subspaces:
 
 $$
-S_t \;=\; \bigl(\, Z^{\text{exo}}_t,\; Z^{\text{endo}}_t \,\bigr), \qquad Z^{\text{exo}}_t = \bigl(z_{\text{slow},t},\, z_{\text{cell},t},\, z_{\text{seq},t}\bigr), \quad Z^{\text{endo}}_t = \bigl(b_t(\theta_a),\, \phi^{\text{IS}}_t\bigr)
+S_t \;=\; \bigl(\, Z^{\text{exo}}_t,\; Z^{\text{endo}}_t \,\bigr), \qquad Z^{\text{exo}}_t = \bigl(z_{\text{slow},t},\, z_{\text{fast},t},\, z_{\text{reg},t},\, z_{\text{cell},t},\, z_{\text{seq},t}\bigr), \quad Z^{\text{endo}}_t = \bigl(b_t(\theta_a),\, \phi^{\text{IS}}_t\bigr)
 $$
 
 1. **Exogenous Tectonic & Sequence Subspace $Z^{\text{exo}}_t$ (`L0–L2`)**:

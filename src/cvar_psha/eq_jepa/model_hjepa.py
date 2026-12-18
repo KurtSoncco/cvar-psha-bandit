@@ -3579,12 +3579,24 @@ class TwoScaleHJEPA(nn.Module):
         return z_cell, z_seq
 
     def encode_future_cell_target(self, cell_field_target: torch.Tensor) -> torch.Tensor:
-        """Full-rank anchored EMA target embedding for post-t0 20x22 cell innovation field."""
+        """Full-rank anchored EMA target embedding for post-t0 20x22 cell innovation field.
+
+        Review 2026-12-18 (AGENTS.md §0): like ``encode_future_regime_target``, this target is mainly a FIXED
+        linear projection (``cell_tgt_anchor``) of hand-built post-t0 cell count summaries on [t0, t0 + 7d/28d)
+        (including post-t0 M >= 2.8 cell counts in channel 3), plus 0.20 x a small EMA MLP. ``tgt_cell_enc`` is
+        not used to form this target, so Stage 1 (``fc_w = 0``) is anchored future-summary auxiliary pretraining
+        rather than label-free EMA-encoder I-JEPA.
+        """
         self.tgt_cell_tgt_mlp.train(False)
         return cell_field_target @ self.cell_tgt_anchor + 0.20 * self.tgt_cell_tgt_mlp(cell_field_target)
 
     def encode_future_seq_target(self, parent_seq_target: torch.Tensor) -> torch.Tensor:
-        """Full-rank anchored EMA target embedding for post-t0 active sequence evolution & strike elongation."""
+        """Full-rank anchored EMA target embedding for post-t0 active sequence evolution & strike elongation.
+
+        Review 2026-12-18 (AGENTS.md §0): like ``encode_future_regime_target``, this target is mainly a FIXED
+        linear projection (``seq_tgt_anchor``) of hand-built post-t0 local offspring count and quadrupole-strike
+        summaries on [t0, t0 + max(H, 7d)), plus 0.20 x a small EMA MLP, rather than an EMA copy of ``seq_enc``.
+        """
         self.tgt_seq_tgt_mlp.train(False)
         return parent_seq_target @ self.seq_tgt_anchor + 0.20 * self.tgt_seq_tgt_mlp(parent_seq_target)
 

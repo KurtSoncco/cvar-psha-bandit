@@ -164,3 +164,86 @@ def test_declustered_background_recovers_parameters_and_map():
     assert abs(np.mean(ks) - K) < 3 * np.sqrt(np.mean(np.square(sek)) / n), (ks, sek)
     assert abs(np.mean(mus) - MU) < 3 * np.sqrt(np.mean(np.square(semu)) / n), (mus, semu)
     assert np.mean(l1_dec) < np.mean(l1_all), (l1_dec, l1_all)
+
+
+def test_mean_child_d_continuous_at_b_half():
+    """Guard against b == 0.5 singularity (beta == 0.5 * ln(10)) in mean_child_d()."""
+    grid = RegionGrid(**H9_GRID)
+    d_lo = ETASLiteBaseline(grid, b=0.5 - 1e-6, k=0.1, mu_s=1.0).mean_child_d()
+    d_mid = ETASLiteBaseline(grid, b=0.5, k=0.1, mu_s=1.0).mean_child_d()
+    d_hi = ETASLiteBaseline(grid, b=0.5 + 1e-6, k=0.1, mu_s=1.0).mean_child_d()
+    assert math.isfinite(d_mid)
+    assert abs(d_mid - 0.5 * (d_lo + d_hi)) < 1e-6
+
+
+def test_m20_parent_cutoff_marginalized_to_m28_matches_branching_mc():
+    """ETASLite with m_d=2.0 cascades through M >= 2.0 intermediate offspring and projects
+    exact thinned Gutenberg-Richter counts onto M >= 2.8 CSEP target bins."""
+    grid = RegionGrid(**H9_GRID)
+    mmax, m_d_sub, k_sub, m_par, horizon = 6.0, 2.0, 0.12, 4.8, 7.0
+    issue = datetime(2010, 6, 1, tzinfo=timezone.utc)
+    age = 1.0 / 86400.0
+    parents = [
+        EarthquakeEvent(issue - timedelta(days=age), 37.0, -119.5, 8.0, m_par),
+        EarthquakeEvent(issue - timedelta(days=0.02), 37.05, -119.45, 8.0, 2.45),
+    ]
+    et20 = ETASLiteBaseline(grid, k=k_sub, alpha=ALPHA, c_days=C, p=P, b=B, m_max=mmax, mu_s=0.5, m_d=m_d_sub)
+    assert 0.35 < k_sub * et20.mean_productivity() < 0.70
+    pred_m28 = float(et20.fit_predict(parents, horizon, issue_time=issue).sum())
+
+    # Independent M >= 2.0 branching simulation counting ONLY M >= 2.8 target events in [0, horizon)
+    rng = np.random.default_rng(20261219)
+    n_rep = 50000
+    beta = B * math.log(10.0)
+    gr20 = lambda n: m_d_sub - np.log1p(-rng.random(n) * (1.0 - math.exp(-beta * (mmax - m_d_sub)))) / beta
+
+    rep_l, t_l, m_l = [], [], []
+    for t_p, m_p in ((-age, m_par), (-0.02, 2.45)):
+        rep_l.append(np.arange(n_rep))
+        t_l.append(np.full(n_rep, t_p))
+        m_l.append(np.full(n_rep, m_p))
+    nb = rng.poisson(0.5 * horizon, n_rep)
+    r_bg = np.repeat(np.arange(n_rep), nb)
+    rep_l.append(r_bg)
+    t_l.append(rng.uniform(0.0, horizon, r_bg.size))
+    m_l.append(gr20(r_bg.size))
+
+    rep, t, m = np.concatenate(rep_l), np.concatenate(t_l), np.concatenate(m_l)
+    cnt28 = np.zeros(n_rep)
+    in_tgt = (t >= 0.0) & (t < horizon) & (m >= 2.8)
+    np.add.at(cnt28, rep[in_tgt], 1.0)
+    while t.size:
+        nk = rng.poisson(k_sub * 10.0 ** (ALPHA * (m - m_d_sub)))
+        par = np.repeat(np.arange(t.size), nk)
+        if par.size == 0:
+            break
+        tk = t[par] + C * ((1.0 - rng.random(par.size)) ** (-1.0 / (P - 1.0)) - 1.0)
+        ok = (tk >= 0.0) & (tk < horizon)
+        rep, t = rep[par][ok], tk[ok]
+        m = gr20(t.size)
+        np.add.at(cnt28, rep[m >= 2.8], 1.0)
+
+    se = cnt28.std(ddof=1) / math.sqrt(n_rep)
+    assert abs(pred_m28 - cnt28.mean()) < 4.0 * se + 0.005 * cnt28.mean(), (pred_m28, cnt28.mean(), se)
+
+
+def test_cauchy_bg_cascade_spread_diffuses_interior_source_without_mass_gain():
+    """cauchy_convolved spreads higher-generation in-window background cascades into neighbouring cells."""
+    grid = RegionGrid(**H9_GRID)
+    issue = datetime(2010, 6, 1, tzinfo=timezone.utc)
+    center_cell = 10 * 22 + 11
+    mu0 = np.zeros(grid.n_cells)
+    mu0[center_cell] = 1.0
+
+    et_loc = ETASLiteBaseline(grid, k=0.14, alpha=ALPHA, c_days=C, p=P, b=B, m_max=6.0, mu_s=2.0, bg_cascade_spread="in_cell_local")
+    et_loc.mu0 = mu0.copy()
+    r_loc = et_loc.fit_predict([], 7.0, issue_time=issue)
+
+    et_cau = ETASLiteBaseline(grid, k=0.14, alpha=ALPHA, c_days=C, p=P, b=B, m_max=6.0, mu_s=2.0, bg_cascade_spread="cauchy_convolved")
+    et_cau.mu0 = mu0.copy()
+    r_cau = et_cau.fit_predict([], 7.0, issue_time=issue)
+
+    # Local keeps 100% of mass in center_cell; Cauchy spreads cascade excess to neighbors while conserving interior mass (<0.3% box leak)
+    assert abs(r_loc.sum() - r_loc[center_cell].sum()) < 1e-12
+    assert r_cau.sum() - r_cau[center_cell].sum() > 0.01
+    assert 0.997 * r_loc.sum() <= r_cau.sum() <= r_loc.sum() + 1e-12

@@ -68,7 +68,8 @@ def omori_pdf(s, c: float, p: float) -> np.ndarray:
 def powerlaw_kernel_density(x, y, d) -> np.ndarray:
     """f(r) = d / (2 pi (r^2 + d^2)^1.5) per km^2: HKJ06 Eq. 17 with C_pl = d/(2 pi), so that
     int_R^2 f = 1 (HKJ06 L185)."""
-    return d / (2.0 * math.pi * (x * x + y * y + d * d) ** 1.5)
+    u = x * x + y * y + d * d
+    return d / (2.0 * math.pi * u * np.sqrt(u))
 
 
 def _pl_quadrant_mass(x, y, d):
@@ -123,15 +124,21 @@ class ETASLiteBaseline(HistoricalRateBaseline):
 
     def __init__(self, grid, k=None, alpha=0.8, c_days=0.0035, p=1.18, d_km=0.5, q=1.5,
                  f_d=0.006, b=1.0, m_max=8.0, mu_s=None, smoothing=0.1,
-                 in_window_cascade=True, decluster_background=True, n_volterra_grid=96):
+                 in_window_cascade=True, decluster_background=True, n_volterra_grid=96,
+                 m_d: float | None = None, bg_cascade_spread: str = "in_cell_local"):
         super().__init__(grid, smoothing)
         self.in_window_cascade, self.decluster_background = bool(in_window_cascade), bool(decluster_background)
         self.n_volterra_grid = int(n_volterra_grid)
+        if bg_cascade_spread not in ("in_cell_local", "cauchy_convolved"):
+            raise ValueError(f"bg_cascade_spread must be 'in_cell_local' or 'cauchy_convolved', got {bg_cascade_spread!r}")
+        self.bg_cascade_spread = bg_cascade_spread
         if q != 1.5:
             raise ValueError("ETASLite uses the HKJ06 power-law kernel exponent 1.5 (Eq. 17)")
         self.k, self.alpha, self.c_days, self.p, self.d_km, self.q = k, alpha, c_days, p, d_km, q
         self.f_d, self.b, self.m_max, self.mu_s = f_d, b, m_max, mu_s
-        self.m_d = float(grid.magnitude_edges[0])
+        self.m_d = float(grid.magnitude_edges[0] if m_d is None else m_d)
+        if self.m_d > float(grid.magnitude_edges[0]) + 1e-12:
+            raise ValueError(f"m_d ({self.m_d}) cannot exceed lowest target magnitude bin ({grid.magnitude_edges[0]})")
         self.mu0 = np.full(grid.n_cells, 1.0 / grid.n_cells)
         self.fit_info: dict = {}
 
@@ -158,8 +165,22 @@ class ETASLiteBaseline(HistoricalRateBaseline):
         """E[d(m)] under P_m (GR with b on [m_d, m_max]): the extra Cauchy scale of a child's offspring."""
         beta, h = self.b * math.log(10.0), 0.5 * math.log(10.0)
         dm = self.m_max - self.m_d
-        e_pow = beta / (beta - h) * (1.0 - math.exp(-(beta - h) * dm)) / (1.0 - math.exp(-beta * dm))
+        if abs(beta - h) < 1e-12:
+            e_pow = beta * dm / (1.0 - math.exp(-beta * dm))
+        else:
+            e_pow = beta / (beta - h) * (1.0 - math.exp(-(beta - h) * dm)) / (1.0 - math.exp(-beta * dm))
         return float(self.d_km + self.f_d * 0.01 * 10.0 ** (0.5 * self.m_d) * e_pow)
+
+    def _cell_scale_masses(self, lat, lon, scale_d_km: float) -> np.ndarray:
+        """Exact rectangle kernel mass in every cell for isotropic Cauchy scale ``scale_d_km``."""
+        lat, lon = (np.atleast_1d(np.asarray(v, dtype=float)) for v in (lat, lon))
+        lon_e, lat_e = self._cell_edges()
+        xe = (lon_e[None, :] - lon[:, None]) * KM_PER_DEG_LON * np.cos(np.radians(lat))[:, None]
+        ye = (lat_e[None, :] - lat[:, None]) * KM_PER_DEG_LAT
+        d = np.full((len(lat), 1, 1), float(scale_d_km), dtype=float)
+        G = _pl_quadrant_mass(xe[:, None, :], ye[:, :, None], d)
+        cell = G[:, 1:, 1:] - G[:, :-1, 1:] - G[:, 1:, :-1] + G[:, :-1, :-1]
+        return cell.reshape(len(lat), -1)
 
     def cell_masses(self, lat, lon, mag, extra_d_km: float = 0.0) -> np.ndarray:
         """F_i(c): exact mass of parent i's kernel in every cell, shape (n_parents, n_cells),
@@ -229,18 +250,24 @@ class ETASLiteBaseline(HistoricalRateBaseline):
 
         rho = self.productivity(mag)
         dd = self.d_of_m(mag)
+        cos_lon_par = KM_PER_DEG_LON * np.cos(np.radians(lat))
         idx_t = np.flatnonzero(tgt)
         S = np.zeros(idx_t.size)
+        par_chunk = 16384
         for s0 in range(0, idx_t.size, 256):
             jj = idx_t[s0:s0 + 256]
             n_par = int(np.searchsorted(t, t[jj].max(), side="left"))
             if n_par == 0:
                 continue
-            dt = t[jj][:, None] - t[None, :n_par]
-            x = (lon[jj][:, None] - lon[None, :n_par]) * KM_PER_DEG_LON * np.cos(np.radians(lat[None, :n_par]))
-            y = (lat[jj][:, None] - lat[None, :n_par]) * KM_PER_DEG_LAT
-            contrib = rho[None, :n_par] * omori_pdf(dt, self.c_days, self.p) * powerlaw_kernel_density(x, y, dd[None, :n_par])
-            S[s0:s0 + len(jj)] = np.where(dt > 0, contrib, 0.0).sum(axis=1)
+            acc_s = np.zeros(len(jj), dtype=float)
+            for p0 in range(0, n_par, par_chunk):
+                p1 = min(p0 + par_chunk, n_par)
+                dt = t[jj][:, None] - t[None, p0:p1]
+                x = (lon[jj][:, None] - lon[None, p0:p1]) * cos_lon_par[None, p0:p1]
+                y = (lat[jj][:, None] - lat[None, p0:p1]) * KM_PER_DEG_LAT
+                contrib = rho[None, p0:p1] * omori_pdf(dt, self.c_days, self.p) * powerlaw_kernel_density(x, y, dd[None, p0:p1])
+                acc_s += np.where(dt > 0, contrib, 0.0).sum(axis=1)
+            S[s0:s0 + len(jj)] = acc_s
         cell_t = self._cell_of(lat[idx_t], lon[idx_t])
         u = mu0[cell_t] / area[cell_t]
         F_region = np.concatenate([self.cell_masses(lat[s:s + 2048], lon[s:s + 2048], mag[s:s + 2048]).sum(axis=1)
@@ -277,8 +304,10 @@ class ETASLiteBaseline(HistoricalRateBaseline):
                          "se_k": float(np.sqrt(cov[1, 1])), "loglik": float(np.log(lam).sum() - mu_s * T - k * comp_k),
                          "n_events": int(n), "T_days": T, "n_iter": it + 1, "converged": bool(done),
                          "branching_ratio": float(self.k * self.mean_productivity()),
+                         "m_d": self.m_d,
                          "in_window_cascade": self.in_window_cascade,
-                         "decluster_background": bool(update_mu0)}
+                         "decluster_background": bool(update_mu0),
+                         "bg_cascade_spread": self.bg_cascade_spread}
         return self.fit_info
 
     def mean_productivity(self) -> float:
@@ -297,7 +326,11 @@ class ETASLiteBaseline(HistoricalRateBaseline):
         pm = self.magnitude_bin_probs()
         H = float(horizon_days)
         cas = self._cascade_grid(H) if self.in_window_cascade else None
-        rate = self.mu_s * self.mu0 * (cas["bg_int_W"] if cas is not None else H)
+        if cas is None or self.bg_cascade_spread == "in_cell_local":
+            rate = self.mu_s * self.mu0 * (cas["bg_int_W"] if cas is not None else H)
+        else:
+            bg_excess = max(float(cas["bg_int_W"]) - H, 0.0)
+            rate = self.mu_s * (self.mu0 * H + bg_excess * (self.mu0 @ cas["bg_transition"]))
         if history:
             now = issue_time or history[-1].time
             t, lat, lon, mag = self._arrays([e for e in history if e.time < now], now)
@@ -332,7 +365,13 @@ class ETASLiteBaseline(HistoricalRateBaseline):
             tau, W, _ = _solve_volterra_cascade_grid(f64(n), f64(self.c_days), f64(self.p),
                                                      t_max=max(float(horizon_days), 1.0), n_grid=self.n_volterra_grid)
             bg = float(_eval_volterra_bg_integral(torch.tensor([float(horizon_days)], dtype=torch.float64), tau, W)[0])
-            cache[key] = {"tau": tau, "W": W, "bg_int_W": bg, "n": n, "d_extra": self.mean_child_d()}
+            d_ext = self.mean_child_d()
+            lon_e, lat_e = self._cell_edges()
+            i_la, i_lo = np.divmod(np.arange(self.grid.n_cells), self.grid.n_lon)
+            lat_c = 0.5 * (lat_e[i_la] + lat_e[i_la + 1])
+            lon_c = 0.5 * (lon_e[i_lo] + lon_e[i_lo + 1])
+            bg_tr = self._cell_scale_masses(lat_c, lon_c, scale_d_km=d_ext)
+            cache[key] = {"tau": tau, "W": W, "bg_int_W": bg, "n": n, "d_extra": d_ext, "bg_transition": bg_tr}
             self._cascade_cache = cache
         return cache[key]
 

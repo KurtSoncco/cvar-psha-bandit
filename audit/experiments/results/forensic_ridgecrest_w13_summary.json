@@ -29,6 +29,17 @@
           "n_seeds": 8,
           "verdict": "BETTER"
         },
+        "pooled_all_154_windows_a_minus_c_block_bootstrap": {
+          "mean": 0.004164937271675986,
+          "ci95": [
+            -0.003974617026137729,
+            0.01419047400923812
+          ],
+          "block_len": 4,
+          "reps": 10000,
+          "verdict": "not resolved"
+        },
+        "review_2026_12_18": "per-window Wilcoxon is not the Rhoades et al. 2011 W-test (report two-sided p); equal-window score is improper; NB-weighted score re-weights an outcome-selected window; excl-peak analysis is outcome-selected. See audit/H9_REVIEW.md.",
         "pooled_other_153_windows_excl_peak_a_minus_c": {
           "mean": 0.00589773909101436,
           "se": 0.0008516532156027431,
@@ -74,7 +85,8 @@
           "windows_ahead": 69,
           "win_pct": 44.81,
           "median_delta_ll_nats": -0.10211,
-          "p_greater": 0.2815869641527984
+          "p_greater": 0.2815869641527984,
+          "p_two_sided": 0.5631739283055968
         }
       },
       "H7": {
@@ -103,6 +115,17 @@
           "n_seeds": 8,
           "verdict": "WORSE"
         },
+        "pooled_all_154_windows_a_minus_c_block_bootstrap": {
+          "mean": -0.011063168334311955,
+          "ci95": [
+            -0.025065810136056202,
+            0.005634101196662264
+          ],
+          "block_len": 4,
+          "reps": 10000,
+          "verdict": "not resolved"
+        },
+        "review_2026_12_18": "per-window Wilcoxon is not the Rhoades et al. 2011 W-test (report two-sided p); equal-window score is improper; NB-weighted score re-weights an outcome-selected window; excl-peak analysis is outcome-selected. See audit/H9_REVIEW.md.",
         "pooled_other_153_windows_excl_peak_a_minus_c": {
           "mean": 0.002376505064833491,
           "se": 0.001018305504263991,
@@ -148,7 +171,8 @@
           "windows_ahead": 84,
           "win_pct": 54.55,
           "median_delta_ll_nats": 0.43547,
-          "p_greater": 0.0013309178062468157
+          "p_greater": 0.0013309178062468157,
+          "p_two_sided": 0.0026618356124936313
         }
       }
     }
@@ -183,6 +207,17 @@
           "n_seeds": 8,
           "verdict": "WORSE"
         },
+        "pooled_all_154_windows_a_minus_c_block_bootstrap": {
+          "mean": -0.0024394273287398406,
+          "ci95": [
+            -0.012229096378319277,
+            0.005915614236296446
+          ],
+          "block_len": 4,
+          "reps": 10000,
+          "verdict": "not resolved"
+        },
+        "review_2026_12_18": "per-window Wilcoxon is not the Rhoades et al. 2011 W-test (report two-sided p); equal-window score is improper; NB-weighted score re-weights an outcome-selected window; excl-peak analysis is outcome-selected. See audit/H9_REVIEW.md.",
         "pooled_other_153_windows_excl_peak_a_minus_c": {
           "mean": -0.005664578813065272,
           "se": 0.0004931304545219626,
@@ -228,7 +263,8 @@
           "windows_ahead": 70,
           "win_pct": 45.45,
           "median_delta_ll_nats": -0.10585,
-          "p_greater": 0.1837881629062439
+          "p_greater": 0.1837881629062439,
+          "p_two_sided": 0.3675763258124878
         }
       },
       "H7": {
@@ -257,6 +293,17 @@
           "n_seeds": 8,
           "verdict": "WORSE"
         },
+        "pooled_all_154_windows_a_minus_c_block_bootstrap": {
+          "mean": -0.018917731197913436,
+          "ci95": [
+            -0.04089794077198583,
+            0.013608724309783177
+          ],
+          "block_len": 4,
+          "reps": 10000,
+          "verdict": "not resolved"
+        },
+        "review_2026_12_18": "per-window Wilcoxon is not the Rhoades et al. 2011 W-test (report two-sided p); equal-window score is improper; NB-weighted score re-weights an outcome-selected window; excl-peak analysis is outcome-selected. See audit/H9_REVIEW.md.",
         "pooled_other_153_windows_excl_peak_a_minus_c": {
           "mean": 0.0072694112688584675,
           "se": 0.0006907022816152929,
@@ -302,7 +349,8 @@
           "windows_ahead": 89,
           "win_pct": 57.79,
           "median_delta_ll_nats": 0.42629,
-          "p_greater": 0.002565664238667211
+          "p_greater": 0.002565664238667211,
+          "p_two_sided": 0.005131328477334422
         }
       }
     }
@@ -337,6 +385,17 @@
           "n_seeds": 8,
           "verdict": "WORSE"
         },
+        "pooled_all_154_windows_a_minus_c_block_bootstrap": {
+          "mean": -0.0022177706128010902,
+          "ci95": [
+            -0.005297592052990624,
+            0.001420379075082551
+          ],
+          "block_len": 4,
+          "reps": 10000,
+          "verdict": "not resolved"
+        },
+        "review_2026_12_18": "per-window Wilcoxon is not the Rhoades et al. 2011 W-test (report two-sided p); equal-window score is improper; NB-weighted score re-weights an outcome-selected window; excl-peak analysis is outcome-selected. See audit/H9_REVIEW.md.",
         "pooled_other_153_windows_excl_peak_a_minus_c": {
           "mean": -0.0017615261884003238,
           "se": 0.000231425675637662,
@@ -382,7 +441,8 @@
           "windows_ahead": 71,
           "win_pct": 46.1,
           "median_delta_ll_nats": -0.14629,
-          "p_greater": 0.14339886681056596
+          "p_greater": 0.14339886681056596,
+          "p_two_sided": 0.2867977336211319
         }
       },
       "H7": {
@@ -411,6 +471,17 @@
           "n_seeds": 8,
           "verdict": "not resolved"
         },
+        "pooled_all_154_windows_a_minus_c_block_bootstrap": {
+          "mean": -0.0023972325795525535,
+          "ci95": [
+            -0.014498321705783574,
+            0.01829682342612201
+          ],
+          "block_len": 4,
+          "reps": 10000,
+          "verdict": "not resolved"
+        },
+        "review_2026_12_18": "per-window Wilcoxon is not the Rhoades et al. 2011 W-test (report two-sided p); equal-window score is improper; NB-weighted score re-weights an outcome-selected window; excl-peak analysis is outcome-selected. See audit/H9_REVIEW.md.",
         "pooled_other_153_windows_excl_peak_a_minus_c": {
           "mean": 0.009101980808947849,
           "se": 0.001605588515260698,
@@ -456,7 +527,8 @@
           "windows_ahead": 87,
           "win_pct": 56.49,
           "median_delta_ll_nats": 0.51014,
-          "p_greater": 0.004280434891556361
+          "p_greater": 0.004280434891556361,
+          "p_two_sided": 0.008560869783112723
         }
       }
     }
@@ -491,6 +563,17 @@
           "n_seeds": 8,
           "verdict": "BETTER"
         },
+        "pooled_all_154_windows_a_minus_c_block_bootstrap": {
+          "mean": 0.0046215610502443145,
+          "ci95": [
+            -0.003631276752131669,
+            0.014751274549087943
+          ],
+          "block_len": 4,
+          "reps": 10000,
+          "verdict": "not resolved"
+        },
+        "review_2026_12_18": "per-window Wilcoxon is not the Rhoades et al. 2011 W-test (report two-sided p); equal-window score is improper; NB-weighted score re-weights an outcome-selected window; excl-peak analysis is outcome-selected. See audit/H9_REVIEW.md.",
         "pooled_other_153_windows_excl_peak_a_minus_c": {
           "mean": 0.0063642193658749865,
           "se": 0.001015430498004021,
@@ -536,7 +619,8 @@
           "windows_ahead": 69,
           "win_pct": 44.81,
           "median_delta_ll_nats": -0.10053,
-          "p_greater": 0.2785505317395811
+          "p_greater": 0.2785505317395811,
+          "p_two_sided": 0.5571010634791622
         }
       },
       "H7": {
@@ -565,6 +649,17 @@
           "n_seeds": 8,
           "verdict": "WORSE"
         },
+        "pooled_all_154_windows_a_minus_c_block_bootstrap": {
+          "mean": -0.008576848324698067,
+          "ci95": [
+            -0.0191819229829956,
+            0.006077645092938574
+          ],
+          "block_len": 4,
+          "reps": 10000,
+          "verdict": "not resolved"
+        },
+        "review_2026_12_18": "per-window Wilcoxon is not the Rhoades et al. 2011 W-test (report two-sided p); equal-window score is improper; NB-weighted score re-weights an outcome-selected window; excl-peak analysis is outcome-selected. See audit/H9_REVIEW.md.",
         "pooled_other_153_windows_excl_peak_a_minus_c": {
           "mean": 0.003934453052355737,
           "se": 0.00043699050764202434,
@@ -610,7 +705,8 @@
           "windows_ahead": 85,
           "win_pct": 55.19,
           "median_delta_ll_nats": 0.45465,
-          "p_greater": 0.0011813699825333015
+          "p_greater": 0.0011813699825333015,
+          "p_two_sided": 0.002362739965066603
         }
       }
     }

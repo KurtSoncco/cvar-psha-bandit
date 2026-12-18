@@ -1752,7 +1752,8 @@ def test_jepa_f19_etaslite_matches_numerical_eq22():
     K, ALPHA, P, C, B = 0.12, 0.8, 1.18, 0.0035, 1.0
     m_par, age, hor, lat_p, lon_p = 6.0, 1.0, 7.0, 35.1, -116.9
     issue = _dt(2000, 4, 10, tzinfo=_tz.utc)
-    et = ETASLiteBaseline(grid, k=K, alpha=ALPHA, c_days=C, p=P, mu_s=0.0, b=B)
+    et = ETASLiteBaseline(grid, k=K, alpha=ALPHA, c_days=C, p=P, mu_s=0.0, b=B,
+                          in_window_cascade=False, decluster_background=False)  # first generation (Eq. 22)
     out = et.fit_predict([EarthquakeEvent(issue - _td(days=age), lat_p, lon_p, 8.0, m_par)], hor, issue_time=issue)
     d = 0.5 + 0.006 * 0.01 * 10 ** (0.5 * m_par)
     cl = _math.cos(_math.radians(lat_p))

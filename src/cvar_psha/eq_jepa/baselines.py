@@ -97,14 +97,36 @@ class ETASLiteBaseline(HistoricalRateBaseline):
     Expected counts in a window [t, t + Delta) (Eq. 22, integrated in time, space, magnitude):
         N(c, m) = P_m(m) [mu_s mu_0(c) Delta
                           + k sum_i 10^{alpha (m_i - m_d)} (Psi(a_i + Delta) - Psi(a_i)) F_i(c)],
-    a_i the parent's age at t and F_i(c) the exact kernel mass in cell c. Like HKJ06's direct
-    use of Eq. 9, this omits events triggered by yet-unobserved events inside the window
+    a_i the parent's age at t and F_i(c) the exact kernel mass in cell c. Used this way (HKJ06's
+    direct use of Eq. 9) it omits events triggered by yet-unobserved events inside the window
     (HKJ06 L151-L155), so long windows during sequences are underestimated.
+
+    Review 2026-12-18 (audit/H9_REVIEW.md): two options make ETASLite a complete ETES forecast,
+    and both are on by default. Pass ``in_window_cascade=False, decluster_background=False``
+    for the earlier (legacy) behaviour, which reproduces the stored H9 "ETASLite" results.
+
+    * ``in_window_cascade``: expected counts include every generation triggered inside the
+      window. With branching ratio n = k E[10^(alpha (m - m_d))], W(tau) solves the renewal
+      equation W(tau) = 1 + n int_0^tau psi(u) W(tau - u) du (Helmstetter & Sornette 2002,
+      Eqs. 7-9), and
+          N(c, m) = P_m(m) [mu_s mu_0(c) int_0^Delta W(v) dv
+                            + k sum_i 10^{alpha (m_i - m_d)} (I1_i F_i(c) + (Psi_i - I1_i) F'_i(c))],
+      Psi_i = int_0^Delta W(v) psi(a_i + Delta - v) dv, I1_i = Psi(a_i + Delta) - Psi(a_i) the
+      first generation. F'_i uses d_i + E[d(m)]: the HKJ06 Eq. 17 kernel (q = 1.5) is the
+      bivariate Cauchy law, so a child's own offspring are spread with scale d_i + d(m_child).
+      The renewal solver is the one the H-JEPA head uses (model_hjepa._solve_volterra_cascade_grid),
+      so (c) and ETASLite share identical cascade arithmetic.
+    * ``decluster_background``: mu_0 (HKJ06 Eq. 14) is estimated jointly with (mu_s, k) by EM as
+      the background-responsibility-weighted histogram (stochastic declustering, Zhuang et al.
+      2002) instead of the histogram of all events (aftershocks included).
     """
 
     def __init__(self, grid, k=None, alpha=0.8, c_days=0.0035, p=1.18, d_km=0.5, q=1.5,
-                 f_d=0.006, b=1.0, m_max=8.0, mu_s=None, smoothing=0.1):
+                 f_d=0.006, b=1.0, m_max=8.0, mu_s=None, smoothing=0.1,
+                 in_window_cascade=True, decluster_background=True, n_volterra_grid=96):
         super().__init__(grid, smoothing)
+        self.in_window_cascade, self.decluster_background = bool(in_window_cascade), bool(decluster_background)
+        self.n_volterra_grid = int(n_volterra_grid)
         if q != 1.5:
             raise ValueError("ETASLite uses the HKJ06 power-law kernel exponent 1.5 (Eq. 17)")
         self.k, self.alpha, self.c_days, self.p, self.d_km, self.q = k, alpha, c_days, p, d_km, q
@@ -132,14 +154,22 @@ class ETASLiteBaseline(HistoricalRateBaseline):
         g = self.grid
         return np.linspace(g.min_lon, g.max_lon, g.n_lon + 1), np.linspace(g.min_lat, g.max_lat, g.n_lat + 1)
 
-    def cell_masses(self, lat, lon, mag) -> np.ndarray:
+    def mean_child_d(self) -> float:
+        """E[d(m)] under P_m (GR with b on [m_d, m_max]): the extra Cauchy scale of a child's offspring."""
+        beta, h = self.b * math.log(10.0), 0.5 * math.log(10.0)
+        dm = self.m_max - self.m_d
+        e_pow = beta / (beta - h) * (1.0 - math.exp(-(beta - h) * dm)) / (1.0 - math.exp(-beta * dm))
+        return float(self.d_km + self.f_d * 0.01 * 10.0 ** (0.5 * self.m_d) * e_pow)
+
+    def cell_masses(self, lat, lon, mag, extra_d_km: float = 0.0) -> np.ndarray:
         """F_i(c): exact mass of parent i's kernel in every cell, shape (n_parents, n_cells),
-        on the local flat projection x = dlon 111.32 cos(lat_i), y = dlat 110.57 km."""
+        on the local flat projection x = dlon 111.32 cos(lat_i), y = dlat 110.57 km.
+        ``extra_d_km`` widens the kernel scale d(m_i) (used for in-window cascade generations)."""
         lat, lon, mag = (np.atleast_1d(np.asarray(v, dtype=float)) for v in (lat, lon, mag))
         lon_e, lat_e = self._cell_edges()
         xe = (lon_e[None, :] - lon[:, None]) * KM_PER_DEG_LON * np.cos(np.radians(lat))[:, None]
         ye = (lat_e[None, :] - lat[:, None]) * KM_PER_DEG_LAT
-        d = self.d_of_m(mag)[:, None, None]
+        d = (self.d_of_m(mag) + float(extra_d_km))[:, None, None]
         G = _pl_quadrant_mass(xe[:, None, :], ye[:, :, None], d)       # (P, n_lat+1, n_lon+1)
         cell = G[:, 1:, 1:] - G[:, :-1, 1:] - G[:, 1:, :-1] + G[:, :-1, :-1]
         return cell.reshape(len(lat), -1)
@@ -175,13 +205,17 @@ class ETASLiteBaseline(HistoricalRateBaseline):
         Target events are the events in the region with m >= m_d in the period; every earlier
         event (any location, m >= m_d) acts as a parent. log L is concave in (mu_s, k); it is
         maximised by EM (Poisson-mixture responsibilities). ``mu_0`` (background cell
-        probabilities, HKJ06 Eq. 14) is ``background_probs`` or, by default, the smoothed
-        histogram of the training events.
+        probabilities, HKJ06 Eq. 14) is ``background_probs`` if given; otherwise, with
+        ``decluster_background`` (default), it is updated in the same EM as the smoothed
+        histogram of the background responsibilities phi_j (stochastic declustering, Zhuang et
+        al. 2002); with ``decluster_background=False`` it is the smoothed histogram of all
+        training events (legacy).
         """
         g = self.grid
         t, lat, lon, mag = self._arrays([e for e in events if e.time < t_end], t_start)
         T = _days(t_end - t_start)
         tgt = (t >= 0.0) & self._in_region(lat, lon)
+        update_mu0 = background_probs is None and self.decluster_background
         if background_probs is None:
             hist = np.bincount(self._cell_of(lat[tgt], lon[tgt]), minlength=g.n_cells).astype(float) + self.smoothing
             mu0 = hist / hist.sum()
@@ -207,7 +241,8 @@ class ETASLiteBaseline(HistoricalRateBaseline):
             y = (lat[jj][:, None] - lat[None, :n_par]) * KM_PER_DEG_LAT
             contrib = rho[None, :n_par] * omori_pdf(dt, self.c_days, self.p) * powerlaw_kernel_density(x, y, dd[None, :n_par])
             S[s0:s0 + len(jj)] = np.where(dt > 0, contrib, 0.0).sum(axis=1)
-        u = mu0[self._cell_of(lat[idx_t], lon[idx_t])] / area[self._cell_of(lat[idx_t], lon[idx_t])]
+        cell_t = self._cell_of(lat[idx_t], lon[idx_t])
+        u = mu0[cell_t] / area[cell_t]
         F_region = np.concatenate([self.cell_masses(lat[s:s + 2048], lon[s:s + 2048], mag[s:s + 2048]).sum(axis=1)
                                    for s in range(0, t.size, 2048)]) if t.size else np.zeros(0)
         comp_k = float(np.sum(rho * (omori_cdf(T - t, self.c_days, self.p)
@@ -219,9 +254,17 @@ class ETASLiteBaseline(HistoricalRateBaseline):
             phi = bg / np.maximum(bg + tr, 1e-300)
             mu_new, k_new = phi.sum() / T, (n - phi.sum()) / max(comp_k, 1e-300)
             done = abs(mu_new - mu_s) <= tol * mu_s and abs(k_new - k) <= tol * max(k, 1e-12)
+            if update_mu0:  # M-step for the background cell probabilities (Zhuang et al. 2002)
+                hist = np.bincount(cell_t, weights=phi, minlength=g.n_cells) + self.smoothing
+                mu0_new = hist / hist.sum()
+                done = done and float(np.abs(mu0_new - mu0).max()) <= tol
+                mu0 = mu0_new
+                u = mu0[cell_t] / area[cell_t]
             mu_s, k = mu_new, k_new
             if done:
                 break
+        if not done:
+            warnings.warn(f"ETASLite EM stopped at max_iter={max_iter} before reaching tol={tol}", stacklevel=2)
         lam = mu_s * u + k * S
         J = np.stack([u, S], axis=1) / lam[:, None]
         info = J.T @ J  # observed information of (mu_s, k)
@@ -232,8 +275,10 @@ class ETASLiteBaseline(HistoricalRateBaseline):
         self.mu_s, self.k, self.mu0 = float(mu_s), float(k), mu0
         self.fit_info = {"mu_s": self.mu_s, "k": self.k, "se_mu_s": float(np.sqrt(cov[0, 0])),
                          "se_k": float(np.sqrt(cov[1, 1])), "loglik": float(np.log(lam).sum() - mu_s * T - k * comp_k),
-                         "n_events": int(n), "T_days": T, "n_iter": it + 1,
-                         "branching_ratio": float(self.k * self.mean_productivity())}
+                         "n_events": int(n), "T_days": T, "n_iter": it + 1, "converged": bool(done),
+                         "branching_ratio": float(self.k * self.mean_productivity()),
+                         "in_window_cascade": self.in_window_cascade,
+                         "decluster_background": bool(update_mu0)}
         return self.fit_info
 
     def mean_productivity(self) -> float:
@@ -250,16 +295,56 @@ class ETASLiteBaseline(HistoricalRateBaseline):
         if self.k is None or self.mu_s is None:
             raise RuntimeError("ETASLiteBaseline: call fit() on a training period first (or pass k and mu_s)")
         pm = self.magnitude_bin_probs()
-        rate = self.mu_s * self.mu0 * float(horizon_days)
+        H = float(horizon_days)
+        cas = self._cascade_grid(H) if self.in_window_cascade else None
+        rate = self.mu_s * self.mu0 * (cas["bg_int_W"] if cas is not None else H)
         if history:
             now = issue_time or history[-1].time
             t, lat, lon, mag = self._arrays([e for e in history if e.time < now], now)
             if t.size:
                 age = -t
-                dpsi = omori_cdf(age + horizon_days, self.c_days, self.p) - omori_cdf(age, self.c_days, self.p)
+                dpsi = omori_cdf(age + H, self.c_days, self.p) - omori_cdf(age, self.c_days, self.p)
                 w = self.k * self.productivity(mag) * dpsi
                 ix = np.flatnonzero(w > 0)
                 for s in range(0, ix.size, 2048):
                     b = ix[s:s + 2048]
                     rate = rate + w[b] @ self.cell_masses(lat[b], lon[b], mag[b])
+                if cas is not None:  # later generations triggered inside the window
+                    wc = self.k * self.productivity(mag) * np.maximum(self._cascade_psi(age, H, cas) - dpsi, 0.0)
+                    ix = np.flatnonzero(wc > 0)
+                    for s in range(0, ix.size, 2048):
+                        b = ix[s:s + 2048]
+                        rate = rate + wc[b] @ self.cell_masses(lat[b], lon[b], mag[b], extra_d_km=cas["d_extra"])
         return rate[:, None] * pm[None, :]
+
+    # ------------------------------------------------------------------ in-window cascade
+    def _cascade_grid(self, horizon_days: float) -> dict:
+        """Renewal solution W on a grid up to the horizon (cached per horizon and fitted n)."""
+        import torch
+        from cvar_psha.eq_jepa.model_hjepa import _eval_volterra_bg_integral, _solve_volterra_cascade_grid
+        n = float(self.k) * self.mean_productivity()
+        if not n < 1.0:
+            raise ValueError(f"ETASLite in-window cascade needs a subcritical branching ratio, got n = {n:.4f}")
+        key = (round(float(horizon_days), 9), n, self.c_days, self.p, self.n_volterra_grid)
+        cache = getattr(self, "_cascade_cache", {})
+        if key not in cache:
+            f64 = lambda v: torch.tensor(float(v), dtype=torch.float64)
+            tau, W, _ = _solve_volterra_cascade_grid(f64(n), f64(self.c_days), f64(self.p),
+                                                     t_max=max(float(horizon_days), 1.0), n_grid=self.n_volterra_grid)
+            bg = float(_eval_volterra_bg_integral(torch.tensor([float(horizon_days)], dtype=torch.float64), tau, W)[0])
+            cache[key] = {"tau": tau, "W": W, "bg_int_W": bg, "n": n, "d_extra": self.mean_child_d()}
+            self._cascade_cache = cache
+        return cache[key]
+
+    def _cascade_psi(self, age: np.ndarray, horizon_days: float, cas: dict) -> np.ndarray:
+        """Psi_i = int_0^Delta W(v) psi(a_i + Delta - v) dv: expected events of all generations in the
+        window per unit direct productivity of a parent of age a_i."""
+        import torch
+        from cvar_psha.eq_jepa.model_hjepa import _eval_volterra_psi
+        out = np.empty(age.size)
+        f64 = lambda v: torch.tensor(float(v), dtype=torch.float64)
+        for s in range(0, age.size, 4096):
+            a = torch.tensor(np.asarray(age[s:s + 4096], dtype=float), dtype=torch.float64)[None, :]
+            out[s:s + 4096] = _eval_volterra_psi(a, torch.tensor([float(horizon_days)], dtype=torch.float64),
+                                                 cas["tau"], cas["W"], f64(self.c_days), f64(self.p))[0].numpy()
+        return out

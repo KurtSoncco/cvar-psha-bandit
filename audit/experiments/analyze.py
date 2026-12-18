@@ -29,6 +29,22 @@ def paired(a, c, label):
     print(f"  {label}: {m:+.3f}, 95% CI [{lo:+.3f}, {hi:+.3f}], ahead in {int((d > 0).sum())}/{len(d)} -> {verdict}")
 
 
+def block_boot(X, Y, N, rng, L=4, reps=10000):
+    """(sum_w X - sum_w Y) / sum_w N averaged over seeds, with a 95% percentile interval from a block
+    bootstrap over test windows (blocks of L consecutive windows) that also resamples seeds.
+    Unlike the t-interval over seeds, it includes the sampling uncertainty of the test catalogue.
+    X: (seeds, windows); Y: (seeds, windows) or (windows,)."""
+    Y = np.broadcast_to(Y, X.shape)
+    n_win = len(N); nb = int(np.ceil(n_win / L)); starts = np.arange(n_win - L + 1); bs = []
+    for _ in range(reps):
+        st = rng.choice(starts, nb); idx = (st[:, None] + np.arange(L)[None]).ravel()[:n_win]
+        ss = rng.integers(0, X.shape[0], X.shape[0])
+        bs.append(((X[ss][:, idx] - Y[ss][:, idx]).sum(1) / N[idx].sum()).mean())
+    point = ((X - Y).sum(1) / N.sum()).mean()
+    lo, hi = np.percentile(bs, [2.5, 97.5])
+    return point, lo, hi, ("BETTER" if lo > 0 else ("WORSE" if hi < 0 else "not resolved"))
+
+
 def lam_of(r):
     w = r["weights"]
     return w["lam"] if w["form"] == "lambda" else w["w"] / (1 + w["w"])
@@ -110,7 +126,12 @@ for fname, title in (
         R = sorted([r for r in rows_c if r.get("H") == H and "a" in r], key=lambda r: r["seed"])
         et = [r for r in rows_c if r.get("H") == H and "d" in r][0]["d"]
         A = np.array([r["a"]["ll_w"] for r in R]); D = np.array(et["ll_w"]); N = np.array(et["n_w"]); n_win = len(N)
-        paired(np.array([r["a"]["ig_per_event"] for r in R]), np.array([r["c"]["ig_per_event"] for r in R]), f"{H:g} d, JEPA - kernel")
+        paired(np.array([r["a"]["ig_per_event"] for r in R]), np.array([r["c"]["ig_per_event"] for r in R]),
+               f"{H:g} d, JEPA - kernel (t-interval over seeds only; test windows held fixed)")
+        Cw = np.array([r["c"]["ll_w"] for r in R])
+        pk, lk, hk, vk = block_boot(A, Cw, N, np.random.default_rng(20261218))
+        print(f"  {H:g} d, JEPA - kernel, block-bootstrap over windows and seeds (review 2026-12-18): "
+              f"{pk:+.4f}, 95% [{lk:+.4f}, {hk:+.4f}] -> {vk}")
         point = ((A - D[None]).sum(1) / N.sum()).mean()
         L = 4; nb = int(np.ceil(n_win / L)); starts = np.arange(n_win - L + 1); bs = []
         for _ in range(10000):

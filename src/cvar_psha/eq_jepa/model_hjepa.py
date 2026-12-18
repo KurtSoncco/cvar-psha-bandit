@@ -387,6 +387,8 @@ class MultiScaleCatalogDataset(Dataset):
         enable_sequence_jepa: bool = False,
         n_grid_lat: int = 20,
         n_grid_lon: int = 22,
+        true_ema_jepa_targets: bool = False,
+        train_end_time: datetime | None = None,
     ):
         sorted_events = sorted(events, key=lambda ev: ev.time)
         filtered = [
@@ -426,6 +428,10 @@ class MultiScaleCatalogDataset(Dataset):
 
         self.enable_spatial_field_jepa = bool(enable_spatial_field_jepa)
         self.enable_sequence_jepa = bool(enable_sequence_jepa)
+        self.true_ema_jepa_targets = bool(true_ema_jepa_targets)
+        self.train_end_days: float | None = (
+            _dt_to_days(train_end_time) if train_end_time is not None else None
+        )
         self.n_grid_lat = int(n_grid_lat)
         self.n_grid_lon = int(n_grid_lon)
         self.n_cells = self.n_grid_lat * self.n_grid_lon
@@ -489,17 +495,11 @@ class MultiScaleCatalogDataset(Dataset):
             p_start = int(np.searchsorted(t, t[s0] - 365.0, side="left"))
             if s1 - 1 <= p_start:
                 continue
-            if (s1 - p_start) > max_lookback_ev + chunk:
-                # Keep largest + most recent parents in [p_start, s1)
-                cand_sl = slice(p_start, s1)
-                # Always keep chunk [s0:s1) plus top-magnitude / recent in [p_start:s0)
-                pre_n = s0 - p_start
-                if pre_n > max_lookback_ev:
-                    scores = mag64[p_start:s0] - 0.5 * np.log10(np.maximum(t[s0] - t[p_start:s0], 1e-3))
-                    keep_pre = np.sort(np.argpartition(scores, -max_lookback_ev)[-max_lookback_ev:]) + p_start
-                    par_idx = np.concatenate([keep_pre, np.arange(s0, s1, dtype=np.int64)])
-                else:
-                    par_idx = np.arange(p_start, s1, dtype=np.int64)
+            pre_n = s0 - p_start
+            if pre_n > max_lookback_ev:
+                scores = mag64[p_start:s0] - 0.5 * np.log10(np.maximum(t[s0] - t[p_start:s0], 1e-3))
+                keep_pre = np.sort(np.argpartition(scores, -max_lookback_ev)[-max_lookback_ev:]) + p_start
+                par_idx = np.concatenate([keep_pre, np.arange(s0, s1, dtype=np.int64)])
             else:
                 par_idx = np.arange(p_start, s1, dtype=np.int64)
 
@@ -1019,6 +1019,52 @@ class MultiScaleCatalogDataset(Dataset):
             sq_ctx, sq_tgt = self._compute_parent_sequence_features(t0, horizon, parent_tokens, mask_p := parent_mask)
             item_out["parent_seq_context"] = torch.from_numpy(sq_ctx)
             item_out["parent_seq_target"] = torch.from_numpy(sq_tgt)
+        if self.true_ema_jepa_targets:
+            t_reg_shift = t0 + max(horizon, self.REGIME_TARGET_DAYS)
+            t_fast_shift = t0 + max(horizon, 7.0)
+            valid_base = True if self.train_end_days is None else (t_tgt <= self.train_end_days + 1e-9)
+            valid_reg = True if self.train_end_days is None else (t_reg_shift <= self.train_end_days + 1e-9)
+            valid_fast = True if self.train_end_days is None else (t_fast_shift <= self.train_end_days + 1e-9)
+
+            if not valid_base:
+                item_out["target_events"] = torch.zeros_like(item_out["target_events"])
+                item_out["target_mask"] = torch.zeros_like(item_out["target_mask"])
+                item_out["future_long_history"] = torch.zeros_like(item_out["future_long_history"])
+                item_out["future_excitation"] = torch.zeros_like(item_out["future_excitation"])
+
+            if valid_reg:
+                fut_reg_ctx = np.stack(
+                    [self._compute_regime_slice(t_reg_shift - w, t_reg_shift) for w in self.REGIME_SCALES_DAYS],
+                    axis=0,
+                )
+            else:
+                fut_reg_ctx = np.zeros_like(regime_context)
+            item_out["future_regime_context"] = torch.from_numpy(fut_reg_ctx)
+            item_out["ssl_valid_base"] = torch.tensor(1.0 if valid_base else 0.0, dtype=torch.float32)
+            item_out["ssl_valid_reg"] = torch.tensor(1.0 if valid_reg else 0.0, dtype=torch.float32)
+            item_out["ssl_valid_fast"] = torch.tensor(1.0 if valid_fast else 0.0, dtype=torch.float32)
+
+            if self.enable_spatial_field_jepa:
+                if valid_fast:
+                    fut_cf_ctx, _, _ = self._compute_cell_field_and_sub_trig(t_fast_shift, horizon)
+                else:
+                    fut_cf_ctx = np.zeros((self.n_cells, self.CELL_FIELD_DIM), dtype=np.float32)
+                item_out["future_cell_field_context"] = torch.from_numpy(fut_cf_ctx)
+                item_out.pop("cell_field_target", None)
+
+            if self.enable_sequence_jepa:
+                if valid_fast:
+                    shifted_parents = parent_tokens.copy()
+                    if n_par > 0:
+                        shifted_parents[:n_par, 0] = shifted_parents[:n_par, 0] + float(t_fast_shift - t0)
+                    fut_sq_ctx, _ = self._compute_parent_sequence_features(
+                        t_fast_shift, horizon, shifted_parents, parent_mask
+                    )
+                else:
+                    fut_sq_ctx = np.zeros((self.max_parents, self.SEQ_CONTEXT_DIM), dtype=np.float32)
+                item_out["future_parent_seq_context"] = torch.from_numpy(fut_sq_ctx)
+                item_out.pop("parent_seq_target", None)
+            item_out.pop("regime_target", None)
         return item_out
 
 
@@ -1053,6 +1099,8 @@ class AnisotropicPPConfig:
     tectonic_floor_additive: bool = True
     enable_spatial_field_jepa: bool = False
     fast_sequence_jepa: bool = False
+    stationary_sub_trig: bool = False
+    s_bg_cap_override: float | None = None
     cell_jepa_dim: int = 6
     seq_jepa_dim: int = 4
     hkj06_d0_km: float = 0.5
@@ -1239,6 +1287,7 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
         self.stat_seq_gain = nn.Parameter(torch.zeros(()))
         self.stat_bval = nn.Parameter(torch.zeros(()))
         self.stat_zone_logits = nn.Parameter(torch.zeros(cfg.n_regime_zones))
+        self.stat_sub_trig_gain = nn.Parameter(torch.zeros(()))
 
         # Low-rank time-varying regime readout reading ONLY the dedicated un-inflated z_reg = z_slow[:, -r_dim:]
         self.regime_proj = nn.Linear(r_dim, r_dim, bias=False)
@@ -1966,7 +2015,11 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
                 z_reg_in = F.pad(z_slow, (0, r_dim - z_slow.shape[-1]))
             u_reg = torch.tanh(self.regime_proj(z_reg_in))  # (B, r_dim) in [-1, 1]
 
-            s_bg_cap = 1.25 if c.enable_spatial_field_jepa else 0.85
+            s_bg_cap = (
+                float(c.s_bg_cap_override)
+                if c.s_bg_cap_override is not None
+                else (1.25 if c.enable_spatial_field_jepa else 0.85)
+            )
             s_bg = s_bg_cap * torch.tanh(self.stat_bg_rate)
             s_seq = 0.55 * torch.tanh(self.stat_seq_gain)
             s_bv = 0.22 * torch.tanh(self.stat_bval)
@@ -2031,6 +2084,13 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
                 mu_bg_cells = daily_bg[:, None] * bg_cell_dist
                 d_zone_dyn = d_zone_16
 
+            # Stationary M 2.0-2.8 sub-threshold Omori baseline (active at z_cell = 0 when stationary_sub_trig=True,
+            # guaranteeing exact nesting between (c_m20) and (a_ssl)/(a_0) across HP-1 and HP-3!)
+            stat_sub_w = (
+                2.20 * torch.tanh(self._psi_pos(self.stat_sub_trig_gain))
+                if c.stationary_sub_trig
+                else mu_bg.new_zeros(())
+            )
             # Track 1: 24 km Spatial-Field JEPA non-negative fault-corridor & sub-M2.8 micro-triggering readout
             if c.enable_spatial_field_jepa and cell_latents is not None:
                 u_cell = torch.tanh(self.cell_proj(cell_latents))  # (B, n_cells, d_cell), == 0 at cell_latents == 0
@@ -2053,7 +2113,9 @@ class AnisotropicPointProcessHead(MmaxFloorMixin, nn.Module):
                 mu_bg = daily_bg
                 bg_cell_dist = (mu_bg_cells / daily_bg[:, None]).clamp_min(1e-12)
                 if sub_trig_mass is not None:
-                    sub_trig_cells = sub_trig_mass.to(mu_bg.dtype).clamp_min(0.0) * pos_c_sub
+                    sub_trig_cells = sub_trig_mass.to(mu_bg.dtype).clamp_min(0.0) * (stat_sub_w + pos_c_sub)
+            elif c.stationary_sub_trig and sub_trig_mass is not None:
+                sub_trig_cells = sub_trig_mass.to(mu_bg.dtype).clamp_min(0.0) * stat_sub_w
 
             # Track 2: Per-parent Sequence-Vitality & Fault-Strike Anisotropy JEPA readout
             if c.fast_sequence_jepa and seq_latents is not None and events is not None and event_mask is not None:
@@ -3310,6 +3372,8 @@ class TwoScaleHJEPAConfig:
     regime_jepa_weight: float = 1.50
     cell_jepa_weight: float = 1.60
     seq_jepa_weight: float = 0.90
+    true_ema_jepa_targets: bool = False
+    ema_force_active_schedule: bool = False
     pp: AnisotropicPPConfig = None  # type: ignore[assignment]
 
     def __post_init__(self):
@@ -3673,7 +3737,10 @@ class TwoScaleHJEPA(nn.Module):
 
         tau_base_eff = float(self.cfg.ema_tau)
         if total_steps is not None and total_steps > 0:
-            tau_base_eff = min(tau_base_eff, max(0.85, 1.0 - 10.0 / float(total_steps)))
+            if self.cfg.true_ema_jepa_targets or self.cfg.ema_force_active_schedule:
+                tau_base_eff = max(0.85, min(0.996, 1.0 - 8.0 / float(total_steps)))
+            else:
+                tau_base_eff = min(tau_base_eff, max(0.85, 1.0 - 10.0 / float(total_steps)))
         tau = ema_momentum(tau_base_eff, step, total_steps)
         pairs = (
             (self.slow_enc, self.tgt_slow_enc),
@@ -3764,41 +3831,86 @@ class TwoScaleHJEPA(nn.Module):
                 batch["future_long_history"],
                 excitation=tgt_exc,
                 target=True,
+                regime_context=batch.get("future_regime_context") if self.cfg.true_ema_jepa_targets else None,
             )
-            tgt_reg = (
-                self.encode_future_regime_target(batch["regime_target"])
-                if "regime_target" in batch
-                else None
-            )
-            tgt_cell = (
-                self.encode_future_cell_target(batch["cell_field_target"])
-                if (z_cell is not None and "cell_field_target" in batch)
-                else None
-            )
-            tgt_seq = (
-                self.encode_future_seq_target(batch["parent_seq_target"][:, : z_seq.shape[1]])
-                if (z_seq is not None and "parent_seq_target" in batch)
-                else None
-            )
+            if self.cfg.true_ema_jepa_targets:
+                tgt_reg = (
+                    self._encode_regime_context(batch["future_regime_context"], target=True)
+                    if "future_regime_context" in batch
+                    else None
+                )
+                fut_ssl_batch: dict[str, torch.Tensor] = {}
+                if "future_cell_field_context" in batch:
+                    fut_ssl_batch["cell_field_context"] = batch["future_cell_field_context"]
+                if "future_parent_seq_context" in batch:
+                    fut_ssl_batch["parent_seq_context"] = batch["future_parent_seq_context"]
+                if "parent_mask" in batch:
+                    fut_ssl_batch["parent_mask"] = batch["parent_mask"]
+                tgt_cell_ema, tgt_seq_ema = (
+                    self.encode_spatial_and_sequence(fut_ssl_batch, target=True)
+                    if fut_ssl_batch
+                    else (None, None)
+                )
+                tgt_cell = tgt_cell_ema if z_cell is not None else None
+                tgt_seq = (
+                    tgt_seq_ema[:, : z_seq.shape[1]]
+                    if (z_seq is not None and tgt_seq_ema is not None)
+                    else None
+                )
+            else:
+                tgt_reg = (
+                    self.encode_future_regime_target(batch["regime_target"])
+                    if "regime_target" in batch
+                    else None
+                )
+                tgt_cell = (
+                    self.encode_future_cell_target(batch["cell_field_target"])
+                    if (z_cell is not None and "cell_field_target" in batch)
+                    else None
+                )
+                tgt_seq = (
+                    self.encode_future_seq_target(batch["parent_seq_target"][:, : z_seq.shape[1]])
+                    if (z_seq is not None and "parent_seq_target" in batch)
+                    else None
+                )
 
         r_dim = self._r_dim
         z_slow_pad = F.pad(z_slow[:, :-r_dim], (0, r_dim))
         tgt_slow_pad = F.pad(tgt_slow[:, :-r_dim], (0, r_dim))
-        loss_jepa_base = self.pred_slow.gaussian_nll(z_slow_pad, tgt_slow_pad, h) + self.pred_fast.gaussian_nll(
-            z_fast, tgt_fast, h
-        )
+        if self.cfg.true_ema_jepa_targets and "ssl_valid_base" in batch:
+            vb = batch["ssl_valid_base"].to(z_slow.dtype)
+            vb_den = vb.sum().clamp_min(1.0)
+            mu_s, ls_s = self.pred_slow(z_slow_pad, h)
+            nll_s = 0.5 * ((tgt_slow_pad - mu_s).pow(2) * torch.exp(-2.0 * ls_s) + 2.0 * ls_s).mean(dim=-1)
+            mu_f, ls_f = self.pred_fast(z_fast, h)
+            nll_f = 0.5 * ((tgt_fast - mu_f).pow(2) * torch.exp(-2.0 * ls_f) + 2.0 * ls_f).mean(dim=-1)
+            loss_jepa_base = ((nll_s + nll_f) * vb).sum() / vb_den
+        else:
+            loss_jepa_base = self.pred_slow.gaussian_nll(z_slow_pad, tgt_slow_pad, h) + self.pred_fast.gaussian_nll(
+                z_fast, tgt_fast, h
+            )
         if tgt_reg is not None:
             z_reg = z_slow[:, -r_dim:]
             h_log = torch.log(h.clamp_min(1e-6))[:, None]
             pred_r = self.pred_reg_head(torch.cat([z_reg, h_log], dim=-1))
-            # Train online target residual weakly toward self-consistency so EMA tgt_reg_tgt_mlp evolves smoothly
-            flat_rt = batch["regime_target"].reshape(batch["regime_target"].shape[0], -1)
-            onl_tgt = flat_rt @ self.reg_tgt_anchor + 0.20 * self.onl_reg_tgt_mlp(flat_rt)
-            loss_jepa_reg = (
-                F.mse_loss(pred_r, tgt_reg)
-                + 0.10 * F.mse_loss(onl_tgt, pred_r.detach())
-                + 0.06 * z_reg.pow(2).mean()  # L2 shrinkage of a deterministic output (not a VIB/KL term)
-            )
+            if self.cfg.true_ema_jepa_targets:
+                vr = batch.get("ssl_valid_reg", torch.ones(z_reg.shape[0], device=z_reg.device)).to(z_reg.dtype)
+                vr_den = vr.sum().clamp_min(1.0)
+                mse_r = ((pred_r - tgt_reg).pow(2).mean(dim=-1) * vr).sum() / vr_den
+                loss_jepa_reg = (
+                    mse_r
+                    + 0.25 * vicreg_anti_collapse_loss(z_reg, target_std=0.45)
+                    + 0.04 * z_reg.pow(2).mean()
+                )
+            else:
+                # Train online target residual weakly toward self-consistency so EMA tgt_reg_tgt_mlp evolves smoothly
+                flat_rt = batch["regime_target"].reshape(batch["regime_target"].shape[0], -1)
+                onl_tgt = flat_rt @ self.reg_tgt_anchor + 0.20 * self.onl_reg_tgt_mlp(flat_rt)
+                loss_jepa_reg = (
+                    F.mse_loss(pred_r, tgt_reg)
+                    + 0.10 * F.mse_loss(onl_tgt, pred_r.detach())
+                    + 0.06 * z_reg.pow(2).mean()  # L2 shrinkage of a deterministic output (not a VIB/KL term)
+                )
             loss_jepa = 0.35 * loss_jepa_base + self.cfg.regime_jepa_weight * loss_jepa_reg
         else:
             loss_jepa_reg = z_slow.new_zeros(())
@@ -3811,11 +3923,31 @@ class TwoScaleHJEPA(nn.Module):
             z_map = z_cell.permute(0, 2, 1).reshape(B_c, dc_c, n_la, n_lo)
             h_map = torch.log(h.clamp_min(1e-6))[:, None, None, None].expand(B_c, 1, n_la, n_lo)
             pred_c = self.pred_cell_net(torch.cat([z_map, h_map], dim=1)).reshape(B_c, dc_c, nc_c).permute(0, 2, 1)
-            cft = batch["cell_field_target"]
-            onl_c_tgt = cft @ self.cell_tgt_anchor + 0.20 * self.onl_cell_tgt_mlp(cft)
-            act_w = 1.0 + 3.0 * (cft[..., 0] > 0.05).to(z_cell.dtype)
-            mse_c = ((pred_c - tgt_cell).pow(2).mean(dim=-1) * act_w).mean()
-            loss_jepa_cell = mse_c + 0.10 * F.mse_loss(onl_c_tgt, pred_c.detach()) + 0.04 * z_cell.pow(2).mean()
+            if self.cfg.true_ema_jepa_targets:
+                vf = batch.get("ssl_valid_fast", torch.ones(B_c, device=z_cell.device)).to(z_cell.dtype)
+                vf_den = vf.sum().clamp_min(1.0)
+                cf_fut = batch["future_cell_field_context"]
+                act_w = 1.0 + 2.5 * (cf_fut[..., 2] > 0.05).to(z_cell.dtype)
+                per_win_c = ((pred_c - tgt_cell).pow(2).mean(dim=-1) * act_w).mean(dim=-1)
+                mse_c = (per_win_c * vf).sum() / vf_den
+                # Subsample active + random cell embeddings for VICReg variance/covariance anti-collapse
+                z_c_flat = z_cell.reshape(-1, dc_c)
+                if z_c_flat.shape[0] > 512:
+                    stride_c = max(1, z_c_flat.shape[0] // 512)
+                    z_c_sub = z_c_flat[::stride_c]
+                else:
+                    z_c_sub = z_c_flat
+                loss_jepa_cell = (
+                    mse_c
+                    + 0.30 * vicreg_anti_collapse_loss(z_c_sub, target_std=0.45)
+                    + 0.03 * z_cell.pow(2).mean()
+                )
+            else:
+                cft = batch["cell_field_target"]
+                onl_c_tgt = cft @ self.cell_tgt_anchor + 0.20 * self.onl_cell_tgt_mlp(cft)
+                act_w = 1.0 + 3.0 * (cft[..., 0] > 0.05).to(z_cell.dtype)
+                mse_c = ((pred_c - tgt_cell).pow(2).mean(dim=-1) * act_w).mean()
+                loss_jepa_cell = mse_c + 0.10 * F.mse_loss(onl_c_tgt, pred_c.detach()) + 0.04 * z_cell.pow(2).mean()
             loss_jepa = loss_jepa + self.cfg.cell_jepa_weight * loss_jepa_cell
 
         loss_jepa_seq = z_slow.new_zeros(())
@@ -3823,13 +3955,30 @@ class TwoScaleHJEPA(nn.Module):
             p_mk_s = batch.get("parent_mask", batch["event_mask"])[:, : z_seq.shape[1]].to(z_seq.dtype)
             h_seq = torch.log(h.clamp_min(1e-6))[:, None, None].expand(z_seq.shape[0], z_seq.shape[1], 1)
             pred_s = self.pred_seq_net(torch.cat([z_seq, h_seq], dim=-1))
-            pst = batch["parent_seq_target"][:, : z_seq.shape[1]]
-            onl_s_tgt = pst @ self.seq_tgt_anchor + 0.20 * self.onl_seq_tgt_mlp(pst)
-            denom_s = p_mk_s.sum().clamp_min(1.0)
-            mse_s = ((pred_s - tgt_seq).pow(2).mean(dim=-1) * p_mk_s).sum() / denom_s
-            mse_s_onl = ((onl_s_tgt - pred_s.detach()).pow(2).mean(dim=-1) * p_mk_s).sum() / denom_s
-            vib_s = (z_seq.pow(2).mean(dim=-1) * p_mk_s).sum() / denom_s  # L2 shrinkage, not a VIB/KL term
-            loss_jepa_seq = mse_s + 0.10 * mse_s_onl + 0.04 * vib_s
+            if self.cfg.true_ema_jepa_targets:
+                vf_s = batch.get("ssl_valid_fast", torch.ones(z_seq.shape[0], device=z_seq.device)).to(z_seq.dtype)[:, None]
+                eff_mk_s = p_mk_s * vf_s
+                denom_s = eff_mk_s.sum().clamp_min(1.0)
+                mse_s = ((pred_s - tgt_seq).pow(2).mean(dim=-1) * eff_mk_s).sum() / denom_s
+                act_s_bool = (p_mk_s > 0.5)
+                z_s_act = z_seq[act_s_bool]
+                if z_s_act.shape[0] > 512:
+                    z_s_act = z_s_act[:: max(1, z_s_act.shape[0] // 512)]
+                vic_s = (
+                    0.30 * vicreg_anti_collapse_loss(z_s_act, target_std=0.45)
+                    if z_s_act.shape[0] >= 8
+                    else z_seq.new_zeros(())
+                )
+                vib_s = (z_seq.pow(2).mean(dim=-1) * p_mk_s).sum() / p_mk_s.sum().clamp_min(1.0)
+                loss_jepa_seq = mse_s + vic_s + 0.03 * vib_s
+            else:
+                pst = batch["parent_seq_target"][:, : z_seq.shape[1]]
+                onl_s_tgt = pst @ self.seq_tgt_anchor + 0.20 * self.onl_seq_tgt_mlp(pst)
+                denom_s = p_mk_s.sum().clamp_min(1.0)
+                mse_s = ((pred_s - tgt_seq).pow(2).mean(dim=-1) * p_mk_s).sum() / denom_s
+                mse_s_onl = ((onl_s_tgt - pred_s.detach()).pow(2).mean(dim=-1) * p_mk_s).sum() / denom_s
+                vib_s = (z_seq.pow(2).mean(dim=-1) * p_mk_s).sum() / denom_s  # L2 shrinkage, not a VIB/KL term
+                loss_jepa_seq = mse_s + 0.10 * mse_s_onl + 0.04 * vib_s
             loss_jepa = loss_jepa + self.cfg.seq_jepa_weight * loss_jepa_seq
 
         fc_w = float(getattr(self, "_fc_w", 1.0))

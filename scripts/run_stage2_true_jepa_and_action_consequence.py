@@ -610,6 +610,7 @@ def train_seed_suite(
     dim_fast: int = 128,
     n_comp: int = 40,
     return_models: bool = False,
+    skip_a0: bool = False,
 ) -> dict[str, Any]:
     """Train matched ``(a_ssl)``, ``(a_0)``, and ``(c_m20)`` on a single seed on ``device`` (GPU)."""
     items = payload["items"]
@@ -760,98 +761,103 @@ def train_seed_suite(
     # ------------------------------------------------------------------
     # 2. (a_0): Matched-Input / Matched-Encoder / Matched-Budget Likelihood-Only Ablation (jepa_w = 0.0)
     # ------------------------------------------------------------------
-    t0_a0 = time.time()
-    torch.manual_seed(seed)
-    np.random.seed(seed)
-    m_a0 = TwoScaleHJEPA(
-        TwoScaleHJEPAConfig(
-            dim_slow=dim_slow,
-            dim_fast=dim_fast,
-            jepa_loss_weight=0.0,
-            vicreg_weight=0.0,
-            sigreg_weight=0.0,
-            true_ema_jepa_targets=True,
-            pp=copy_pp_cfg(pp_cfg_ssl),
+    if skip_a0:
+        time_a0 = 0.0
+        rates_a0 = rates_ssl
+        res_a0 = dict(res_ssl)
+    else:
+        t0_a0 = time.time()
+        torch.manual_seed(seed)
+        np.random.seed(seed)
+        m_a0 = TwoScaleHJEPA(
+            TwoScaleHJEPAConfig(
+                dim_slow=dim_slow,
+                dim_fast=dim_fast,
+                jepa_loss_weight=0.0,
+                vicreg_weight=0.0,
+                sigreg_weight=0.0,
+                true_ema_jepa_targets=True,
+                pp=copy_pp_cfg(pp_cfg_ssl),
+            )
         )
-    )
-    _warmstart_anisotropic_components(m_a0, items, tr_idx, seed=seed)
-    # Break exact-zero symmetry on residual readout weights (N(0, 0.01)) so likelihood gradients reach
-    # encoders from step 1 while altering initial predictions by < 0.5%!
-    with torch.no_grad():
-        gen_init = torch.Generator().manual_seed(seed + 404)
-        for mod_res in (
-            m_a0.pp_head.bg_rate_res,
-            m_a0.pp_head.bg_zone_res,
-            m_a0.pp_head.trig_gain_res,
-            m_a0.pp_head.bval_res,
-            m_a0.pp_head.cell_bg_prop_res,
-            m_a0.pp_head.cell_bg_nuc_res,
-            m_a0.pp_head.cell_sub_trig_res,
-            m_a0.pp_head.cell_bval_res,
-            m_a0.pp_head.seq_vital_res,
-            m_a0.pp_head.seq_aniso_res,
-        ):
-            mod_res.weight.copy_(0.01 * torch.randn(mod_res.weight.shape, generator=gen_init))
-    m_a0.to(device)
-    head_a0 = [p for n, p in m_a0.pp_head.named_parameters() if "disp_r" not in n and p.requires_grad]
-    enc_a0 = [
-        p for n, p in m_a0.named_parameters()
-        if "disp_r" not in n and not n.startswith("pp_head.") and not n.startswith("tgt_") and not n.startswith("pred_") and p.requires_grad
-    ]
-    params_a0 = head_a0 + enc_a0
-    epochs_a0 = epochs_stage1 + epochs_readout
-    opt_a0 = torch.optim.AdamW(
-        [{"params": head_a0, "lr": 0.008}, {"params": enc_a0, "lr": lr}],
-        weight_decay=1e-4,
-    )
-    sched_a0 = torch.optim.lr_scheduler.CosineAnnealingLR(opt_a0, T_max=epochs_a0, eta_min=8e-4)
-    perm_a0 = torch.Generator().manual_seed(seed + 2000)
+        _warmstart_anisotropic_components(m_a0, items, tr_idx, seed=seed)
+        # Break exact-zero symmetry on residual readout weights (N(0, 0.01)) so likelihood gradients reach
+        # encoders from step 1 while altering initial predictions by < 0.5%!
+        with torch.no_grad():
+            gen_init = torch.Generator().manual_seed(seed + 404)
+            for mod_res in (
+                m_a0.pp_head.bg_rate_res,
+                m_a0.pp_head.bg_zone_res,
+                m_a0.pp_head.trig_gain_res,
+                m_a0.pp_head.bval_res,
+                m_a0.pp_head.cell_bg_prop_res,
+                m_a0.pp_head.cell_bg_nuc_res,
+                m_a0.pp_head.cell_sub_trig_res,
+                m_a0.pp_head.cell_bval_res,
+                m_a0.pp_head.seq_vital_res,
+                m_a0.pp_head.seq_aniso_res,
+            ):
+                mod_res.weight.copy_(0.01 * torch.randn(mod_res.weight.shape, generator=gen_init))
+        m_a0.to(device)
+        head_a0 = [p for n, p in m_a0.pp_head.named_parameters() if "disp_r" not in n and p.requires_grad]
+        enc_a0 = [
+            p for n, p in m_a0.named_parameters()
+            if "disp_r" not in n and not n.startswith("pp_head.") and not n.startswith("tgt_") and not n.startswith("pred_") and p.requires_grad
+        ]
+        params_a0 = head_a0 + enc_a0
+        epochs_a0 = epochs_stage1 + epochs_readout
+        opt_a0 = torch.optim.AdamW(
+            [{"params": head_a0, "lr": 0.008}, {"params": enc_a0, "lr": lr}],
+            weight_decay=1e-4,
+        )
+        sched_a0 = torch.optim.lr_scheduler.CosineAnnealingLR(opt_a0, T_max=epochs_a0, eta_min=8e-4)
+        perm_a0 = torch.Generator().manual_seed(seed + 2000)
 
-    # End-to-end marginal CSEP proper-scoring optimization at matched total epoch & batch=32 budget with jepa_w = 0
-    for _ in range(epochs_a0):
-        m_a0.train()
-        perm = torch.randperm(n_tr, generator=perm_a0)
-        for s0 in range(0, n_tr, batch_size):
-            sl = perm[s0 : s0 + batch_size].tolist()
-            sl_t = torch.tensor(sl, dtype=torch.long, device=device)
-            b_sub = _collate_subset(tr_items, sl, device)
-            zs0, zf0 = m_a0.encode(
-                b_sub["events"],
-                b_sub["event_mask"],
-                b_sub["long_history"],
-                b_sub.get("excitation"),
-                regime_context=b_sub.get("regime_context"),
-            )
-            zc0, zsq0 = m_a0.encode_spatial_and_sequence(b_sub, target=False)
-            par0 = m_a0.pp_head(
-                zs0,
-                zf0,
-                h_all[sl_t],
-                events=p_ev_all[sl_t],
-                event_mask=p_mk_all[sl_t],
-                cell_latents=zc0,
-                sub_trig_mass=sub_all[sl_t],
-                seq_latents=zsq0,
-            )
-            rates0 = m_a0.pp_head.grid_rates(
-                par0, mag_e_t, precomputed_iso=(f1_iso_tr[sl_t], fc_iso_tr[sl_t])
-            ).clamp_min(1e-12)
-            y_b = obs_tr_t[sl_t]
-            nll0 = -(y_b * torch.log(rates0) - rates0).sum(dim=(1, 2)).mean() / h_d
-            sec0 = m_a0.pp_head.secular_moment_rate_nm_yr(par0).mean()
-            lr0 = torch.log(sec0.clamp_min(1e12) / m_a0.cfg.pp.target_moment_rate_nm_yr)
-            mom0 = F.relu(math.log(0.5) - lr0).pow(2) + F.relu(lr0 - math.log(1.6)).pow(2)
-            loss_a0 = nll0 + 0.25 * m_a0.pp_head.regime_modulation_penalty(par0) + m_a0.cfg.moment_budget_weight * mom0
-            opt_a0.zero_grad()
-            loss_a0.backward()
-            torch.nn.utils.clip_grad_norm_(params_a0, 2.0)
-            opt_a0.step()
-        sched_a0.step()
+        # End-to-end marginal CSEP proper-scoring optimization at matched total epoch & batch=32 budget with jepa_w = 0
+        for _ in range(epochs_a0):
+            m_a0.train()
+            perm = torch.randperm(n_tr, generator=perm_a0)
+            for s0 in range(0, n_tr, batch_size):
+                sl = perm[s0 : s0 + batch_size].tolist()
+                sl_t = torch.tensor(sl, dtype=torch.long, device=device)
+                b_sub = _collate_subset(tr_items, sl, device)
+                zs0, zf0 = m_a0.encode(
+                    b_sub["events"],
+                    b_sub["event_mask"],
+                    b_sub["long_history"],
+                    b_sub.get("excitation"),
+                    regime_context=b_sub.get("regime_context"),
+                )
+                zc0, zsq0 = m_a0.encode_spatial_and_sequence(b_sub, target=False)
+                par0 = m_a0.pp_head(
+                    zs0,
+                    zf0,
+                    h_all[sl_t],
+                    events=p_ev_all[sl_t],
+                    event_mask=p_mk_all[sl_t],
+                    cell_latents=zc0,
+                    sub_trig_mass=sub_all[sl_t],
+                    seq_latents=zsq0,
+                )
+                rates0 = m_a0.pp_head.grid_rates(
+                    par0, mag_e_t, precomputed_iso=(f1_iso_tr[sl_t], fc_iso_tr[sl_t])
+                ).clamp_min(1e-12)
+                y_b = obs_tr_t[sl_t]
+                nll0 = -(y_b * torch.log(rates0) - rates0).sum(dim=(1, 2)).mean() / h_d
+                sec0 = m_a0.pp_head.secular_moment_rate_nm_yr(par0).mean()
+                lr0 = torch.log(sec0.clamp_min(1e12) / m_a0.cfg.pp.target_moment_rate_nm_yr)
+                mom0 = F.relu(math.log(0.5) - lr0).pow(2) + F.relu(lr0 - math.log(1.6)).pow(2)
+                loss_a0 = nll0 + 0.25 * m_a0.pp_head.regime_modulation_penalty(par0) + m_a0.cfg.moment_budget_weight * mom0
+                opt_a0.zero_grad()
+                loss_a0.backward()
+                torch.nn.utils.clip_grad_norm_(params_a0, 2.0)
+                opt_a0.step()
+            sched_a0.step()
 
-    time_a0 = time.time() - t0_a0
-    rates_a0, lat_a0 = evaluate_model_rates_and_latents(m_a0, te_items, device)
-    res_a0 = score_forecast(rates_a0, obs_eval, base_eval)
-    res_a0["latent_fast"] = latent_collapse_diagnostics(lat_a0["z_fast"])
+        time_a0 = time.time() - t0_a0
+        rates_a0, lat_a0 = evaluate_model_rates_and_latents(m_a0, te_items, device)
+        res_a0 = score_forecast(rates_a0, obs_eval, base_eval)
+        res_a0["latent_fast"] = latent_collapse_diagnostics(lat_a0["z_fast"])
 
     # ------------------------------------------------------------------
     # 3. (c_m20): Matched-Capacity & Sub-Threshold-Omori Constant-Latent Baseline
@@ -1470,7 +1476,9 @@ def run_lecun_action_consequence_suite(
                     HazardScenarioCache(hc.sa_g, hc.z_gm, hc.weights, hc.expected_count * 3.2, r_disp=hc.r_disp)
                     for _ in range(4)
                 ]
-                mac_act = mpc.plan_multistep_mpc(bel_macro, hc_seq, cvar_caps=[0.14] * 4)["recommended_action"]
+                mac_act = mpc.plan_meso_rollout(
+                    bel_macro, hc_seq, horizon=4, cvar_cap=0.14, include_inspections=False
+                )["selected_action"]
                 voi_d = mpc.compute_inspection_voi(bel_meso, ACTION_NAME_TO_ID["inspect_shm_ndt"], hc, cvar_cap=0.08)
                 meso_insp = bool(voi_d["net_voi"] > 0.0)
                 fast_act = mpc.plan_meso_operational(bel_fast, hc, cvar_cap=0.075)["selected_action"]
@@ -2003,7 +2011,32 @@ def run_stage2_all(
             t_c0 = time.time()
             pay = build_stage2_dataset_payload(ev_list, tr_dates, te_dates, 7.0, CA_BOX, context_mag_min=2.0, true_ema_jepa_targets=True)
             pay["is_pos_c3"] = (c_name == "Pos_C3_plus")
-            etas_b = fit_and_eval_b0_b1_etas(ev_list, tr_dates[0], te_dates, 7.0, pay)
+            existing_ctrl_json = out_dir / "stage2_controls_summary.json"
+            if ("controls" not in stages) and c_name == "Pos_C3_plus" and existing_ctrl_json.exists():
+                ctrl_saved = json.loads(existing_ctrl_json.read_text(encoding="utf-8"))
+                b1_fi_c3 = ctrl_saved["Pos_C3_plus"]["models"]["B1_ml_etas_m20"]["fit_info"]
+                ev_m20_c3 = [e for e in ev_list if e.magnitude >= 2.0 and e.depth_km <= 60.0]
+                b1_fast_c3 = ETASLiteBaseline(
+                    pay["grid"],
+                    alpha=float(b1_fi_c3["alpha"]),
+                    c_days=float(b1_fi_c3["c_days"]),
+                    p=float(b1_fi_c3["p"]),
+                    b=float(b1_fi_c3["b"]),
+                    in_window_cascade=True,
+                    decluster_background=True,
+                    m_d=2.0,
+                    fit_kernel_params=False,
+                    max_branching_ratio=float(b1_fi_c3["max_branching_ratio"]) if b1_fi_c3.get("max_branching_ratio") is not None else 0.97,
+                )
+                b1_fast_c3.target_thin_ratio = float(b1_fi_c3["target_thin_ratio"]) if b1_fi_c3.get("target_thin_ratio") is not None else None
+                b1_fast_c3.fit(ev_m20_c3, tr_dates[0], te_dates[0])
+                r_b1_c3 = b1_fast_c3.predict_windows(ev_m20_c3, te_dates, 7.0)
+                etas_b = {
+                    "b0_ml_m28": {"score": {"ig_per_event": ctrl_saved["Pos_C3_plus"]["models"]["B0_ml_etas_m28"]["ig"]}, "fit_info": ctrl_saved["Pos_C3_plus"]["models"]["B0_ml_etas_m28"]["fit_info"], "rates": r_b1_c3},
+                    "b1_ml_m20": {"score": score_forecast(r_b1_c3, pay["obs_eval"], pay["base"]), "fit_info": b1_fi_c3, "rates": r_b1_c3},
+                }
+            else:
+                etas_b = fit_and_eval_b0_b1_etas(ev_list, tr_dates[0], te_dates, 7.0, pay)
             print(
                 f"  [{c_name}] events_m20={len(ev_list)} B0_ml={etas_b['b0_ml_m28']['score']['ig_per_event']:.4f} "
                 f"(n={etas_b['b0_ml_m28']['fit_info']['branching_ratio']:.3f}) "
@@ -2022,7 +2055,16 @@ def run_stage2_all(
             seed_runs = []
             for s in range(n_s_eff):
                 keep_m = (c_name == "Pos_C3_plus" and s == 0)
-                sr = train_seed_suite(pay, CA_BOX, s, epochs_stage1, epochs_readout, dev, return_models=keep_m)
+                sr = train_seed_suite(
+                    pay,
+                    CA_BOX,
+                    s,
+                    epochs_stage1,
+                    epochs_readout,
+                    dev,
+                    return_models=keep_m,
+                    skip_a0=("controls" not in stages),
+                )
                 seed_runs.append(sr)
                 print(
                     f"    [{c_name} seed={s}] a_ssl={sr['a_ssl']['ig_per_event']:.4f} "
@@ -2075,13 +2117,107 @@ def run_stage2_all(
         tr_dates_ca = rolling_dates(datetime(1984, 1, 1, tzinfo=timezone.utc), datetime(2015, 11, 20, tzinfo=timezone.utc), 14.0)
         val_start_ca = datetime(2016, 1, 1, tzinfo=timezone.utc)
         grid_ca = RegionGrid(**CA_BOX, n_lat=20, n_lon=22, magnitude_edges=MAG_EDGES)
-        print("  Fitting B0 (M>=2.8) and B1 (M>=2.0) ML ETAS once on 1984-2015 training catalog...", flush=True)
-        fitted_etas_ca = fit_b0_b1_etas_models(ev_ca_pre19, tr_dates_ca[0], val_start_ca, grid_ca)
-
-        gate_b_out: dict[str, Any] = {"split": "train_1984_2015_val_2016_2018_strictly_pre_2019", "horizons": {}}
         ckpt_dir = out_dir / "checkpoints"
         ckpt_dir.mkdir(parents=True, exist_ok=True)
-        h_specs = (("H1", 1.0, 3.5), ("H7", 7.0, 7.0)) if run_full_gate_b else (("H7", 7.0, 7.0),)
+        existing_gb_json = out_dir / "stage2_gate_b_validation_summary.json"
+        existing_h7_ckpt = ckpt_dir / "stage2_true_ema_jepa_H7_seed0.pt"
+
+        if (not run_full_gate_b) and existing_gb_json.exists() and existing_h7_ckpt.exists():
+            print("  Reusing saved Lambda H7 checkpoint + B1 fit_info (zero redundant 185k-event Nelder-Mead refit!)...", flush=True)
+            gb_saved = json.loads(existing_gb_json.read_text(encoding="utf-8"))
+            b1_fi = gb_saved["horizons"]["H7"]["models"]["B1_ml_etas_m20"]["fit_info"]
+            val_dates_h7 = rolling_dates(datetime(2016, 1, 1, tzinfo=timezone.utc), datetime(2018, 11, 20, tzinfo=timezone.utc), 7.0)
+            pay_ca = build_stage2_dataset_payload(
+                ev_ca_pre19, tr_dates_ca, val_dates_h7, 7.0, CA_BOX, context_mag_min=2.0, true_ema_jepa_targets=True
+            )
+            ev_m20_ca = [e for e in ev_ca_pre19 if e.magnitude >= 2.0 and e.depth_km <= 60.0]
+            b1_fast = ETASLiteBaseline(
+                grid_ca,
+                alpha=float(b1_fi["alpha"]),
+                c_days=float(b1_fi["c_days"]),
+                p=float(b1_fi["p"]),
+                b=float(b1_fi["b"]),
+                in_window_cascade=True,
+                decluster_background=True,
+                m_d=2.0,
+                fit_kernel_params=False,
+                max_branching_ratio=float(b1_fi["max_branching_ratio"]) if b1_fi.get("max_branching_ratio") is not None else 0.97,
+            )
+            b1_fast.target_thin_ratio = float(b1_fi["target_thin_ratio"]) if b1_fi.get("target_thin_ratio") is not None else None
+            b1_fast.fit(ev_m20_ca, tr_dates_ca[0], val_start_ca)
+            rates_b1_h7 = b1_fast.predict_windows(ev_m20_ca, val_dates_h7, 7.0)
+
+            ck_obj = torch.load(existing_h7_ckpt, map_location=dev, weights_only=False)
+            c_dict = dict(ck_obj["cfg"])
+            pp_dict = dict(c_dict.pop("pp"))
+            m_ssl_h7 = TwoScaleHJEPA(TwoScaleHJEPAConfig(**c_dict, pp=AnisotropicPPConfig(**pp_dict))).to(dev)
+            m_ssl_h7.load_state_dict(ck_obj["state_dict"])
+            m_ssl_h7.eval()
+
+            # Fit fast constant-latent (c_m20) readout (16 epochs on precomputed tensors, <4s) for HP-1
+            tr_items_ca = pay_ca["items"][: int(pay_ca["n_train"])]
+            te_items_ca = pay_ca["items"][int(pay_ca["n_train"]) :]
+            pp_cfg_c_ca = replace(
+                m_ssl_h7.cfg.pp,
+                enable_spatial_field_jepa=False,
+                fast_sequence_jepa=False,
+                stationary_sub_trig=True,
+                s_bg_cap_override=1.25,
+            )
+            m_c_h7 = TwoScaleHJEPA(TwoScaleHJEPAConfig(dim_slow=m_ssl_h7.cfg.dim_slow, dim_fast=m_ssl_h7.cfg.dim_fast, pp=pp_cfg_c_ca))
+            _warmstart_anisotropic_components(m_c_h7, pay_ca["items"], list(range(int(pay_ca["n_train"]))), seed=0)
+            m_c_h7.to(dev)
+            f1_iso_ca, fc_iso_ca = _precompute_parent_iso_cells(m_c_h7.pp_head, tr_items_ca, dev)
+            obs_tr_ca = _build_obs_train_grid(tr_items_ca, CA_BOX, dev)
+            p_ev_ca = torch.stack([it["parent_events"] for it in tr_items_ca]).to(dev)
+            p_mk_ca = torch.stack([it["parent_mask"] for it in tr_items_ca]).to(dev)
+            h_ca = torch.stack([it["horizon_days"] for it in tr_items_ca]).to(dev)
+            sub_ca = torch.stack([it["sub_trig_mass"] for it in tr_items_ca]).to(dev)
+            mag_e_ca = torch.tensor(MAG_EDGES, dtype=torch.float32, device=dev)
+            zs_z = torch.zeros((1, m_c_h7.cfg.dim_slow), device=dev)
+            zf_z = torch.zeros((1, m_c_h7.cfg.dim_fast), device=dev)
+            p_c_ca = [p for n, p in m_c_h7.pp_head.named_parameters() if "disp_r" not in n and p.requires_grad]
+            opt_c_ca = torch.optim.AdamW(p_c_ca, lr=0.008, weight_decay=1e-4)
+            perm_ca = torch.Generator().manual_seed(1000)
+            n_tr_ca = len(tr_items_ca)
+            m_c_h7.pp_head.train()
+            for _ in range(epochs_readout):
+                perm = torch.randperm(n_tr_ca, generator=perm_ca)
+                for s0 in range(0, n_tr_ca, 64):
+                    sl_t = torch.tensor(perm[s0 : s0 + 64].tolist(), dtype=torch.long, device=dev)
+                    bsz = int(sl_t.numel())
+                    par_c = m_c_h7.pp_head(zs_z.expand(bsz, -1), zf_z.expand(bsz, -1), h_ca[sl_t], events=p_ev_ca[sl_t], event_mask=p_mk_ca[sl_t], sub_trig_mass=sub_ca[sl_t])
+                    rcb = m_c_h7.pp_head.grid_rates(par_c, mag_e_ca, precomputed_iso=(f1_iso_ca[sl_t], fc_iso_ca[sl_t])).clamp_min(1e-12)
+                    yb = obs_tr_ca[sl_t]
+                    nll_c = -(yb * torch.log(rcb) - rcb).sum(dim=(1, 2)).mean() / 7.0
+                    sec_c = m_c_h7.pp_head.secular_moment_rate_nm_yr(par_c).mean()
+                    lrc = torch.log(sec_c.clamp_min(1e12) / m_c_h7.cfg.pp.target_moment_rate_nm_yr)
+                    mom_c = F.relu(math.log(0.5) - lrc).pow(2) + F.relu(lrc - math.log(1.6)).pow(2)
+                    lc = nll_c + 0.25 * m_c_h7.pp_head.regime_modulation_penalty(par_c) + m_c_h7.cfg.moment_budget_weight * mom_c
+                    opt_c_ca.zero_grad()
+                    lc.backward()
+                    torch.nn.utils.clip_grad_norm_(p_c_ca, 2.0)
+                    opt_c_ca.step()
+            rates_jepa_h7, tr_lat_h7 = evaluate_model_rates_and_latents(m_ssl_h7, te_items_ca, dev)
+            _, tr_lat_only = evaluate_model_rates_and_latents(m_ssl_h7, tr_items_ca, dev)
+            ca_h7_retained = {
+                "model_ssl": m_ssl_h7,
+                "model_c": m_c_h7,
+                "z_slow_train_mean": torch.from_numpy(tr_lat_only["z_slow"].mean(axis=0, keepdims=True)),
+                "payload": pay_ca,
+                "rates_jepa": rates_jepa_h7,
+                "rates_b1": rates_b1_h7,
+                "obs_eval": pay_ca["obs_eval"],
+                "grid": pay_ca["grid"],
+            }
+            h_specs = ()
+            fitted_etas_ca = {}
+        else:
+            print("  Fitting B0 (M>=2.8) and B1 (M>=2.0) ML ETAS once on 1984-2015 training catalog...", flush=True)
+            fitted_etas_ca = fit_b0_b1_etas_models(ev_ca_pre19, tr_dates_ca[0], val_start_ca, grid_ca)
+            h_specs = (("H1", 1.0, 3.5), ("H7", 7.0, 7.0)) if run_full_gate_b else (("H7", 7.0, 7.0),)
+
+        gate_b_out: dict[str, Any] = {"split": "train_1984_2015_val_2016_2018_strictly_pre_2019", "horizons": {}}
 
         for h_tag, h_days, val_stride in h_specs:
             t_h0 = time.time()
@@ -2196,6 +2332,10 @@ def run_stage2_all(
         (out_dir / "stage2_lecun_probes_summary.json").write_text(json.dumps(lecun_out, indent=2), encoding="utf-8")
         report["lecun_probes"] = lecun_out
 
+    if "gate_b_val" not in stages and (out_dir / "stage2_gate_b_validation_summary.json").exists():
+        report["gate_b_validation"] = json.loads((out_dir / "stage2_gate_b_validation_summary.json").read_text(encoding="utf-8"))
+    if "controls" not in stages and (out_dir / "stage2_controls_summary.json").exists():
+        report["controls"] = json.loads((out_dir / "stage2_controls_summary.json").read_text(encoding="utf-8"))
     report["total_runtime_s"] = round(time.time() - master_t0, 2)
     report["completed_at_utc"] = datetime.now(timezone.utc).isoformat()
     (out_dir / "stage2_master_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")

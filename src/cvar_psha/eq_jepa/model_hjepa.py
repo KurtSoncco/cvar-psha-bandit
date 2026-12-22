@@ -3371,6 +3371,10 @@ class TwoScaleHJEPA(nn.Module):
         self.tgt_pp_head.requires_grad_(False)
 
         # Multi-scale 16-zone ETAS-innovation VIB regime encoder & non-collapsing spatial-harmonic target
+        # Review 2026-12-18 (audit/H9_REVIEW.md): despite the name, z_reg is not a variational information
+        # bottleneck. reg_head is a deterministic nn.Linear (no stochastic encoder, no KL rate term); z_reg is
+        # limited only by its dimension (regime_dim), the L2 penalty 0.06 * z_reg^2 in loss(), tanh in the head
+        # and regime_modulation_penalty.
         _rng_reg = torch.get_rng_state()
         n_reg_scales = len(MultiScaleCatalogDataset.REGIME_SCALES_DAYS)
         n_zones = cfg.pp.n_regime_zones
@@ -3529,7 +3533,14 @@ class TwoScaleHJEPA(nn.Module):
         return torch.where(event_mask.any(dim=1, keepdim=True), pooled, self.empty_token.expand_as(pooled))
 
     def encode_future_regime_target(self, regime_target: torch.Tensor) -> torch.Tensor:
-        """Non-collapsing spatial-harmonic + EMA target embedding of post-t0 innovation slice (no LayerNorm noise inflation)."""
+        """Non-collapsing spatial-harmonic + EMA target embedding of post-t0 innovation slice (no LayerNorm noise inflation).
+
+        Review 2026-12-18: the target is mainly a FIXED linear map (reg_tgt_anchor, a QR basis of global-rate,
+        N-S, E-W and quadrupole harmonics) of hand-built future counts (16 zones x [log background rate,
+        background share, log triggered rate] on [t0, t0 + max(H, 28 d))), plus 0.2 x a small EMA MLP. Fitting
+        it is supervised forecasting of future zone counts, not prediction of a learned EMA-encoder latent as in
+        I-JEPA/BYOL; the EMA copies of the context regime encoder never enter this target.
+        """
         self.tgt_reg_tgt_mlp.train(False)
         flat = regime_target.reshape(regime_target.shape[0], -1)
         return flat @ self.reg_tgt_anchor + 0.20 * self.tgt_reg_tgt_mlp(flat)
@@ -3638,6 +3649,13 @@ class TwoScaleHJEPA(nn.Module):
         Scales ``tau_base`` to ``min(cfg.ema_tau, max(0.85, 1 - 10 / total_steps))`` in small-sample
         regimes so ``prod_{k=1}^K tau_k <= exp(-5) < 0.007`` (<0.7% initial random weights remaining,
         fixing small-sample target stagnation where tau_base=0.992 over ~300 steps left >50% random init).
+
+        Review 2026-12-18: the rule only changes tau_base when total_steps < 1250 (1 - 10/K < 0.992). The H9
+        Look #1/#2 runs (K = 1596) and the JEPA ablations (K = 1456) keep tau_base = 0.992, so the rule has no
+        effect there (the "naive fixed EMA" ablation reproduces the full model exactly). With the cosine ramp,
+        tau_base = 0.992 and K = 308 give prod tau_k = 0.29 (0.084 for constant tau), not 0.54; and the target
+        starts as a copy of the online network, so the product measures memory of the initial weights, not
+        "random init remaining".
         """
         from cvar_psha.eq_jepa.model import ema_momentum
 
@@ -3767,7 +3785,7 @@ class TwoScaleHJEPA(nn.Module):
             loss_jepa_reg = (
                 F.mse_loss(pred_r, tgt_reg)
                 + 0.10 * F.mse_loss(onl_tgt, pred_r.detach())
-                + 0.06 * z_reg.pow(2).mean()
+                + 0.06 * z_reg.pow(2).mean()  # L2 shrinkage of a deterministic output (not a VIB/KL term)
             )
             loss_jepa = 0.35 * loss_jepa_base + self.cfg.regime_jepa_weight * loss_jepa_reg
         else:
@@ -3798,7 +3816,7 @@ class TwoScaleHJEPA(nn.Module):
             denom_s = p_mk_s.sum().clamp_min(1.0)
             mse_s = ((pred_s - tgt_seq).pow(2).mean(dim=-1) * p_mk_s).sum() / denom_s
             mse_s_onl = ((onl_s_tgt - pred_s.detach()).pow(2).mean(dim=-1) * p_mk_s).sum() / denom_s
-            vib_s = (z_seq.pow(2).mean(dim=-1) * p_mk_s).sum() / denom_s
+            vib_s = (z_seq.pow(2).mean(dim=-1) * p_mk_s).sum() / denom_s  # L2 shrinkage, not a VIB/KL term
             loss_jepa_seq = mse_s + 0.10 * mse_s_onl + 0.04 * vib_s
             loss_jepa = loss_jepa + self.cfg.seq_jepa_weight * loss_jepa_seq
 

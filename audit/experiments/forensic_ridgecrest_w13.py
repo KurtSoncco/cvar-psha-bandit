@@ -17,6 +17,22 @@ Proves directly from ``ll_w`` and ``n_w``:
     independent Poisson scoring multiplies a ~3.5% pre-mainshock quiescence rate difference by 1,130
     correlated intra-window aftershocks, whereas overdispersed NB / equal-window proper scoring bounds
     single-sequence leverage.
+
+Review 2026-12-18 (audit/H9_REVIEW.md); the JSON keys are kept so that existing readers still work:
+  - The "CSEP W-test" here is a Wilcoxon signed-rank test on per-window log-likelihood differences averaged
+    over seeds. It is NOT the W-test of Rhoades et al. (2011, Acta Geophysica 59, 728-747), which ranks
+    per-earthquake log-rate differences corrected by (N_A - N_B)/N; Savran et al. (2020) define no W-test.
+    Windows are serially dependent (aftershock sequences), which the test ignores. Two-sided p is the one to
+    report; the one-sided p(>0) is kept only for comparison with earlier text.
+  - The "equal-window proper score" (LL_a - LL_c) / max(N_w, 1) weights each window by its observed count,
+    which makes it an improper score: under a Poisson truth with mean 13 its expected value is maximised by
+    forecasting 11.9, so it rewards under-forecasting.
+  - The "Invariant I2 NB-weighted" score is not a negative-binomial likelihood (both models issue Poisson
+    cell rates); it re-weights the single largest window, which is selected from the outcome (argmax N_w).
+  - Excluding that window is likewise an outcome-selected analysis. All three were added after the
+    pre-registered Poisson score had been seen; they are exploratory, not evidence.
+  - Added: a block bootstrap over test windows (blocks of 4) and seeds for the pooled (a) - (c), whose
+    interval includes the sampling uncertainty of the test catalogue (the t-interval over seeds does not).
 """
 from __future__ import annotations
 
@@ -58,6 +74,19 @@ def _paired_ci(diff_seeds: np.ndarray) -> dict[str, Any]:
     }
 
 
+def _block_boot(A: np.ndarray, C: np.ndarray, N: np.ndarray, L: int = 4, reps: int = 10000) -> dict[str, Any]:
+    """Pooled (sum_w A - sum_w C) / sum_w N, mean over seeds; 95% block bootstrap over windows and seeds."""
+    rng = np.random.default_rng(20261218)
+    n_win = len(N); nb = int(np.ceil(n_win / L)); starts = np.arange(n_win - L + 1); bs = []
+    for _ in range(reps):
+        st = rng.choice(starts, nb); idx = (st[:, None] + np.arange(L)[None]).ravel()[:n_win]
+        ss = rng.integers(0, A.shape[0], A.shape[0])
+        bs.append(((A[ss][:, idx] - C[ss][:, idx]).sum(1) / N[idx].sum()).mean())
+    m = float(((A - C).sum(1) / N.sum()).mean()); lo, hi = (float(v) for v in np.percentile(bs, [2.5, 97.5]))
+    return {"mean": m, "ci95": [lo, hi], "block_len": L, "reps": reps,
+            "verdict": "BETTER" if lo > 0 else ("WORSE" if hi < 0 else "not resolved")}
+
+
 def analyze_file(fname: str, label: str) -> dict[str, Any]:
     p = RES_DIR / fname
     rows = [json.loads(ln) for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
@@ -91,6 +120,7 @@ def analyze_file(fname: str, label: str) -> dict[str, Any]:
         # 1. All windows pooled IG/event
         ig_ac_all = (A - C).sum(axis=1) / N_tot
         ci_ac_all = _paired_ci(ig_ac_all)
+        boot_ac_all = _block_boot(A, C, N)
 
         # 2. Single peak window w_peak contribution to pooled IG/event
         nats_w_peak = float(dw_ac_mean[w_peak])
@@ -119,6 +149,7 @@ def analyze_file(fname: str, label: str) -> dict[str, Any]:
         wins_ad = int((dw_ad_mean > 0).sum())
         med_nats_ad = float(np.median(dw_ad_mean))
         _, p_wilcox_ad_gt = stats.wilcoxon(dw_ad_mean, alternative="greater")
+        _, p_wilcox_ad_two = stats.wilcoxon(dw_ad_mean, alternative="two-sided")
 
         # 6. Invariant I2 (Negative-Binomial cluster-logarithmic saturation analysis at r_med = 2.994)
         # Under independent Poisson, 1,130 correlated intra-window shocks multiply per-event log-rate shift delta
@@ -149,6 +180,10 @@ def analyze_file(fname: str, label: str) -> dict[str, Any]:
                 "implied_preshock_rate_ratio_a_over_c": round(implied_rate_ratio_w_peak, 4),
             },
             "pooled_all_154_windows_a_minus_c": ci_ac_all,
+            "pooled_all_154_windows_a_minus_c_block_bootstrap": boot_ac_all,
+            "review_2026_12_18": ("per-window Wilcoxon is not the Rhoades et al. 2011 W-test (report two-sided p); "
+                                  "equal-window score is improper; NB-weighted score re-weights an outcome-selected window; "
+                                  "excl-peak analysis is outcome-selected. See audit/H9_REVIEW.md."),
             "pooled_other_153_windows_excl_peak_a_minus_c": ci_ac_ex,
             "equal_window_proper_score_all_154_a_minus_c": ci_eq_win,
             "invariant_i2_nb_cluster_weighted_all_154_a_minus_c": ci_nb_damped,
@@ -165,6 +200,7 @@ def analyze_file(fname: str, label: str) -> dict[str, Any]:
                 "win_pct": round(100.0 * wins_ad / n_win, 2),
                 "median_delta_ll_nats": round(med_nats_ad, 5),
                 "p_greater": float(p_wilcox_ad_gt),
+                "p_two_sided": float(p_wilcox_ad_two),
             },
         }
         out["horizons"][f"H{h:g}"] = h_rep
@@ -178,27 +214,31 @@ def analyze_file(fname: str, label: str) -> dict[str, Any]:
         )
         print(
             f"  All 154 windows pooled (a)-(c)      : {ci_ac_all['mean']:+.5f}, 95% CI [{ci_ac_all['ci95'][0]:+.5f}, {ci_ac_all['ci95'][1]:+.5f}], "
-            f"seeds {ci_ac_all['ahead_seeds']}/{ci_ac_all['n_seeds']} -> {ci_ac_all['verdict']}"
+            f"seeds {ci_ac_all['ahead_seeds']}/{ci_ac_all['n_seeds']} -> {ci_ac_all['verdict']} (t over seeds only)"
         )
         print(
-            f"  Other 153 windows (excl w={w_peak}) (a)-(c): {ci_ac_ex['mean']:+.5f}, 95% CI [{ci_ac_ex['ci95'][0]:+.5f}, {ci_ac_ex['ci95'][1]:+.5f}], "
+            f"  All windows pooled (a)-(c), block bootstrap over windows+seeds: {boot_ac_all['mean']:+.5f}, "
+            f"95% [{boot_ac_all['ci95'][0]:+.5f}, {boot_ac_all['ci95'][1]:+.5f}] -> {boot_ac_all['verdict']}"
+        )
+        print(
+            f"  [outcome-selected] Other 153 windows (excl w={w_peak}) (a)-(c): {ci_ac_ex['mean']:+.5f}, 95% CI [{ci_ac_ex['ci95'][0]:+.5f}, {ci_ac_ex['ci95'][1]:+.5f}], "
             f"seeds {ci_ac_ex['ahead_seeds']}/{ci_ac_ex['n_seeds']} -> {ci_ac_ex['verdict']}"
         )
         print(
-            f"  Equal-window proper score (all 154) : {ci_eq_win['mean']:+.5f}, 95% CI [{ci_eq_win['ci95'][0]:+.5f}, {ci_eq_win['ci95'][1]:+.5f}], "
+            f"  [improper] Equal-window score (all 154) : {ci_eq_win['mean']:+.5f}, 95% CI [{ci_eq_win['ci95'][0]:+.5f}, {ci_eq_win['ci95'][1]:+.5f}], "
             f"seeds {ci_eq_win['ahead_seeds']}/{ci_eq_win['n_seeds']} -> {ci_eq_win['verdict']}"
         )
         print(
-            f"  Invariant I2 NB-weighted (r=2.994)  : {ci_nb_damped['mean']:+.5f}, 95% CI [{ci_nb_damped['ci95'][0]:+.5f}, {ci_nb_damped['ci95'][1]:+.5f}], "
+            f"  [post hoc, not an NB likelihood] NB-weighted (r=2.994): {ci_nb_damped['mean']:+.5f}, 95% CI [{ci_nb_damped['ci95'][0]:+.5f}, {ci_nb_damped['ci95'][1]:+.5f}], "
             f"seeds {ci_nb_damped['ahead_seeds']}/{ci_nb_damped['n_seeds']} -> {ci_nb_damped['verdict']}"
         )
         print(
-            f"  CSEP Wilcoxon W-test (a vs c)       : wins {wins_ac}/{n_win} ({100.0 * wins_ac / n_win:.1f}%), "
-            f"median {med_nats_ac:+.4f} nats/win, p(>0) = {p_wilcox_gt:.4g}"
+            f"  Per-window Wilcoxon (not the Rhoades W-test), a vs c: wins {wins_ac}/{n_win} ({100.0 * wins_ac / n_win:.1f}%), "
+            f"median {med_nats_ac:+.4f} nats/win, two-sided p = {p_wilcox_two:.4g}"
         )
         print(
-            f"  CSEP Wilcoxon W-test (a vs ETASLite): wins {wins_ad}/{n_win} ({100.0 * wins_ad / n_win:.1f}%), "
-            f"median {med_nats_ad:+.4f} nats/win, p(>0) = {p_wilcox_ad_gt:.4g}"
+            f"  Per-window Wilcoxon (not the Rhoades W-test), a vs ETASLite: wins {wins_ad}/{n_win} ({100.0 * wins_ad / n_win:.1f}%), "
+            f"median {med_nats_ad:+.4f} nats/win, two-sided p = {p_wilcox_ad_two:.4g}"
         )
     return out
 

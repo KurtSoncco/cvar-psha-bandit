@@ -1,0 +1,530 @@
+spec_version: "0.1.0"
+label: "EQ-JEPA L0-L1 Seismicity & Complete-ETAS Multiverse Audit"
+description: >-
+  Multiverse evaluation and methodological decision specification for the H9
+  (2019-2024 California), Gate B (2016-2018 California validation), and First-Look
+  Blind Gate C (2024-2026 California and 2018-2025 CSEP Italy) seismicity forecast
+  benchmarks under the AGENTS.md section 0 research-integrity protocol and PR #5
+  (sreenath/h9-review). Separates multi-generation Volterra cascades, stochastic
+  declustering, in-window background spatial spreading, sub-threshold M >= 2.0
+  parent information parity, and test-catalogue block-bootstrap uncertainty.
+tags:
+  - statistical-seismology
+  - etas
+  - jepa
+  - csep
+  - research-integrity
+
+inputs:
+  ca_catalog_1981_2024:
+    path: experiments/iter3/california_1981_2024_m2_catalog.csv
+    description: "USGS ComCat California M >= 2.0 earthquake catalogue (1981-2024)."
+  ca_blind_2021_2026:
+    path: experiments/blind_2026/california_2021_2026_m18_prospective_blind.csv
+    description: "Prospective post-cutoff USGS ComCat California M >= 1.8 catalogue (2021-2026, blind test 2024-04 to 2026-03)."
+  italy_blind_2005_2025:
+    path: experiments/blind_2026/italy_ingv_2005_2025_m18_blind.csv
+    description: "Out-of-region INGV FDSN Italy M >= 1.8 earthquake catalogue (2005-2025, blind test 2018-2025)."
+  h9_look1_perwindow:
+    path: audit/experiments/results/h9_decomposed_1984_s7_lam085_2019_2024.jsonl
+    description: "Stored per-window log-likelihoods for H9 Look #1 (1984-2018 train, 2019-2024 test, 8 seeds)."
+  h9_look2_perwindow:
+    path: audit/experiments/results/h9_tectonic_floor_1984_s7_2019_2024.jsonl
+    description: "Stored per-window log-likelihoods for exploratory H9 Look #2 (additive tectonic floor, 8 seeds)."
+  h9_locked_2006_perwindow:
+    path: audit/experiments/results/h9_decomposed_locked_2019_2024.jsonl
+    description: "Stored per-window log-likelihoods for 2006-2018 start H9 decomposed locked run (8 seeds)."
+  h9_repo2006_perwindow:
+    path: audit/experiments/results/h9_decomposed_repo2006_w020_2019_2024.jsonl
+    description: "Stored per-window log-likelihoods for 2006-2018 start H9 w=0.20 run (8 seeds)."
+  gate_b_summary:
+    path: audit/experiments/results/nextgen_gate_b_validation_summary.json
+    description: "Frozen pre-2019 California validation summary (1984-2015 train -> 2016-2018 validation)."
+  gate_b_perwindow:
+    path: audit/experiments/results/nextgen_gate_b_ep18_progress.jsonl
+    description: "Raw per-seed, per-window log-likelihoods for Gate B 2016-2018 California validation."
+  gate_c_first_look:
+    path: audit/experiments/results/nextgen_blind_gate_c_first_look.json
+    description: "First-look Blind Gate C evaluation output executed once at pre-registered commit 74296e2."
+
+decisions:
+  etas_cascade_mode:
+    label: "ETAS multi-generation cascade and background declustering"
+    rationale: >-
+      First-generation HKJ06 Eq. 9 forecasting omits secondary and subsequent
+      aftershocks triggered inside the forecast window, under-forecasting active
+      sequences. Complete ETES solves the Helmstetter-Sornette Volterra renewal
+      equation and estimates background cell probabilities via stochastic declustering EM.
+    options:
+      complete:
+        label: "Complete ETES (in-window Volterra cascade + declustered EM background)"
+        description: "Multi-generation Volterra renewal cascade plus Zhuang et al. (2002) EM background responsibilities."
+        insights: [volterra_secondary_cascades, npp_benchmark_vs_etas]
+      cascade_only:
+        label: "In-window Volterra cascade with undeclustered background histogram"
+        description: "Isolates the multi-generation cascade contribution from stochastic background declustering."
+        insights: [volterra_secondary_cascades]
+      legacy_first_gen:
+        label: "Legacy first-generation-only direct offspring + undeclustered histogram"
+        description: "Reproduces pre-PR-#5 stored ETASLite baseline numbers for harness verification and attribution."
+
+  etas_background_cascade_spread:
+    label: "Spatial spreading of in-window background cascades"
+    rationale: >-
+      Tests PR #5's spatial approximation where descendants of background events
+      nucleating inside [t0, t0 + H) remain inside their birth cell versus spreading
+      across cell boundaries via the expected child Cauchy kernel d_extra = E[d(m)].
+    options:
+      in_cell_local:
+        label: "In-cell local background cascade (PR #5 default)"
+        description: "Keeps mu_s * mu_0 * int_0^H W(v) dv inside each birth cell."
+      cauchy_convolved:
+        label: "Cell-centroid single-scale Cauchy-convolved background cascade"
+        description: "Convolves higher-generation background cascade excess (int_0^H W - H) from cell centroids with scale E[d(m)] (note: cell-centroid single-scale sensitivity test; uniform-in-cell quadrature spills ~3.4x more mass across cell edges)."
+        insights: [volterra_secondary_cascades]
+
+  etas_parent_cutoff:
+    label: "Minimum parent earthquake magnitude cutoff for ETAS conditioning"
+    rationale: >-
+      Next-Gen EQ-JEPA (a) ingests sub-threshold M >= 2.0 seismicity while scoring
+      on M >= 2.8 CSEP target bins. Comparing M >= 2.8 ETAS against M >= 2.0 ETAS
+      (marginalized onto M >= 2.8 target bins) quantifies how much sub-threshold
+      parent history improves ETAS itself.
+    options:
+      m28_target_matched:
+        label: "Target-matched M >= 2.8 parent and fitting cutoff"
+        description: "Standard CSEP M >= 2.8 parent and target threshold."
+        insights: [npp_benchmark_vs_etas]
+      m20_subthreshold_matched:
+        label: "Information-matched M >= 2.0 parent and cascade cutoff projected to M >= 2.8"
+        description: "Fits and cascades ETASLite over M >= 2.0 events and projects thinned GR rates onto M >= 2.8 bins."
+        insights: [npp_benchmark_vs_etas]
+
+  uncertainty_interval:
+    label: "Forecast difference uncertainty estimator"
+    rationale: >-
+      Intervals over training seeds alone hold the test earthquake catalogue fixed.
+      Moving-block bootstrap over test windows accounts for temporal clustering of
+      aftershock sequences; joint window+seed resampling includes both sources.
+    options:
+      window_seed_block_bootstrap:
+        label: "Joint 4-window moving-block + seed bootstrap (10,000 replicates)"
+        description: "Resamples consecutive 4-window blocks and training seeds simultaneously (AGENTS.md §0 Rule 7)."
+      window_only_block_bootstrap:
+        label: "6-window moving-block bootstrap on seed-averaged log-likelihoods (2,000 replicates)"
+        description: "Matches the block-bootstrap estimator used in scripts/run_nextgen_jepa_experiments.py at 74296e2."
+      seed_only_t_interval:
+        label: "Student-t interval across training seeds only"
+        excluded: "Holds the test earthquake catalogue fixed and ignores serial dependence across test windows; violates AGENTS.md §0 Rule 7."
+
+  primary_proper_score:
+    label: "Primary forecast comparison scoring rule"
+    rationale: >-
+      Forecast rankings must rest on pre-registered strictly proper / consistent
+      scoring rules rather than post-hoc count-normalized or outcome-selected weights.
+    options:
+      event_pooled_poisson_ig:
+        label: "Event-pooled CSEP space-rate-magnitude Poisson Information Gain (nats/event)"
+        description: "Sum of gridded Poisson log-likelihood differences divided by total observed target events."
+        insights: [strictly_consistent_elicitable_scoring]
+      equal_window_per_obs_count:
+        label: "Per-window log-likelihood divided by observed window count max(N_w, 1)"
+        excluded: "Dividing each window's log-likelihood difference by its realized count N_w is an improper score that rewards under-forecasting (AGENTS.md §0 Rule 8)."
+      outcome_selected_peak_reweighting:
+        label: "Post-hoc exclusion or NB-downweighting of peak outcome window argmax(N_w)"
+        excluded: "Selecting or down-weighting Ridgecrest window w=13 based on its realized event count is post-hoc outcome selection (AGENTS.md §0 Rule 8)."
+
+universes:
+  baseline:
+    label: "Complete M>=2.8 ETASLite + joint window-seed block bootstrap (AGENTS.md §0 baseline)"
+    description: "PR #5 primary complete ETASLite baseline with joint 4-window and seed block bootstrap."
+    decisions:
+      etas_cascade_mode: complete
+      etas_background_cascade_spread: in_cell_local
+      etas_parent_cutoff: m28_target_matched
+      uncertainty_interval: window_seed_block_bootstrap
+      primary_proper_score: event_pooled_poisson_ig
+
+  legacy_etaslite:
+    label: "Legacy 1st-generation ETASLite (historical harness reproduction)"
+    description: "Reproduces pre-PR-#5 1st-generation-only ETASLite numbers across H9, Gate B, and Blind Gate C."
+    derived_from: baseline
+    decisions:
+      etas_cascade_mode: legacy_first_gen
+
+  cascade_only_undeclustered:
+    label: "Volterra cascade with undeclustered background histogram"
+    description: "Isolates multi-generation in-window cascade gain from stochastic background declustering."
+    derived_from: baseline
+    decisions:
+      etas_cascade_mode: cascade_only
+
+  cauchy_bg_cascade:
+    label: "Complete ETASLite with cross-cell Cauchy background cascade spreading"
+    description: "Tests sensitivity to PR #5's in-cell background cascade approximation."
+    derived_from: baseline
+    decisions:
+      etas_background_cascade_spread: cauchy_convolved
+
+  m20_info_matched_etas:
+    label: "Complete ETASLite conditioned on M>=2.0 sub-threshold seismicity"
+    description: "Gives ETASLite the same M>=2.0 parent threshold as Next-Gen EQ-JEPA (a), marginalized to M>=2.8 bins."
+    derived_from: baseline
+    decisions:
+      etas_parent_cutoff: m20_subthreshold_matched
+
+  window_only_ci:
+    label: "Complete M>=2.8 ETASLite with 6-window seed-averaged block bootstrap"
+    description: "Compares 6-window seed-averaged block bootstrap against joint 4-window + seed resampling."
+    derived_from: baseline
+    decisions:
+      uncertainty_interval: window_only_block_bootstrap
+
+outputs:
+  h9_retest_eval:
+    label: "H9 2019-2024 California ETAS re-test"
+    description: "Evaluates all four stored 2019-2024 H9 runs (Look #1, Look #2, locked_2006, repo2006_w020) against the universe's ETAS configuration."
+    type: data
+    format: json
+    inputs:
+      - ca_catalog_1981_2024
+      - h9_look1_perwindow
+      - h9_look2_perwindow
+      - h9_locked_2006_perwindow
+      - h9_repo2006_perwindow
+    decisions:
+      - etas_cascade_mode
+      - etas_background_cascade_spread
+      - etas_parent_cutoff
+      - uncertainty_interval
+      - primary_proper_score
+    recipe:
+      command: >-
+        .venv/Scripts/python.exe scripts/astra_h9_etas_retest.py
+        --catalog {inputs.ca_catalog_1981_2024}
+        --look1 {inputs.h9_look1_perwindow}
+        --look2 {inputs.h9_look2_perwindow}
+        --locked2006 {inputs.h9_locked_2006_perwindow}
+        --repo2006 {inputs.h9_repo2006_perwindow}
+        --etas-cascade-mode {decisions.etas_cascade_mode}
+        --bg-cascade-spread {decisions.etas_background_cascade_spread}
+        --parent-cutoff {decisions.etas_parent_cutoff}
+        --uncertainty-interval {decisions.uncertainty_interval}
+        --proper-score {decisions.primary_proper_score}
+        --out {output}
+
+  gate_bc_etas_eval:
+    label: "Gate B (2016-2018 CA) & Blind Gate C (2024-2026 CA, 2018-2025 Italy) ETAS evaluation"
+    description: "Evaluates stored Next-Gen EQ-JEPA Gate B and Blind Gate C forecasts against the universe's ETAS configuration."
+    type: data
+    format: json
+    inputs:
+      - ca_catalog_1981_2024
+      - ca_blind_2021_2026
+      - italy_blind_2005_2025
+      - gate_b_summary
+      - gate_b_perwindow
+      - gate_c_first_look
+    decisions:
+      - etas_cascade_mode
+      - etas_background_cascade_spread
+      - etas_parent_cutoff
+      - uncertainty_interval
+      - primary_proper_score
+    recipe:
+      command: >-
+        .venv/Scripts/python.exe scripts/astra_gate_bc_etas_eval.py
+        --ca-catalog {inputs.ca_catalog_1981_2024}
+        --ca-blind {inputs.ca_blind_2021_2026}
+        --italy-blind {inputs.italy_blind_2005_2025}
+        --gate-b-summary {inputs.gate_b_summary}
+        --gate-b-perwindow {inputs.gate_b_perwindow}
+        --gate-c-summary {inputs.gate_c_first_look}
+        --etas-cascade-mode {decisions.etas_cascade_mode}
+        --bg-cascade-spread {decisions.etas_background_cascade_spread}
+        --parent-cutoff {decisions.etas_parent_cutoff}
+        --uncertainty-interval {decisions.uncertainty_interval}
+        --proper-score {decisions.primary_proper_score}
+        --out {output}
+
+  multiverse_comparison:
+    label: "Cross-universe ETAS & EQ-JEPA comparison table"
+    description: "Side-by-side summary table comparing all six universes across H9, Gate B, Prospective CA, and CSEP Italy."
+    type: table
+    format: csv
+    inputs:
+      - h9_retest_eval#baseline
+      - h9_retest_eval#legacy_etaslite
+      - h9_retest_eval#cascade_only_undeclustered
+      - h9_retest_eval#cauchy_bg_cascade
+      - h9_retest_eval#m20_info_matched_etas
+      - h9_retest_eval#window_only_ci
+      - gate_bc_etas_eval#baseline
+      - gate_bc_etas_eval#legacy_etaslite
+      - gate_bc_etas_eval#cascade_only_undeclustered
+      - gate_bc_etas_eval#cauchy_bg_cascade
+      - gate_bc_etas_eval#m20_info_matched_etas
+      - gate_bc_etas_eval#window_only_ci
+    recipe:
+      command: >-
+        .venv/Scripts/python.exe scripts/astra_multiverse_summary.py
+        --h9-baseline {inputs.h9_retest_eval#baseline}
+        --h9-legacy-etaslite {inputs.h9_retest_eval#legacy_etaslite}
+        --h9-cascade-only-undeclustered {inputs.h9_retest_eval#cascade_only_undeclustered}
+        --h9-cauchy-bg-cascade {inputs.h9_retest_eval#cauchy_bg_cascade}
+        --h9-m20-info-matched-etas {inputs.h9_retest_eval#m20_info_matched_etas}
+        --h9-window-only-ci {inputs.h9_retest_eval#window_only_ci}
+        --gbc-baseline {inputs.gate_bc_etas_eval#baseline}
+        --gbc-legacy-etaslite {inputs.gate_bc_etas_eval#legacy_etaslite}
+        --gbc-cascade-only-undeclustered {inputs.gate_bc_etas_eval#cascade_only_undeclustered}
+        --gbc-cauchy-bg-cascade {inputs.gate_bc_etas_eval#cauchy_bg_cascade}
+        --gbc-m20-info-matched-etas {inputs.gate_bc_etas_eval#m20_info_matched_etas}
+        --gbc-window-only-ci {inputs.gate_bc_etas_eval#window_only_ci}
+        --out {output}
+
+  stage3_l2l5_physics_and_probes:
+    label: "Stage 3 L2-L5 Physical Action-Consequence & Zero-Shot 752-Row IDA Probes (Built-Once)"
+    description: >-
+      Built-once local CPU evaluation of feasible-cap L5 multi-asset MPC allocation (AC-1),
+      adaptive Gauss-Legendre quadrature-differential martingale VoI under VIOLATION_SCALE = 10^6 (AC-2),
+      real-MFIS-pretrained single-evaluator 2x2 TailJEPA x CriticJEPA ablation at N in {256, 384} (AC-3),
+      and zero-shot transfer of the ergodic L2-L3 3-story MDOF surrogate onto all 752 real California
+      record x Sa(0.60s) IDA ground-truth rows with zero spectra.npz training leakage.
+    type: data
+    format: json
+    recipe:
+      command: >-
+        .venv/Scripts/python.exe scripts/run_stage3_from_scratch_benchmark.py
+        --suite l2l5_cpu
+        --ac3-reps 3
+        --out {output}
+
+  stage3_exploratory_rolling_and_gatec_eval:
+    label: "Stage 3 From-Scratch Disjoint-Block JEPA vs B1_ml Exploratory & Rolling-Origin Benchmark (Built-Once)"
+    description: >-
+      Built-once GPU evaluation (exploratory under held git push per AGENTS.md §0 Rules 1, 2, 9)
+      training 100% from scratch with Disjoint-Block Causal Temporal JEPA (0.0% pre-t0 overlap,
+      shared Stage-1 representation across H=1 d and H=7 d) and float64-exact B1_ml-nested
+      anisotropic parent-rupture readouts across synthetic controls (Neg-M20, Drift-M20, Pos-C3+),
+      1984-2015 -> 2016-2018 California dev + continuous realized-earthquake AC-4, all 6 contiguous
+      non-overlapping 3-year 1998-2015 California folds, and exploratory Look #2 disambiguation
+      on 2024-2026 California and 2018-2025 CSEP Italy.
+    type: data
+    format: json
+    inputs:
+      - ca_catalog_1981_2024
+      - ca_blind_2021_2026
+      - italy_blind_2005_2025
+      - gate_bc_etas_eval#baseline
+    recipe:
+      command: >-
+        .venv/Scripts/python.exe scripts/run_stage3_from_scratch_benchmark.py
+        --suite full_exploratory_l0
+        --device cuda
+        --seeds 8
+        --epochs-stage1 40
+        --epochs-readout 32
+        --ca-catalog {inputs.ca_catalog_1981_2024}
+        --ca-blind {inputs.ca_blind_2021_2026}
+        --italy-blind {inputs.italy_blind_2005_2025}
+        --gate-bc-baseline {inputs.gate_bc_etas_eval#baseline}
+        --out {output}
+
+prior_insights:
+  volterra_secondary_cascades:
+    label: "ETAS global sequences compound all secondary aftershock generations"
+    claim: >-
+      An ETAS forecast over a finite window must compound secondary and subsequent
+      aftershock generations triggered inside the window rather than counting only
+      direct first-generation offspring of pre-issue events.
+    evidence:
+      - doi: "10.48550/arXiv.cond-mat/0109318"
+        quote:
+          exact: >-
+            Starting with a mainshock at time t = 0 that triggers aftershocks according to the local Omori law, that in turn trigger their own aftershocks and so on, we study the seismicity rate of the global aftershock sequence composed of all the secondary and subsequent aftershock sequences.
+        location: {value: "page=1"}
+
+  npp_benchmark_vs_etas:
+    label: "Neural point processes require full-strength ETAS benchmarks on matched catalogues"
+    claim: >-
+      When evaluated without data leakage against a full-strength ETAS model on
+      standardized California earthquake catalogues, existing neural point processes
+      do not outperform ETAS from architecture alone.
+    evidence:
+      - doi: "10.48550/arXiv.2410.08226"
+        quote:
+          exact: >-
+            Benchmarking experiments, using both log-likelihood and generative evaluation metrics widely recognised in seismology, show that none of the five NPPs tested outperform ETAS.
+        location: {value: "page=1"}
+
+  ijepa_representation_prediction:
+    label: "JEPA predicts target representations rather than fixed hand-built count targets"
+    claim: >-
+      A self-supervised Joint-Embedding Predictive Architecture predicts learned
+      target-encoder representations from context representations, distinguishing it
+      from supervised regression onto fixed future count projections.
+    evidence:
+      - doi: "10.48550/arXiv.2301.08243"
+        quote:
+          exact: >-
+            The idea behind I-JEPA is simple: from a single context block, predict the representations of various target blocks in the same image.
+        location: {value: "page=1"}
+
+  vib_variational_bound:
+    label: "Variational Information Bottleneck requires variational inference over a stochastic encoder"
+    claim: >-
+      A Variational Information Bottleneck (VIB) constructs a variational lower bound
+      on the information bottleneck objective via stochastic reparameterization and a
+      KL rate term, unlike a deterministic linear layer with L2 weight shrinkage.
+    evidence:
+      - doi: "10.48550/arXiv.1612.00410"
+        quote:
+          exact: >-
+            In this paper, we propose to use variational inference to construct a lower bound on the IB objective in Equation 3. We call the resulting method VIB (variational information bottleneck).
+        location: {value: "page=2"}
+
+  strictly_consistent_elicitable_scoring:
+    label: "Forecast comparisons require strictly consistent scoring functions"
+    claim: >-
+      Valid forecast ranking requires a strictly consistent (proper) scoring function
+      whose expected loss is uniquely minimized by the true functional, ruling out
+      improper outcome-weighted ratios.
+    evidence:
+      - doi: "10.48550/arXiv.1503.08123"
+        quote:
+          exact: >-
+            A statistical functional, such as the mean or the median, is called elicitable if there is a scoring function or loss function such that the correct forecast of the functional is the unique minimizer of the expected score. Such scoring functions are called strictly consistent for the functional.
+        location: {value: "page=1"}
+
+  psis_heavy_tail_instability:
+    label: "Heavy-tailed importance ratios destabilize tail Monte Carlo estimators"
+    claim: >-
+      Poor proposal approximations create heavy right tails in importance ratios with
+      potentially infinite variance, necessitating Pareto-smoothed importance sampling
+      k-hat diagnostics in L4 tail risk certification.
+    evidence:
+      - doi: "10.48550/arXiv.1507.02646"
+        quote:
+          exact: >-
+            When the proposal distribution is a poor approximation to the target distribution, the distribution of importance ratios can have a heavy right tail. This can lead to unstable importance weighted estimates, sometimes with infinite variance.
+        location: {value: "page=2"}
+
+findings:
+  h9_complete_etas_closes_apparent_gain:
+    label: "H9 2019-2024 apparent gain over ETASLite disappears once ETASLite is completed"
+    claim: >-
+      Completing ETASLite with multi-generation Volterra cascades and stochastic
+      declustering EM raises 2019-2024 California ETASLite IG from 1.5860 to 1.7061
+      (1 d) and from 0.2944 to 0.6229 (7 d), leaving H9 Look #1 unresolved against
+      complete ETASLite at both 1 d (+0.0261, 95% joint block CI [-0.0157, +0.0777])
+      and 7 d (-0.0502, [-0.1286, +0.0792]); conditioning ETASLite on M >= 2.0
+      sub-threshold parents raises 1 d ETASLite IG further to 1.7652 (-0.0330 vs Look #1).
+    evidence:
+      - artifact: h9_retest_eval#baseline
+      - artifact: h9_retest_eval#legacy_etaslite
+      - artifact: h9_retest_eval#m20_info_matched_etas
+      - artifact: multiverse_comparison
+
+  cauchy_bg_cascade_approximation_is_benign:
+    label: "In-cell vs cell-centroid Cauchy-convolved background cascade spreading shifts ETASLite IG by <= 0.0012 nats/event"
+    claim: >-
+      Convolving in-window background cascade excess across CSEP cells from cell centroids
+      via the expected child Cauchy scale E[d(m)] shifts complete ETASLite IG by at most
+      0.0004 to 0.0012 nats/event across H9 2019-2024, Gate B 2016-2018, and Prospective CA
+      2024-2026 (note: uniform-in-cell boundary spill is ~3.4x larger than cell-centroid spill,
+      still ~0.004 nats/event and below the 0.005 threshold, altering zero verdicts).
+    evidence:
+      - artifact: h9_retest_eval#cauchy_bg_cascade
+      - artifact: gate_bc_etas_eval#cauchy_bg_cascade
+      - artifact: multiverse_comparison
+
+  gate_b_validation_survives_complete_and_m20_etas:
+    label: "Pre-2019 California validation (Gate B) survives both M>=2.8 and M>=2.0 complete ETASLite"
+    claim: >-
+      On 2016-2018 California time-carved validation (Gate B), Next-Gen multi-scale
+      EQ-JEPA (a) remains strictly above complete M >= 2.8 ETASLite at 1 d (+0.1505,
+      95% joint block CI [+0.0850, +0.2347]) and 7 d (+0.1706, [+0.1255, +0.2184]),
+      and also beats information-matched M >= 2.0 complete ETASLite at 1 d (+0.0651,
+      [+0.0120, +0.1244]) and 7 d (+0.1250, [+0.0863, +0.1649]), though Gate B is a
+      validation split used for model selection rather than a blind test confirmation.
+    evidence:
+      - artifact: gate_bc_etas_eval#baseline
+      - artifact: gate_bc_etas_eval#m20_info_matched_etas
+      - artifact: multiverse_comparison
+
+  prospective_ca_2024_2026_shrinks_and_remains_unresolved:
+    label: "Prospective 2024-2026 California margin over ETASLite shrinks 4-6x under complete ETASLite and (a)-(c) is unresolved"
+    claim: >-
+      On blind prospective 2024-2026 California (Gate C), completing ETASLite raises
+      baseline IG by +0.3658 (1 d: 0.7763 to 1.1420; 1.1657 at M >= 2.0) and +0.3296
+      (7 d: 0.4969 to 0.8264; 0.8196 at M >= 2.0), shrinking (a) - ETASLite point
+      differences from +0.4753/+0.3912 down to +0.1096/+0.0616 (M >= 2.8) and
+      +0.0859/+0.0685 (M >= 2.0), while the primary pre-registered (a) - (c) block-bootstrap
+      intervals include zero at both 1 d ([-0.0110, +0.1069]) and 7 d ([-0.0341, +0.0785]).
+    evidence:
+      - artifact: gate_bc_etas_eval#baseline
+      - artifact: gate_bc_etas_eval#m20_info_matched_etas
+      - artifact: multiverse_comparison
+
+  fixed_hkj06_etas_supercritical_on_italy_requires_joint_ml_fit:
+    label: "Fixed Southern California HKJ06 parameters yield supercritical ETAS branching (n > 1) on CSEP Italy"
+    claim: >-
+      Fitting complete ETASLite on 2005-2017 INGV Italy while holding (alpha=0.8,
+      c=0.0035 d, p=1.18, b=1.0) fixed at Southern California HKJ06 constants produces
+      a supercritical branching ratio n = 1.0438 at M >= 2.8 and n = 1.0905 at M >= 2.0
+      (pre-registered verdict: no_verdict), proving out-of-region CSEP evaluations
+      require jointly ML-fitted subcritical (alpha, c, p, b) ETAS baselines alongside
+      information-matched M >= 2.0 constant-latent (c) controls.
+    evidence:
+      - artifact: gate_bc_etas_eval#baseline
+      - artifact: gate_bc_etas_eval#m20_info_matched_etas
+      - artifact: multiverse_comparison
+
+  stage3_rolling_cv_and_exploratory_italy_exceed_b1_ml:
+    label: "Stage 3 from-scratch B1_ml-nested Disjoint-Block JEPA exceeds B1_ml on 1998-2015 CA 7d rolling CV and Exploratory Look #2 Italy"
+    claim: >-
+      Trained 100% from scratch across 8 seeds with Disjoint-Block Causal Temporal JEPA
+      (0.0% pre-t0 overlap) and float64-exact B1_ml-nested anisotropic parent readouts
+      (|(c_m20) - B1_ml| <= 1.15e-14), (a_ssl) achieves statistical parity with jointly
+      ML-fitted M >= 2.0 B1_ml on quiet 2016-2018 California (-0.0045 [-0.0400, +0.0310]
+      at 1 d; -0.0037 [-0.0261, +0.0122] at 7 d), outperforms B1_ml pooled across all 6
+      contiguous non-overlapping 3-year 1998-2015 California folds at H = 7 d (+0.0448,
+      95% joint block CI [+0.0133, +0.0768], 13,878 events, 6/6 folds positive, active
+      and quiet quartiles both positive; H = 1 d +0.0475 [-0.0128, +0.1190] unresolved),
+      and on Exploratory Look #2 CSEP Italy 2018-2025 exceeds subcritical ML B1_ml at
+      both 1 d (+0.0315 [+0.0017, +0.0625]) and 7 d (+0.0546 [+0.0388, +0.0707]), while
+      Prospective CA 2024-2026 Look #2 remains unresolved (+0.0426 [-0.0138, +0.0934] 1 d;
+      +0.0256 [-0.0069, +0.0565] 7 d).
+    evidence:
+      - artifact: stage3_exploratory_rolling_and_gatec_eval
+
+  stage3_dense_label_attribution_and_negative_control_shrinkage_gap:
+    label: "Self-supervised JEPA prevents stationary overfitting while B1_ml-nested multi-scale readouts drive dense-catalog L0 gains"
+    claim: >-
+      When likelihood-only (a_0) shares exact B1_ml zero-initialization and causal M >= 2.0
+      block encoders, frozen 2-stage (a_ssl) prevents severe (a_0) overfitting on stationary
+      and completeness-drift synthetic controls (+0.0625 [+0.0422, +0.0819] on Neg-M20 and
+      +0.0486 [+0.0278, +0.0695] on Drift-M20), though residual unshrunk linear readout
+      variance leaves (a_ssl) - B1_ml narrowly below zero (-0.0062 [-0.0134, -0.0002] and
+      -0.0086 [-0.0152, -0.0036], all_sec4_controls_passed = false); conversely, under dense
+      supervision (Pos-C3+, 1998-2015 CA, Italy), B1_ml-nested (a_0) matches or slightly
+      leads frozen (a_ssl) (-0.0330, -0.0071, -0.0126 at 7 d), isolating dense-catalog L0
+      gains to the B1_ml-nested multi-scale block representation and anisotropic parent head.
+    evidence:
+      - artifact: stage3_exploratory_rolling_and_gatec_eval
+
+  stage3_l2l5_martingale_voi_real_critic_and_zeroshot_ida:
+    label: "Repaired L2-L5 quadrature martingale VoI, real-MFIS critic, and 752-row zero-shot IDA validate physical world-model components"
+    claim: >-
+      Adaptive Gauss-Legendre quadrature-differential transition normalization restores
+      Bayes martingale consistency to 1.11e-16 and eliminates infeasible-cap VoI artifacts
+      (0.0 gross VoI whenever decision_switch_prob == 0.0 under VIOLATION_SCALE = 10^6),
+      feasible-cap H=4 Bellman MPC cuts persistent-swarm expected cost by 15.3% with zero
+      quiescent false closures, pretraining LatentArchiveCriticJEPA strictly on real MFIS
+      rollouts (0 spectra.npz records) achieves 0.8773 safety-gate ROC-AUC and halves L4
+      CVaR_0.99 RMSE relative to no-JEPA UCB (0.0485 vs 0.1037 at N=256; 0.0454 vs 0.0888
+      at N=384), and zero-shot CrossLayerTailJEPA transfer onto 752 real California IDA
+      rows lowers structural loss RMSE by 52.4% vs uncalibrated Sa/eta (0.3590 to 0.1710;
+      0.1771 for a raw-context ridge baseline).
+    evidence:
+      - artifact: stage3_l2l5_physics_and_probes

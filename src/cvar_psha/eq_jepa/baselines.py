@@ -68,7 +68,8 @@ def omori_pdf(s, c: float, p: float) -> np.ndarray:
 def powerlaw_kernel_density(x, y, d) -> np.ndarray:
     """f(r) = d / (2 pi (r^2 + d^2)^1.5) per km^2: HKJ06 Eq. 17 with C_pl = d/(2 pi), so that
     int_R^2 f = 1 (HKJ06 L185)."""
-    return d / (2.0 * math.pi * (x * x + y * y + d * d) ** 1.5)
+    u = x * x + y * y + d * d
+    return d / (2.0 * math.pi * u * np.sqrt(u))
 
 
 def _pl_quadrant_mass(x, y, d):
@@ -123,16 +124,37 @@ class ETASLiteBaseline(HistoricalRateBaseline):
 
     def __init__(self, grid, k=None, alpha=0.8, c_days=0.0035, p=1.18, d_km=0.5, q=1.5,
                  f_d=0.006, b=1.0, m_max=8.0, mu_s=None, smoothing=0.1,
-                 in_window_cascade=True, decluster_background=True, n_volterra_grid=96):
+                 in_window_cascade=True, decluster_background=True, n_volterra_grid=96,
+                 m_d: float | None = None, bg_cascade_spread: str = "in_cell_local",
+                 fit_kernel_params: bool = False, max_branching_ratio: float | None = None,
+                 causal_rolling_thin_days: float | None = None):
         super().__init__(grid, smoothing)
         self.in_window_cascade, self.decluster_background = bool(in_window_cascade), bool(decluster_background)
         self.n_volterra_grid = int(n_volterra_grid)
+        self.fit_kernel_params = bool(fit_kernel_params)
+        self.max_branching_ratio = None if max_branching_ratio is None else float(max_branching_ratio)
+        if self.max_branching_ratio is not None and not (0.0 < self.max_branching_ratio < 1.0):
+            raise ValueError(f"max_branching_ratio must lie in (0, 1), got {self.max_branching_ratio}")
+        self.causal_rolling_thin_days = (
+            None if causal_rolling_thin_days is None else float(causal_rolling_thin_days)
+        )
+        if self.causal_rolling_thin_days is not None and self.causal_rolling_thin_days <= 0.0:
+            raise ValueError(f"causal_rolling_thin_days must be positive, got {self.causal_rolling_thin_days}")
+        if bg_cascade_spread not in ("in_cell_local", "cauchy_convolved"):
+            raise ValueError(f"bg_cascade_spread must be 'in_cell_local' or 'cauchy_convolved', got {bg_cascade_spread!r}")
+        self.bg_cascade_spread = bg_cascade_spread
         if q != 1.5:
             raise ValueError("ETASLite uses the HKJ06 power-law kernel exponent 1.5 (Eq. 17)")
         self.k, self.alpha, self.c_days, self.p, self.d_km, self.q = k, alpha, c_days, p, d_km, q
         self.f_d, self.b, self.m_max, self.mu_s = f_d, b, m_max, mu_s
-        self.m_d = float(grid.magnitude_edges[0])
+        self.m_d = float(grid.magnitude_edges[0] if m_d is None else m_d)
+        if self.m_d >= float(self.m_max):
+            raise ValueError(f"m_d ({self.m_d}) must be strictly less than m_max ({self.m_max})")
+        if self.m_d > float(grid.magnitude_edges[0]) + 1e-12:
+            raise ValueError(f"m_d ({self.m_d}) cannot exceed lowest target magnitude bin ({grid.magnitude_edges[0]})")
         self.mu0 = np.full(grid.n_cells, 1.0 / grid.n_cells)
+        self.target_thin_ratio: float | None = None
+        self._sub_mags_train: np.ndarray | None = None
         self.fit_info: dict = {}
 
     # ------------------------------------------------------------------ kernels
@@ -145,7 +167,19 @@ class ETASLiteBaseline(HistoricalRateBaseline):
         return 10.0 ** (self.alpha * (np.asarray(m, dtype=float) - self.m_d))
 
     def magnitude_bin_probs(self) -> np.ndarray:
-        """P_m over the grid's magnitude bins: GR with b on [m_d, m_max] (HKJ06 Eq. 13, L139)."""
+        """P_m over the grid's magnitude bins: GR with b on [m_d, m_max] (HKJ06 Eq. 13, L139).
+
+        When ``m_d < grid.magnitude_edges[0]`` and ``target_thin_ratio`` has been calibrated on the
+        training period, allocates relative bin weights across ``[m_0, m_max]`` using the complete-target
+        GR ``b`` while scaling total ``M >= m_d -> M >= m_0`` probability by ``target_thin_ratio`` so
+        sub-threshold detection roll-off never distorts ``M >= 2.8`` magnitude bins.
+        """
+        m0_tgt = float(self.grid.magnitude_edges[0])
+        if self.target_thin_ratio is not None and self.m_d < m0_tgt - 1e-12:
+            e = np.clip(np.asarray(self.grid.magnitude_edges, dtype=float), m0_tgt, self.m_max)
+            sf = 10.0 ** (-self.b * (e - m0_tgt))
+            rel = (sf[:-1] - sf[1:]) / max(1.0 - 10.0 ** (-self.b * (self.m_max - m0_tgt)), 1e-12)
+            return float(self.target_thin_ratio) * rel
         e = np.clip(np.asarray(self.grid.magnitude_edges, dtype=float), self.m_d, self.m_max)
         sf = 10.0 ** (-self.b * (e - self.m_d))
         return (sf[:-1] - sf[1:]) / (1.0 - 10.0 ** (-self.b * (self.m_max - self.m_d)))
@@ -155,11 +189,57 @@ class ETASLiteBaseline(HistoricalRateBaseline):
         return np.linspace(g.min_lon, g.max_lon, g.n_lon + 1), np.linspace(g.min_lat, g.max_lat, g.n_lat + 1)
 
     def mean_child_d(self) -> float:
-        """E[d(m)] under P_m (GR with b on [m_d, m_max]): the extra Cauchy scale of a child's offspring."""
+        """E[d(m)] under P_m: the extra Cauchy scale of a child's offspring.
+
+        When ``m_d < m0_tgt`` and ``target_thin_ratio`` is set, combines exact truncated-GR
+        expectation on complete ``[m0_tgt, m_max]`` with the empirical training moment on
+        ``[m_d, m0_tgt)`` rather than assuming unthinned GR roll-off below ``m0_tgt``.
+        """
         beta, h = self.b * math.log(10.0), 0.5 * math.log(10.0)
+        m0_tgt = float(self.grid.magnitude_edges[0])
+        if self.target_thin_ratio is not None and self.m_d < m0_tgt - 1e-12:
+            r_tgt = float(np.clip(self.target_thin_ratio, 1e-6, 1.0 - 1e-6))
+            dm_hi = self.m_max - m0_tgt
+            if abs(beta - h) < 1e-12:
+                e_pow_hi = beta * dm_hi / max(1.0 - math.exp(-beta * dm_hi), 1e-12)
+            else:
+                e_pow_hi = (
+                    (beta / (beta - h))
+                    * (1.0 - math.exp(-(beta - h) * dm_hi))
+                    / max(1.0 - math.exp(-beta * dm_hi), 1e-12)
+                )
+            d_hi = float(self.d_km + self.f_d * 0.01 * (10.0 ** (0.5 * m0_tgt)) * e_pow_hi)
+            if self._sub_mags_train is not None and self._sub_mags_train.size > 0:
+                d_lo = float(np.mean(self.d_of_m(self._sub_mags_train)))
+            else:
+                dm_lo = m0_tgt - self.m_d
+                if abs(beta - h) < 1e-12:
+                    e_pow_lo = beta * dm_lo / max(1.0 - math.exp(-beta * dm_lo), 1e-12)
+                else:
+                    e_pow_lo = (
+                        (beta / (beta - h))
+                        * (1.0 - math.exp(-(beta - h) * dm_lo))
+                        / max(1.0 - math.exp(-beta * dm_lo), 1e-12)
+                    )
+                d_lo = float(self.d_km + self.f_d * 0.01 * (10.0 ** (0.5 * self.m_d)) * e_pow_lo)
+            return float(r_tgt * d_hi + (1.0 - r_tgt) * d_lo)
         dm = self.m_max - self.m_d
-        e_pow = beta / (beta - h) * (1.0 - math.exp(-(beta - h) * dm)) / (1.0 - math.exp(-beta * dm))
+        if abs(beta - h) < 1e-12:
+            e_pow = beta * dm / (1.0 - math.exp(-beta * dm))
+        else:
+            e_pow = beta / (beta - h) * (1.0 - math.exp(-(beta - h) * dm)) / (1.0 - math.exp(-beta * dm))
         return float(self.d_km + self.f_d * 0.01 * 10.0 ** (0.5 * self.m_d) * e_pow)
+
+    def _cell_scale_masses(self, lat, lon, scale_d_km: float) -> np.ndarray:
+        """Exact rectangle kernel mass in every cell for isotropic Cauchy scale ``scale_d_km``."""
+        lat, lon = (np.atleast_1d(np.asarray(v, dtype=float)) for v in (lat, lon))
+        lon_e, lat_e = self._cell_edges()
+        xe = (lon_e[None, :] - lon[:, None]) * KM_PER_DEG_LON * np.cos(np.radians(lat))[:, None]
+        ye = (lat_e[None, :] - lat[:, None]) * KM_PER_DEG_LAT
+        d = np.full((len(lat), 1, 1), float(scale_d_km), dtype=float)
+        G = _pl_quadrant_mass(xe[:, None, :], ye[:, :, None], d)
+        cell = G[:, 1:, 1:] - G[:, :-1, 1:] - G[:, 1:, :-1] + G[:, :-1, :-1]
+        return cell.reshape(len(lat), -1)
 
     def cell_masses(self, lat, lon, mag, extra_d_km: float = 0.0) -> np.ndarray:
         """F_i(c): exact mass of parent i's kernel in every cell, shape (n_parents, n_cells),
@@ -175,13 +255,63 @@ class ETASLiteBaseline(HistoricalRateBaseline):
         return cell.reshape(len(lat), -1)
 
     def _arrays(self, events, t_ref: datetime):
-        ev = [e for e in events if e.magnitude >= self.m_d]
+        ev = [e for e in events if self.m_d <= e.magnitude <= self.m_max]
         t = np.array([_days(e.time - t_ref) for e in ev], dtype=float)
         lat = np.array([e.latitude for e in ev], dtype=float)
         lon = np.array([e.longitude for e in ev], dtype=float)
         mag = np.array([e.magnitude for e in ev], dtype=float)
         o = np.argsort(t, kind="stable")
         return t[o], lat[o], lon[o], mag[o]
+
+    def _arrays_with_depth(self, events, t_ref: datetime):
+        ev = [e for e in events if self.m_d <= e.magnitude <= self.m_max]
+        t = np.array([_days(e.time - t_ref) for e in ev], dtype=float)
+        lat = np.array([e.latitude for e in ev], dtype=float)
+        lon = np.array([e.longitude for e in ev], dtype=float)
+        dep = np.array([max(float(e.depth_km), 0.0) for e in ev], dtype=float)
+        mag = np.array([e.magnitude for e in ev], dtype=float)
+        o = np.argsort(t, kind="stable")
+        return t[o], lat[o], lon[o], dep[o], mag[o]
+
+    def _causal_subthreshold_scales(
+        self,
+        t_all: np.ndarray,
+        lat_all: np.ndarray,
+        lon_all: np.ndarray,
+        mag_all: np.ndarray,
+        t_win: np.ndarray,
+    ) -> np.ndarray:
+        """Compute strictly causal rolling sub-threshold parent completeness factors ``gamma_sub(t_w)``.
+
+        When ``causal_rolling_thin_days`` is active and ``m_d < m0_tgt``, normalizes the local
+        ``[t_w - L, t_w)`` sub-threshold ``[m_d, m0_tgt)`` to ``>= m0_tgt`` detection ratio against
+        the training-calibrated ``target_thin_ratio`` via Empirical-Bayes shrinkage (pseudocount 50),
+        stabilizing forecasts symmetrically under secular seismic network densification.
+        """
+        n_win = len(t_win)
+        m0_tgt = float(self.grid.magnitude_edges[0])
+        if (
+            self.causal_rolling_thin_days is None
+            or self.target_thin_ratio is None
+            or self.m_d >= m0_tgt - 1e-12
+            or n_win == 0
+        ):
+            return np.ones(n_win, dtype=np.float64)
+        in_reg = self._in_region(lat_all, lon_all)
+        t_reg = t_all[in_reg]
+        m_reg = mag_all[in_reg]
+        if t_reg.size == 0:
+            return np.ones(n_win, dtype=np.float64)
+        pref_m28 = np.concatenate([[0], np.cumsum((m_reg >= m0_tgt).astype(np.int64))])
+        lb = float(self.causal_rolling_thin_days)
+        i_lo = np.searchsorted(t_reg, t_win - lb, side="left")
+        i_hi = np.searchsorted(t_reg, t_win, side="left")
+        n_m20 = np.maximum(i_hi - i_lo, 0).astype(np.float64)
+        n_m28 = np.maximum(pref_m28[i_hi] - pref_m28[i_lo], 0).astype(np.float64)
+        r_glob = float(np.clip(self.target_thin_ratio, 1e-4, 1.0 - 1e-4))
+        r_loc = np.clip((n_m28 + 50.0 * r_glob) / (n_m20 + 50.0), 1e-4, 1.0 - 1e-4)
+        gamma = (r_loc * (1.0 - r_glob)) / (r_glob * (1.0 - r_loc))
+        return np.clip(gamma, 0.20, 5.0)
 
     def _cell_of(self, lat, lon):
         g = self.grid
@@ -194,67 +324,187 @@ class ETASLiteBaseline(HistoricalRateBaseline):
         return (lat >= g.min_lat) & (lat <= g.max_lat) & (lon >= g.min_lon) & (lon <= g.max_lon)
 
     # ------------------------------------------------------------------ fitting
-    def fit(self, events: list[EarthquakeEvent], t_start: datetime, t_end: datetime,
-            background_probs: np.ndarray | None = None, max_iter: int = 2000, tol: float = 1e-10) -> dict:
-        """Maximum-likelihood ``mu_s`` and ``k`` on the training period [t_start, t_end).
+    def _fit_truncated_gr_b(self, mag_tgt: np.ndarray, m_lo: float | None = None) -> float:
+        """Exact maximum-likelihood Gutenberg-Richter b-value on truncated support [m_lo, m_max]."""
+        from scipy.optimize import brentq
 
-        Space-time point-process log-likelihood of the ETES intensity (HKJ06 Eq. 9; Ogata 1988
-        form sum_j log lambda(t_j, r_j) - int lambda), with the kernel shapes held fixed:
-            log L = sum_j log(mu_s u(r_j) + k S_j) - mu_s T - k sum_i rho_i [Psi]_i F_i(region),
-        u = mu_0 / cell area (km^2), S_j = sum_{t_i<t_j} rho_i psi(t_j - t_i) f(r_j - r_i).
-        Target events are the events in the region with m >= m_d in the period; every earlier
-        event (any location, m >= m_d) acts as a parent. log L is concave in (mu_s, k); it is
-        maximised by EM (Poisson-mixture responsibilities). ``mu_0`` (background cell
-        probabilities, HKJ06 Eq. 14) is ``background_probs`` if given; otherwise, with
-        ``decluster_background`` (default), it is updated in the same EM as the smoothed
-        histogram of the background responsibilities phi_j (stochastic declustering, Zhuang et
-        al. 2002); with ``decluster_background=False`` it is the smoothed histogram of all
-        training events (legacy).
-        """
-        g = self.grid
-        t, lat, lon, mag = self._arrays([e for e in events if e.time < t_end], t_start)
-        T = _days(t_end - t_start)
-        tgt = (t >= 0.0) & self._in_region(lat, lon)
-        update_mu0 = background_probs is None and self.decluster_background
-        if background_probs is None:
-            hist = np.bincount(self._cell_of(lat[tgt], lon[tgt]), minlength=g.n_cells).astype(float) + self.smoothing
-            mu0 = hist / hist.sum()
-        else:
-            mu0 = np.asarray(background_probs, dtype=float)
-            mu0 = mu0 / mu0.sum()
-        lon_e, lat_e = self._cell_edges()
-        i_lat, i_lon = np.divmod(np.arange(g.n_cells), g.n_lon)
-        lat_c = 0.5 * (lat_e[i_lat] + lat_e[i_lat + 1])
-        area = (lon_e[1] - lon_e[0]) * KM_PER_DEG_LON * np.cos(np.radians(lat_c)) * (lat_e[1] - lat_e[0]) * KM_PER_DEG_LAT
+        m_ref = float(self.m_d if m_lo is None else m_lo)
+        m_sub = mag_tgt[mag_tgt >= m_ref]
+        if m_sub.size < 20:
+            return float(self.b)
+        dm_bar = float(np.mean(m_sub - m_ref))
+        span = float(self.m_max - m_ref)
+        if dm_bar <= 1e-6:
+            return 2.2
+        if dm_bar >= 0.499 * span:
+            return 0.35
 
-        rho = self.productivity(mag)
+        def _score(b_val: float) -> float:
+            beta = b_val * math.log(10.0)
+            eb = math.exp(min(beta * span, 500.0))
+            return (1.0 / beta) - dm_bar - (span / max(eb - 1.0, 1e-300))
+
+        lo, hi = 0.35, 2.20
+        if _score(lo) <= 0.0:
+            return lo
+        if _score(hi) >= 0.0:
+            return hi
+        return float(brentq(_score, lo, hi, xtol=1e-12))
+
+    def _compute_trigger_potential_S(
+        self,
+        t: np.ndarray,
+        lat: np.ndarray,
+        lon: np.ndarray,
+        mag: np.ndarray,
+        idx_t: np.ndarray,
+        alpha: float,
+        c_days: float,
+        p: float,
+        fast_approx_lookback_days: float | None = None,
+        use_fp32_kernel: bool = False,
+    ) -> np.ndarray:
+        """Compute S_j = sum_{t_i < t_j} rho_i(alpha) psi(t_j - t_i; c, p) f(r_j - r_i; d_i)."""
+        rho = 10.0 ** (float(alpha) * (mag - self.m_d))
         dd = self.d_of_m(mag)
-        idx_t = np.flatnonzero(tgt)
-        S = np.zeros(idx_t.size)
-        for s0 in range(0, idx_t.size, 256):
-            jj = idx_t[s0:s0 + 256]
-            n_par = int(np.searchsorted(t, t[jj].max(), side="left"))
-            if n_par == 0:
-                continue
-            dt = t[jj][:, None] - t[None, :n_par]
-            x = (lon[jj][:, None] - lon[None, :n_par]) * KM_PER_DEG_LON * np.cos(np.radians(lat[None, :n_par]))
-            y = (lat[jj][:, None] - lat[None, :n_par]) * KM_PER_DEG_LAT
-            contrib = rho[None, :n_par] * omori_pdf(dt, self.c_days, self.p) * powerlaw_kernel_density(x, y, dd[None, :n_par])
-            S[s0:s0 + len(jj)] = np.where(dt > 0, contrib, 0.0).sum(axis=1)
-        cell_t = self._cell_of(lat[idx_t], lon[idx_t])
+        cos_lon_par = KM_PER_DEG_LON * np.cos(np.radians(lat))
+        S = np.zeros(idx_t.size, dtype=float)
+        if idx_t.size == 0:
+            return S
+
+        use_torch = idx_t.size > 2500
+        if use_torch:
+            import torch
+
+            dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            k_dt = torch.float32 if use_fp32_kernel else torch.float64
+            # Always keep timestamps in float64 and mean-center (lat, lon) in float64 before float32 upload
+            # so co-located aftershock pairs retain sub-centimeter precision without 120-deg float32 cancellation!
+            lat_c64 = lat - float(lat.mean())
+            lon_c64 = lon - float(lon.mean())
+            t_t = torch.from_numpy(t).to(device=dev, dtype=torch.float64)
+            lat_t = torch.from_numpy(lat_c64).to(device=dev, dtype=k_dt)
+            lon_t = torch.from_numpy(lon_c64).to(device=dev, dtype=k_dt)
+            cos_t = torch.from_numpy(cos_lon_par).to(device=dev, dtype=k_dt)
+            dd2_t = torch.from_numpy(dd * dd).to(device=dev, dtype=k_dt)
+            pref_np = rho * ((float(p) - 1.0) * (float(c_days) ** (float(p) - 1.0))) * dd / (2.0 * math.pi)
+            pref_t = torch.from_numpy(pref_np).to(device=dev, dtype=k_dt)
+            big_idx_t = (
+                torch.from_numpy(np.flatnonzero(mag >= self.m_d + 1.2)).to(device=dev, dtype=torch.long)
+                if fast_approx_lookback_days is not None
+                else None
+            )
+            neg_p = -float(p)
+            c_d = float(c_days)
+            km_lat = float(KM_PER_DEG_LAT)
+            tgt_chunk = (2048 if use_fp32_kernel else 1024) if dev.type == "cuda" else (1024 if use_fp32_kernel else 512)
+            par_chunk = 65536 if dev.type == "cuda" else 32768
+            with torch.no_grad():
+                for s0 in range(0, idx_t.size, tgt_chunk):
+                    jj = idx_t[s0:s0 + tgt_chunk]
+                    t_jj_min = float(t[jj[0]])
+                    t_jj_max = float(t[jj[-1]])
+                    n_par = int(np.searchsorted(t, t_jj_max, side="left"))
+                    if n_par == 0:
+                        continue
+                    jj_t = torch.from_numpy(jj).to(device=dev, dtype=torch.long)
+                    tj = t_t[jj_t][:, None]
+                    laj = lat_t[jj_t][:, None]
+                    loj = lon_t[jj_t][:, None]
+                    acc_s = torch.zeros(len(jj), device=dev, dtype=torch.float64)
+
+                    if fast_approx_lookback_days is not None:
+                        p_lo = int(np.searchsorted(t, t_jj_min - float(fast_approx_lookback_days), side="left"))
+                    else:
+                        p_lo = 0
+
+                    for p0 in range(p_lo, n_par, par_chunk):
+                        p1 = min(p0 + par_chunk, n_par)
+                        dt_64 = tj - t_t[None, p0:p1]
+                        if float(t[p1 - 1]) < t_jj_min:
+                            # Strictly past parent block: dt > 0 identically for all pairs (zero mask allocation!)
+                            dt_c = dt_64.to(k_dt) + c_d
+                            om = torch.exp(neg_p * torch.log(dt_c))
+                            dx = (loj - lon_t[None, p0:p1]) * cos_t[None, p0:p1]
+                            dy = (laj - lat_t[None, p0:p1]) * km_lat
+                            u_sp = dx * dx + dy * dy + dd2_t[None, p0:p1]
+                            kern = pref_t[None, p0:p1] * om * torch.rsqrt(u_sp) / u_sp
+                            acc_s += kern.sum(dim=1, dtype=torch.float64)
+                        else:
+                            pos = dt_64 > 0.0
+                            dt_c = torch.where(pos, dt_64, torch.zeros_like(dt_64)).to(k_dt) + c_d
+                            om = torch.exp(neg_p * torch.log(dt_c))
+                            dx = (loj - lon_t[None, p0:p1]) * cos_t[None, p0:p1]
+                            dy = (laj - lat_t[None, p0:p1]) * km_lat
+                            u_sp = dx * dx + dy * dy + dd2_t[None, p0:p1]
+                            kern = pref_t[None, p0:p1] * om * torch.rsqrt(u_sp) / u_sp
+                            acc_s += torch.where(pos, kern, torch.zeros_like(kern)).sum(dim=1, dtype=torch.float64)
+
+                    if p_lo > 0 and big_idx_t is not None and big_idx_t.numel() > 0:
+                        old_big = big_idx_t[big_idx_t < p_lo]
+                        if old_big.numel() > 0:
+                            dt_64 = tj - t_t[old_big][None, :]
+                            dt_c = dt_64.clamp_min(0.0).to(k_dt) + c_d
+                            om = torch.exp(neg_p * torch.log(dt_c))
+                            dx = (loj - lon_t[old_big][None, :]) * cos_t[old_big][None, :]
+                            dy = (laj - lat_t[old_big][None, :]) * km_lat
+                            u_sp = dx * dx + dy * dy + dd2_t[old_big][None, :]
+                            kern = pref_t[old_big][None, :] * om * torch.rsqrt(u_sp) / u_sp
+                            pos = dt_64 > 0.0
+                            acc_s += torch.where(pos, kern, torch.zeros_like(kern)).sum(dim=1, dtype=torch.float64)
+
+                    S[s0:s0 + len(jj)] = acc_s.cpu().numpy()
+        else:
+            par_chunk = 16384
+            for s0 in range(0, idx_t.size, 256):
+                jj = idx_t[s0:s0 + 256]
+                n_par = int(np.searchsorted(t, t[jj].max(), side="left"))
+                if n_par == 0:
+                    continue
+                acc_s = np.zeros(len(jj), dtype=float)
+                for p0 in range(0, n_par, par_chunk):
+                    p1 = min(p0 + par_chunk, n_par)
+                    dt = t[jj][:, None] - t[None, p0:p1]
+                    x = (lon[jj][:, None] - lon[None, p0:p1]) * cos_lon_par[None, p0:p1]
+                    y = (lat[jj][:, None] - lat[None, p0:p1]) * KM_PER_DEG_LAT
+                    contrib = rho[None, p0:p1] * omori_pdf(dt, c_days, p) * powerlaw_kernel_density(x, y, dd[None, p0:p1])
+                    acc_s += np.where(dt > 0, contrib, 0.0).sum(axis=1)
+                S[s0:s0 + len(jj)] = acc_s
+        return S
+
+    def _em_solve_rates(
+        self,
+        S: np.ndarray,
+        comp_k: float,
+        cell_t: np.ndarray,
+        area: np.ndarray,
+        mu0_init: np.ndarray,
+        T: float,
+        update_mu0: bool,
+        k_max: float | None,
+        max_iter: int,
+        tol: float,
+    ) -> tuple[float, float, np.ndarray, int, bool, float]:
+        """Exact (or subcritical-box-projected) EM solver for (mu_s, k, mu0) given S and comp_k."""
+        g = self.grid
+        n = cell_t.size
+        mu0 = mu0_init.copy()
         u = mu0[cell_t] / area[cell_t]
-        F_region = np.concatenate([self.cell_masses(lat[s:s + 2048], lon[s:s + 2048], mag[s:s + 2048]).sum(axis=1)
-                                   for s in range(0, t.size, 2048)]) if t.size else np.zeros(0)
-        comp_k = float(np.sum(rho * (omori_cdf(T - t, self.c_days, self.p)
-                                     - omori_cdf(-t, self.c_days, self.p)) * F_region))
-        n = idx_t.size
-        mu_s, k = 0.5 * n / T, 0.5 * n / max(comp_k, 1e-12)
+        mu_s = 0.5 * n / max(T, 1e-12)
+        k = 0.5 * n / max(comp_k, 1e-12)
+        if k_max is not None:
+            k = min(k, k_max)
+        done = False
+        it = 0
         for it in range(max_iter):
             bg, tr = mu_s * u, k * S
             phi = bg / np.maximum(bg + tr, 1e-300)
-            mu_new, k_new = phi.sum() / T, (n - phi.sum()) / max(comp_k, 1e-300)
-            done = abs(mu_new - mu_s) <= tol * mu_s and abs(k_new - k) <= tol * max(k, 1e-12)
-            if update_mu0:  # M-step for the background cell probabilities (Zhuang et al. 2002)
+            mu_new = float(phi.sum() / max(T, 1e-12))
+            k_new = float((n - phi.sum()) / max(comp_k, 1e-300))
+            if k_max is not None and k_new > k_max:
+                k_new = float(k_max)
+            done = abs(mu_new - mu_s) <= tol * max(mu_s, 1e-12) and abs(k_new - k) <= tol * max(k, 1e-12)
+            if update_mu0:
                 hist = np.bincount(cell_t, weights=phi, minlength=g.n_cells) + self.smoothing
                 mu0_new = hist / hist.sum()
                 done = done and float(np.abs(mu0_new - mu0).max()) <= tol
@@ -263,27 +513,252 @@ class ETASLiteBaseline(HistoricalRateBaseline):
             mu_s, k = mu_new, k_new
             if done:
                 break
+        lam = np.maximum(mu_s * u + k * S, 1e-300)
+        ll = float(np.log(lam).sum() - mu_s * T - k * comp_k)
+        return mu_s, k, mu0, it + 1, done, ll
+
+    def fit(self, events: list[EarthquakeEvent], t_start: datetime, t_end: datetime,
+            background_probs: np.ndarray | None = None, max_iter: int = 2000, tol: float = 1e-10) -> dict:
+        """Maximum-likelihood fitting on the training period [t_start, t_end).
+
+        When ``fit_kernel_params=False`` (default), holds ``(alpha, c_days, p, b)`` fixed and
+        estimates ``(mu_s, k)`` (plus declustered ``mu_0`` when ``decluster_background=True``) via EM.
+        When ``fit_kernel_params=True`` (full-strength B0/B1 ETAS per PLAN_GATE_C_AMENDMENT.md §3),
+        estimates ``b`` by exact truncated Gutenberg-Richter MLE on [m_d, m_max] and maximizes the
+        profiled space-time point-process log-likelihood jointly over ``(alpha, c_days, p)`` and
+        ``(mu_s, k, mu_0)`` (subject to ``branching_ratio <= max_branching_ratio`` when specified),
+        followed by an exact untruncated EM polish at the optimal kernel parameters.
+        """
+        g = self.grid
+        t, lat, lon, mag = self._arrays([e for e in events if e.time < t_end], t_start)
+        T = _days(t_end - t_start)
+        tgt = (t >= 0.0) & self._in_region(lat, lon)
+        idx_t = np.flatnonzero(tgt)
+        update_mu0 = background_probs is None and self.decluster_background
+        if background_probs is None:
+            hist = np.bincount(self._cell_of(lat[tgt], lon[tgt]), minlength=g.n_cells).astype(float) + self.smoothing
+            mu0_init = hist / hist.sum()
+        else:
+            mu0_init = np.asarray(background_probs, dtype=float)
+            mu0_init = mu0_init / mu0_init.sum()
+        lon_e, lat_e = self._cell_edges()
+        i_lat, _ = np.divmod(np.arange(g.n_cells), g.n_lon)
+        lat_c = 0.5 * (lat_e[i_lat] + lat_e[i_lat + 1])
+        area = (lon_e[1] - lon_e[0]) * KM_PER_DEG_LON * np.cos(np.radians(lat_c)) * (lat_e[1] - lat_e[0]) * KM_PER_DEG_LAT
+
+        cell_t = self._cell_of(lat[idx_t], lon[idx_t])
+        F_region = np.concatenate([self.cell_masses(lat[s:s + 2048], lon[s:s + 2048], mag[s:s + 2048]).sum(axis=1)
+                                   for s in range(0, t.size, 2048)]) if t.size else np.zeros(0)
+
+        eff_max_br = self.max_branching_ratio
+        if self.fit_kernel_params and eff_max_br is None and self.in_window_cascade:
+            eff_max_br = 0.985
+
+        m0_tgt = float(g.magnitude_edges[0])
+        if (self.fit_kernel_params or self.causal_rolling_thin_days is not None) and self.m_d < m0_tgt - 1e-12 and idx_t.size > 0:
+            sub_mk = (mag[idx_t] >= self.m_d) & (mag[idx_t] < m0_tgt)
+            self._sub_mags_train = mag[idx_t][sub_mk].copy() if np.any(sub_mk) else None
+            self.target_thin_ratio = float(np.sum(mag[idx_t] >= m0_tgt)) / float(max(idx_t.size, 1))
+        else:
+            self._sub_mags_train = None
+            self.target_thin_ratio = None
+
+        opt_nit = 0
+        opt_converged = True
+        if self.fit_kernel_params and idx_t.size >= 25:
+            from scipy.optimize import minimize
+
+            # Fit GR b strictly on complete target threshold m0_tgt so sub-threshold M < m0_tgt roll-off
+            # never corrupts [m0_tgt, m_max] bin slopes or heavy-tail productivity!
+            m_fit_lo = m0_tgt if (np.sum(mag[idx_t] >= m0_tgt) >= 25) else self.m_d
+            self.b = self._fit_truncated_gr_b(mag[idx_t], m_lo=m_fit_lo)
+            if self.m_d < m0_tgt - 1e-12:
+                self.target_thin_ratio = float(np.sum(mag[idx_t] >= m0_tgt)) / float(max(idx_t.size, 1))
+            else:
+                self.target_thin_ratio = None
+
+            alp_lo, alp_hi = 0.25, 1.25
+            c_lo, c_hi = 2e-4, 0.35
+            p_lo_b, p_hi_b = 1.02, 1.80
+            coarse_lb = 730.0 if idx_t.size > 10000 else None
+            is_small_par = (mag < self.m_d + 1.0) if coarse_lb is not None else None
+            eval_cache: dict[tuple[float, float, float, float | None], float] = {}
+
+            def _unpack_theta(theta_u: np.ndarray) -> tuple[float, float, float]:
+                s_a = 1.0 / (1.0 + math.exp(-float(np.clip(theta_u[0], -20.0, 20.0))))
+                s_c = 1.0 / (1.0 + math.exp(-float(np.clip(theta_u[1], -20.0, 20.0))))
+                s_p = 1.0 / (1.0 + math.exp(-float(np.clip(theta_u[2], -20.0, 20.0))))
+                alp = alp_lo + (alp_hi - alp_lo) * s_a
+                cd = c_lo * ((c_hi / c_lo) ** s_c)
+                pv = p_lo_b + (p_hi_b - p_lo_b) * s_p
+                return alp, cd, pv
+
+            def _eval_neg_profile_ll(theta_u: np.ndarray, lb_days: float | None, em_iter: int, em_tol: float) -> float:
+                alp, cd, pv = _unpack_theta(theta_u)
+                ckey = (round(alp, 9), round(cd, 11), round(pv, 9), lb_days)
+                cached_val = eval_cache.get(ckey)
+                if cached_val is not None:
+                    self.alpha, self.c_days, self.p = alp, cd, pv
+                    return cached_val
+
+                self.alpha, self.c_days, self.p = alp, cd, pv
+                mp = self.mean_productivity()
+                k_cap = (eff_max_br / mp) if eff_max_br is not None else None
+                rho_cand = 10.0 ** (alp * (mag - self.m_d))
+                if lb_days is not None and is_small_par is not None:
+                    t_hi_eff = np.where(is_small_par, np.minimum(T - t, lb_days), T - t)
+                    t_lo_eff = np.where(is_small_par, np.minimum(-t, lb_days), -t)
+                else:
+                    t_hi_eff, t_lo_eff = T - t, -t
+                ck = float(
+                    np.sum(
+                        rho_cand
+                        * np.maximum(omori_cdf(t_hi_eff, cd, pv) - omori_cdf(t_lo_eff, cd, pv), 0.0)
+                        * F_region
+                    )
+                )
+                S_cand = self._compute_trigger_potential_S(
+                    t,
+                    lat,
+                    lon,
+                    mag,
+                    idx_t,
+                    alp,
+                    cd,
+                    pv,
+                    fast_approx_lookback_days=lb_days,
+                    use_fp32_kernel=(idx_t.size > 2500),
+                )
+                _, _, _, _, _, ll_val = self._em_solve_rates(
+                    S_cand, ck, cell_t, area, mu0_init, T, update_mu0, k_cap, max_iter=em_iter, tol=em_tol
+                )
+                neg_ll = -ll_val
+                eval_cache[ckey] = neg_ll
+                return neg_ll
+
+            def _logit(v: float, lo: float, hi: float) -> float:
+                r = min(max((v - lo) / (hi - lo), 1e-4), 1.0 - 1e-4)
+                return math.log(r / (1.0 - r))
+
+            def _pack_theta(a_v: float, c_v: float, p_v: float) -> np.ndarray:
+                return np.array(
+                    [
+                        _logit(a_v, alp_lo, alp_hi),
+                        _logit(math.log(max(c_v, c_lo * 1.01) / c_lo) / math.log(c_hi / c_lo), 0.0, 1.0),
+                        _logit(p_v, p_lo_b, p_hi_b),
+                    ],
+                    dtype=float,
+                )
+
+            starts = [
+                _pack_theta(float(self.alpha), float(self.c_days), float(self.p)),
+                _pack_theta(0.75, 0.006, 1.16),
+            ]
+            best_x = starts[0]
+            best_f_coarse = _eval_neg_profile_ll(best_x, coarse_lb, 250, 1e-6)
+            for x_cand in starts[1:]:
+                f_cand = _eval_neg_profile_ll(x_cand, coarse_lb, 250, 1e-6)
+                if f_cand < best_f_coarse:
+                    best_f_coarse = f_cand
+                    best_x = x_cand
+
+            # Stage 1: Derivative-free Powell direction-set search (in 3D, 1 Powell iter = 4 Brent line searches)
+            res_powell = minimize(
+                lambda th: _eval_neg_profile_ll(th, coarse_lb, 300, 1e-7),
+                best_x,
+                method="Powell",
+                options={"maxiter": 5, "maxfev": 52, "xtol": 2.5e-3, "ftol": 3e-4},
+            )
+            x_stage1 = res_powell.x if res_powell.fun <= best_f_coarse else best_x
+
+            # Stage 2: Quasi-Newton L-BFGS-B polish on FULL UNCAPPED training lookback (lb_days=None)
+            f_uncapped_init = _eval_neg_profile_ll(starts[0], None, 400, 1e-8)
+            f_uncapped_s1 = _eval_neg_profile_ll(x_stage1, None, 400, 1e-8)
+            x_polish_0 = x_stage1 if f_uncapped_s1 <= f_uncapped_init else starts[0]
+            f_polish_0 = min(f_uncapped_s1, f_uncapped_init)
+
+            res_lbfgs = minimize(
+                lambda th: _eval_neg_profile_ll(th, None, 400, 1e-8),
+                x_polish_0,
+                method="L-BFGS-B",
+                bounds=[(-8.0, 8.0), (-8.0, 8.0), (-8.0, 8.0)],
+                options={"maxiter": 5, "maxfun": 24, "ftol": 1e-7, "gtol": 5e-4, "eps": 3e-3},
+            )
+            x_opt = res_lbfgs.x if res_lbfgs.fun <= f_polish_0 else x_polish_0
+            self.alpha, self.c_days, self.p = _unpack_theta(x_opt)
+            opt_nit = int(getattr(res_powell, "nit", 0)) + int(getattr(res_lbfgs, "nit", 0))
+            opt_converged = bool(getattr(res_powell, "success", False) or getattr(res_lbfgs, "success", False))
+
+        mp_final = self.mean_productivity()
+        k_cap_final = (eff_max_br / mp_final) if eff_max_br is not None else None
+        S = self._compute_trigger_potential_S(
+            t, lat, lon, mag, idx_t, float(self.alpha), float(self.c_days), float(self.p), fast_approx_lookback_days=None
+        )
+        rho = self.productivity(mag)
+        comp_k = float(np.sum(rho * (omori_cdf(T - t, self.c_days, self.p)
+                                     - omori_cdf(-t, self.c_days, self.p)) * F_region))
+        mu_s, k, mu0, n_it, done, ll_final = self._em_solve_rates(
+            S, comp_k, cell_t, area, mu0_init, T, update_mu0, k_cap_final, max_iter=max_iter, tol=tol
+        )
         if not done:
             warnings.warn(f"ETASLite EM stopped at max_iter={max_iter} before reaching tol={tol}", stacklevel=2)
-        lam = mu_s * u + k * S
+        u = mu0[cell_t] / area[cell_t]
+        lam = np.maximum(mu_s * u + k * S, 1e-300)
         J = np.stack([u, S], axis=1) / lam[:, None]
-        info = J.T @ J  # observed information of (mu_s, k)
+        info = J.T @ J  # conditional observed information of (mu_s, k | mu0, kernel)
         try:
             cov = np.linalg.inv(info)
         except np.linalg.LinAlgError:
             cov = np.full((2, 2), np.nan)
         self.mu_s, self.k, self.mu0 = float(mu_s), float(k), mu0
-        self.fit_info = {"mu_s": self.mu_s, "k": self.k, "se_mu_s": float(np.sqrt(cov[0, 0])),
-                         "se_k": float(np.sqrt(cov[1, 1])), "loglik": float(np.log(lam).sum() - mu_s * T - k * comp_k),
-                         "n_events": int(n), "T_days": T, "n_iter": it + 1, "converged": bool(done),
+        n = idx_t.size
+        self.fit_info = {"mu_s": self.mu_s, "k": self.k, "se_mu_s": float(np.sqrt(max(cov[0, 0], 0.0))),
+                         "se_k": float(np.sqrt(max(cov[1, 1], 0.0))), "loglik": ll_final,
+                         "n_events": int(n), "T_days": T, "n_iter": n_it, "converged": bool(done),
+                         "kernel_opt_nit": int(opt_nit), "kernel_opt_converged": bool(opt_converged),
                          "branching_ratio": float(self.k * self.mean_productivity()),
+                         "alpha": float(self.alpha), "c_days": float(self.c_days),
+                         "p": float(self.p), "b": float(self.b),
+                         "m_d": self.m_d,
+                         "target_thin_ratio": self.target_thin_ratio,
+                         "causal_rolling_thin_days": self.causal_rolling_thin_days,
+                         "fit_kernel_params": self.fit_kernel_params,
+                         "max_branching_ratio": eff_max_br,
                          "in_window_cascade": self.in_window_cascade,
-                         "decluster_background": bool(update_mu0)}
+                         "decluster_background": bool(update_mu0),
+                         "bg_cascade_spread": self.bg_cascade_spread}
         return self.fit_info
 
     def mean_productivity(self) -> float:
-        """E[10^(alpha (m - m_d))] under P_m, so that n = k * this is the branching ratio."""
+        """E[10^(alpha (m - m_d))] under P_m, so that n = k * this is the branching ratio.
+
+        When ``target_thin_ratio`` is set (``m_d < m0_tgt``), combines the exact truncated-GR
+        productivity moment on complete ``[m0_tgt, m_max]`` with the empirical training productivity
+        moment on ``[m_d, m0_tgt)`` so sub-threshold detection roll-off is accounted for directly.
+        """
         beta, a = self.b * math.log(10.0), self.alpha * math.log(10.0)
+        m0_tgt = float(self.grid.magnitude_edges[0])
+        if self.target_thin_ratio is not None and self.m_d < m0_tgt - 1e-12:
+            r_tgt = float(np.clip(self.target_thin_ratio, 1e-6, 1.0 - 1e-6))
+            dm_hi = self.m_max - m0_tgt
+            if abs(beta - a) < 1e-12:
+                e_hi = (10.0 ** (self.alpha * (m0_tgt - self.m_d))) * beta * dm_hi / (1.0 - math.exp(-beta * dm_hi))
+            else:
+                e_hi = (
+                    (10.0 ** (self.alpha * (m0_tgt - self.m_d)))
+                    * (beta / (beta - a))
+                    * (1.0 - math.exp(-(beta - a) * dm_hi))
+                    / (1.0 - math.exp(-beta * dm_hi))
+                )
+            if self._sub_mags_train is not None and self._sub_mags_train.size > 0:
+                e_lo = float(np.mean(10.0 ** (self.alpha * (self._sub_mags_train - self.m_d))))
+            else:
+                dm_lo = m0_tgt - self.m_d
+                if abs(beta - a) < 1e-12:
+                    e_lo = beta * dm_lo / max(1.0 - math.exp(-beta * dm_lo), 1e-12)
+                else:
+                    e_lo = (beta / (beta - a)) * (1.0 - math.exp(-(beta - a) * dm_lo)) / max(1.0 - math.exp(-beta * dm_lo), 1e-12)
+            return float(r_tgt * e_hi + (1.0 - r_tgt) * e_lo)
         dm = self.m_max - self.m_d
         if abs(beta - a) < 1e-12:
             return beta * dm / (1.0 - math.exp(-beta * dm))
@@ -297,25 +772,637 @@ class ETASLiteBaseline(HistoricalRateBaseline):
         pm = self.magnitude_bin_probs()
         H = float(horizon_days)
         cas = self._cascade_grid(H) if self.in_window_cascade else None
-        rate = self.mu_s * self.mu0 * (cas["bg_int_W"] if cas is not None else H)
+        if cas is None or self.bg_cascade_spread == "in_cell_local":
+            rate = self.mu_s * self.mu0 * (cas["bg_int_W"] if cas is not None else H)
+        else:
+            bg_excess = max(float(cas["bg_int_W"]) - H, 0.0)
+            rate = self.mu_s * (self.mu0 * H + bg_excess * (self.mu0 @ cas["bg_transition"]))
         if history:
             now = issue_time or history[-1].time
             t, lat, lon, mag = self._arrays([e for e in history if e.time < now], now)
             if t.size:
+                m0_tgt = float(self.grid.magnitude_edges[0])
+                gamma_sub = float(self._causal_subthreshold_scales(t, lat, lon, mag, np.array([0.0]))[0])
+                par_scale = np.where(mag < m0_tgt - 1e-12, gamma_sub, 1.0)
                 age = -t
                 dpsi = omori_cdf(age + H, self.c_days, self.p) - omori_cdf(age, self.c_days, self.p)
-                w = self.k * self.productivity(mag) * dpsi
+                w = self.k * self.productivity(mag) * par_scale * dpsi
                 ix = np.flatnonzero(w > 0)
                 for s in range(0, ix.size, 2048):
                     b = ix[s:s + 2048]
                     rate = rate + w[b] @ self.cell_masses(lat[b], lon[b], mag[b])
                 if cas is not None:  # later generations triggered inside the window
-                    wc = self.k * self.productivity(mag) * np.maximum(self._cascade_psi(age, H, cas) - dpsi, 0.0)
+                    wc = self.k * self.productivity(mag) * par_scale * np.maximum(self._cascade_psi(age, H, cas) - dpsi, 0.0)
                     ix = np.flatnonzero(wc > 0)
                     for s in range(0, ix.size, 2048):
                         b = ix[s:s + 2048]
                         rate = rate + wc[b] @ self.cell_masses(lat[b], lon[b], mag[b], extra_d_km=cas["d_extra"])
         return rate[:, None] * pm[None, :]
+
+    def predict_windows(self, events: list[EarthquakeEvent], issue_times: list[datetime], horizon_days: float) -> np.ndarray:
+        """Exact batched equivalent of ``[fit_predict([e for e in events if e.time < t], horizon_days, t) for t in issue_times]``.
+
+        Precomputes time-invariant parent cell-mass matrices ``F_i(c)`` and ``F'_i(c)`` once across all
+        issue times rather than recomputing 440-cell arctan integrals per window.
+        """
+        if self.k is None or self.mu_s is None:
+            raise RuntimeError("ETASLiteBaseline: call fit() on a training period first (or pass k and mu_s)")
+        n_win = len(issue_times)
+        pm = self.magnitude_bin_probs()
+        H = float(horizon_days)
+        cas = self._cascade_grid(H) if self.in_window_cascade else None
+        if cas is None or self.bg_cascade_spread == "in_cell_local":
+            bg_rate = self.mu_s * self.mu0 * (cas["bg_int_W"] if cas is not None else H)
+        else:
+            bg_excess = max(float(cas["bg_int_W"]) - H, 0.0)
+            bg_rate = self.mu_s * (self.mu0 * H + bg_excess * (self.mu0 @ cas["bg_transition"]))
+
+        rates = np.broadcast_to(bg_rate[None, :], (n_win, self.grid.n_cells)).copy()
+        if not events or n_win == 0:
+            return rates[:, :, None] * pm[None, None, :]
+
+        t_ref = issue_times[0]
+        t_win = np.array([_days(tw - t_ref) for tw in issue_times], dtype=float)
+        max_win = float(t_win.max())
+        t, lat, lon, mag = self._arrays(events, t_ref)
+        keep = t < max_win
+        t, lat, lon, mag = t[keep], lat[keep], lon[keep], mag[keep]
+        if t.size == 0:
+            return rates[:, :, None] * pm[None, None, :]
+
+        m0_tgt = float(self.grid.magnitude_edges[0])
+        gamma_win = self._causal_subthreshold_scales(t, lat, lon, mag, t_win)  # (W,)
+        is_sub_all = mag < (m0_tgt - 1e-12)
+        kp = self.k * self.productivity(mag)
+        # Process parent chunks of 2048 so peak memory stays small even for >200,000 M>=2.0 events
+        for s0 in range(0, t.size, 2048):
+            s1 = min(s0 + 2048, t.size)
+            tb = t[s0:s1]
+            kpb = kp[s0:s1]
+            sub_b = is_sub_all[s0:s1]
+            f1_b = self.cell_masses(lat[s0:s1], lon[s0:s1], mag[s0:s1])  # (P_b, n_cells)
+            fc_b = self.cell_masses(lat[s0:s1], lon[s0:s1], mag[s0:s1], extra_d_km=cas["d_extra"]) if cas is not None else None
+
+            ages_mat = t_win[:, None] - tb[None, :]  # (W, P_b)
+            valid = ages_mat > 0.0
+            if not np.any(valid):
+                continue
+            ages_pos = np.where(valid, ages_mat, 0.0)
+            dpsi = np.where(valid, omori_cdf(ages_pos + H, self.c_days, self.p) - omori_cdf(ages_pos, self.c_days, self.p), 0.0)
+            scale_mat = np.where(sub_b[None, :], gamma_win[:, None], 1.0)
+            w1 = dpsi * kpb[None, :] * scale_mat
+            rates += w1 @ f1_b
+            if cas is not None and fc_b is not None:
+                flat_valid_ages = ages_mat[valid]
+                psi_valid = self._cascade_psi(flat_valid_ages, H, cas)
+                wc = np.zeros_like(dpsi)
+                wc[valid] = np.maximum(psi_valid - dpsi[valid], 0.0)
+                wc *= kpb[None, :] * scale_mat
+                rates += wc @ fc_b
+
+        return rates[:, :, None] * pm[None, None, :]
+
+    def export_window_parent_decomposition(
+        self,
+        events: list[EarthquakeEvent],
+        issue_times: list[datetime],
+        horizon_days: float,
+        max_active_parents: int = 1024,
+    ) -> dict:
+        """Export exact ``float64`` B1 parent-cascade decomposition for ``B1NestedAnisotropicHead``.
+
+        Decomposes ``predict_windows`` into:
+          - ``lambda_bg_cells_64``: ``(W, n_cells)`` target-thinned background cell counts,
+          - top ``<= max_active_parents`` active parents per window with target-thinned
+            ``(w1_m28_64, wc_m28_64)`` weights and compact unique-parent ``(f1_iso_64, fc_iso_64)``
+            cell-mass tables at ``d_extra = self.mean_child_d()``,
+          - ``lambda_rem_cells_64 >= 0``: exact remainder cell counts from parents beyond
+            ``max_active_parents``, guaranteeing ``max |reconstructed - rates_b1| < 1e-12`` in ``float64``,
+          - ``cap_diagnostics``: fraction of total triggered rate captured by ``max_active_parents``
+            overall and during active ``M >= 6.0`` / ``M >= 7.0`` sequences (PLAN_GATE_C_AMENDMENT.md §2.4).
+        """
+        if self.k is None or self.mu_s is None:
+            raise RuntimeError("ETASLiteBaseline: call fit() before export_window_parent_decomposition()")
+        n_win = len(issue_times)
+        n_cells = self.grid.n_cells
+        H = float(horizon_days)
+        m0_tgt = float(self.grid.magnitude_edges[0])
+        pm_full = np.asarray(self.magnitude_bin_probs(), dtype=np.float64)
+        thin_scale = float(pm_full.sum())
+        pm_rel_64 = pm_full / max(thin_scale, 1e-30)
+
+        cas = self._cascade_grid(H) if self.in_window_cascade else None
+        d_extra = float(cas["d_extra"]) if cas is not None else 0.0
+        if cas is None or self.bg_cascade_spread == "in_cell_local":
+            bg_raw = self.mu_s * self.mu0 * (cas["bg_int_W"] if cas is not None else H)
+        else:
+            bg_excess = max(float(cas["bg_int_W"]) - H, 0.0)
+            bg_raw = self.mu_s * (self.mu0 * H + bg_excess * (self.mu0 @ cas["bg_transition"]))
+        bg_cells_1 = np.asarray(bg_raw, dtype=np.float64) * thin_scale
+        lambda_bg_cells_64 = np.broadcast_to(bg_cells_1[None, :], (n_win, n_cells)).copy()
+
+        if not events or n_win == 0:
+            rates_b1 = lambda_bg_cells_64[:, :, None] * pm_rel_64[None, None, :]
+            return {
+                "rates_b1_64": rates_b1,
+                "lambda_bg_cells_64": lambda_bg_cells_64,
+                "lambda_rem_cells_64": np.zeros((n_win, n_cells), dtype=np.float64),
+                "pm_rel_64": pm_rel_64,
+                "thin_scale": thin_scale,
+                "b_B1": float(self.b),
+                "m_max": float(self.m_max),
+                "m0_tgt": m0_tgt,
+                "d_extra": d_extra,
+                "w1_m28_64": np.zeros((n_win, 1), dtype=np.float64),
+                "wc_m28_64": np.zeros((n_win, 1), dtype=np.float64),
+                "parent_mask": np.zeros((n_win, 1), dtype=bool),
+                "parent_uid_idx": np.zeros((n_win, 1), dtype=np.int64),
+                "parent_ages_64": np.zeros((n_win, 1), dtype=np.float64),
+                "parent_cell_idx": np.zeros((n_win, 1), dtype=np.int64),
+                "unique_f1_iso_64": np.zeros((1, n_cells), dtype=np.float64),
+                "unique_fc_iso_64": np.zeros((1, n_cells), dtype=np.float64),
+                "unique_lat_64": np.zeros(1, dtype=np.float64),
+                "unique_lon_64": np.zeros(1, dtype=np.float64),
+                "unique_depth_64": np.full(1, 8.0, dtype=np.float64),
+                "unique_mag_64": np.full(1, m0_tgt, dtype=np.float64),
+                "unique_d1_km_64": np.full(1, self.d_km, dtype=np.float64),
+                "cap_diagnostics": {
+                    "max_active_parents": int(max_active_parents),
+                    "mean_capture_fraction": 1.0,
+                    "min_capture_fraction": 1.0,
+                    "m6_plus_sequence_capture_fraction": None,
+                    "m7_plus_sequence_capture_fraction": None,
+                    "max_abs_reconstruction_err_64": 0.0,
+                },
+            }
+
+        t_ref = issue_times[0]
+        t_win = np.array([_days(tw - t_ref) for tw in issue_times], dtype=np.float64)
+        max_win = float(t_win.max())
+        t, lat, lon, dep, mag = self._arrays_with_depth(events, t_ref)
+        keep = t < max_win
+        t, lat, lon, dep, mag = t[keep], lat[keep], lon[keep], dep[keep], mag[keep]
+        if t.size == 0:
+            rates_b1 = lambda_bg_cells_64[:, :, None] * pm_rel_64[None, None, :]
+            return {
+                "rates_b1_64": rates_b1,
+                "lambda_bg_cells_64": lambda_bg_cells_64,
+                "lambda_rem_cells_64": np.zeros((n_win, n_cells), dtype=np.float64),
+                "pm_rel_64": pm_rel_64,
+                "thin_scale": thin_scale,
+                "b_B1": float(self.b),
+                "m_max": float(self.m_max),
+                "m0_tgt": m0_tgt,
+                "d_extra": d_extra,
+                "w1_m28_64": np.zeros((n_win, 1), dtype=np.float64),
+                "wc_m28_64": np.zeros((n_win, 1), dtype=np.float64),
+                "parent_mask": np.zeros((n_win, 1), dtype=bool),
+                "parent_uid_idx": np.zeros((n_win, 1), dtype=np.int64),
+                "parent_ages_64": np.zeros((n_win, 1), dtype=np.float64),
+                "parent_cell_idx": np.zeros((n_win, 1), dtype=np.int64),
+                "unique_f1_iso_64": np.zeros((1, n_cells), dtype=np.float64),
+                "unique_fc_iso_64": np.zeros((1, n_cells), dtype=np.float64),
+                "unique_lat_64": np.zeros(1, dtype=np.float64),
+                "unique_lon_64": np.zeros(1, dtype=np.float64),
+                "unique_depth_64": np.full(1, 8.0, dtype=np.float64),
+                "unique_mag_64": np.full(1, m0_tgt, dtype=np.float64),
+                "unique_d1_km_64": np.full(1, self.d_km, dtype=np.float64),
+                "cap_diagnostics": {
+                    "max_active_parents": int(max_active_parents),
+                    "mean_capture_fraction": 1.0,
+                    "min_capture_fraction": 1.0,
+                    "m6_plus_sequence_capture_fraction": None,
+                    "m7_plus_sequence_capture_fraction": None,
+                    "max_abs_reconstruction_err_64": 0.0,
+                },
+            }
+
+        k_max = max(1, int(max_active_parents))
+        gamma_win = self._causal_subthreshold_scales(t, lat, lon, mag, t_win)
+        is_sub_all = mag < (m0_tgt - 1e-12)
+        kp_thinned = (self.k * self.productivity(mag)) * thin_scale
+
+        trig_uncapped_64 = np.zeros((n_win, n_cells), dtype=np.float64)
+        # Running top-k buffers across parent chunks of 2048
+        top_wt = np.zeros((n_win, 0), dtype=np.float64)
+        top_w1 = np.zeros((n_win, 0), dtype=np.float64)
+        top_wc = np.zeros((n_win, 0), dtype=np.float64)
+        top_gid = np.full((n_win, 0), -1, dtype=np.int64)
+
+        for s0 in range(0, t.size, 2048):
+            s1 = min(s0 + 2048, t.size)
+            tb = t[s0:s1]
+            kpb = kp_thinned[s0:s1]
+            sub_b = is_sub_all[s0:s1]
+            f1_b = self.cell_masses(lat[s0:s1], lon[s0:s1], mag[s0:s1])
+            fc_b = self.cell_masses(lat[s0:s1], lon[s0:s1], mag[s0:s1], extra_d_km=d_extra) if cas is not None else f1_b
+
+            ages_mat = t_win[:, None] - tb[None, :]
+            valid = ages_mat > 0.0
+            if not np.any(valid):
+                continue
+            ages_pos = np.where(valid, ages_mat, 0.0)
+            dpsi = np.where(valid, omori_cdf(ages_pos + H, self.c_days, self.p) - omori_cdf(ages_pos, self.c_days, self.p), 0.0)
+            scale_mat = np.where(sub_b[None, :], gamma_win[:, None], 1.0)
+            w1 = dpsi * kpb[None, :] * scale_mat
+            trig_uncapped_64 += w1 @ f1_b
+            if cas is not None:
+                psi_valid = self._cascade_psi(ages_mat[valid], H, cas)
+                wc = np.zeros_like(dpsi)
+                wc[valid] = np.maximum(psi_valid - dpsi[valid], 0.0)
+                wc *= kpb[None, :] * scale_mat
+                trig_uncapped_64 += wc @ fc_b
+            else:
+                wc = np.zeros_like(w1)
+
+            wt_chunk = w1 + wc
+            gid_chunk = np.broadcast_to(np.arange(s0, s1, dtype=np.int64)[None, :], (n_win, s1 - s0))
+            gid_chunk = np.where(wt_chunk > 0.0, gid_chunk, -1)
+
+            cand_wt = np.concatenate([top_wt, wt_chunk], axis=1)
+            cand_w1 = np.concatenate([top_w1, w1], axis=1)
+            cand_wc = np.concatenate([top_wc, wc], axis=1)
+            cand_gid = np.concatenate([top_gid, gid_chunk], axis=1)
+            if cand_wt.shape[1] > k_max:
+                part_idx = np.argpartition(cand_wt, -k_max, axis=1)[:, -k_max:]
+                row_i = np.arange(n_win)[:, None]
+                cand_wt = cand_wt[row_i, part_idx]
+                cand_w1 = cand_w1[row_i, part_idx]
+                cand_wc = cand_wc[row_i, part_idx]
+                cand_gid = cand_gid[row_i, part_idx]
+            top_wt, top_w1, top_wc, top_gid = cand_wt, cand_w1, cand_wc, cand_gid
+
+        # Sort active parents per window in descending weight order so index 0..P_aniso-1 are always most active!
+        if top_wt.shape[1] > 0:
+            ord_desc = np.argsort(-top_wt, axis=1)
+            row_i = np.arange(n_win)[:, None]
+            top_wt = top_wt[row_i, ord_desc]
+            top_w1 = top_w1[row_i, ord_desc]
+            top_wc = top_wc[row_i, ord_desc]
+            top_gid = top_gid[row_i, ord_desc]
+            parent_mask = (top_gid >= 0) & (top_wt > 0.0)
+            p_eff = max(1, int(np.max(parent_mask.sum(axis=1))))
+            top_wt = top_wt[:, :p_eff]
+            top_w1 = np.where(parent_mask[:, :p_eff], top_w1[:, :p_eff], 0.0)
+            top_wc = np.where(parent_mask[:, :p_eff], top_wc[:, :p_eff], 0.0)
+            top_gid = np.where(parent_mask[:, :p_eff], top_gid[:, :p_eff], -1)
+            parent_mask = parent_mask[:, :p_eff]
+        else:
+            p_eff = 1
+            top_w1 = np.zeros((n_win, 1), dtype=np.float64)
+            top_wc = np.zeros((n_win, 1), dtype=np.float64)
+            top_gid = np.full((n_win, 1), -1, dtype=np.int64)
+            parent_mask = np.zeros((n_win, 1), dtype=bool)
+
+        valid_gids = np.unique(top_gid[parent_mask])
+        if valid_gids.size > 0:
+            u_lat = lat[valid_gids]
+            u_lon = lon[valid_gids]
+            u_dep = dep[valid_gids]
+            u_mag = mag[valid_gids]
+            u_d1 = self.d_of_m(u_mag)
+            u_f1_chunks, u_fc_chunks = [], []
+            for u0 in range(0, valid_gids.size, 2048):
+                u1 = min(u0 + 2048, valid_gids.size)
+                f1_u = self.cell_masses(u_lat[u0:u1], u_lon[u0:u1], u_mag[u0:u1])
+                fc_u = self.cell_masses(u_lat[u0:u1], u_lon[u0:u1], u_mag[u0:u1], extra_d_km=d_extra) if cas is not None else f1_u
+                u_f1_chunks.append(f1_u)
+                u_fc_chunks.append(fc_u)
+            unique_f1_iso_64 = np.concatenate(u_f1_chunks, axis=0)
+            unique_fc_iso_64 = np.concatenate(u_fc_chunks, axis=0)
+            gid_to_uid = np.zeros(t.size, dtype=np.int64)
+            gid_to_uid[valid_gids] = np.arange(valid_gids.size, dtype=np.int64)
+            safe_gid = np.where(parent_mask, top_gid, valid_gids[0])
+            parent_uid_idx = np.where(parent_mask, gid_to_uid[safe_gid], 0)
+            parent_ages_64 = np.where(parent_mask, t_win[:, None] - t[safe_gid], 0.0)
+            u_cells = self._cell_of(u_lat, u_lon).astype(np.int64)
+            parent_cell_idx = np.where(parent_mask, u_cells[parent_uid_idx], 0)
+        else:
+            unique_f1_iso_64 = np.zeros((1, n_cells), dtype=np.float64)
+            unique_fc_iso_64 = np.zeros((1, n_cells), dtype=np.float64)
+            u_lat = np.zeros(1, dtype=np.float64)
+            u_lon = np.zeros(1, dtype=np.float64)
+            u_dep = np.full(1, 8.0, dtype=np.float64)
+            u_mag = np.full(1, m0_tgt, dtype=np.float64)
+            u_d1 = np.full(1, self.d_km, dtype=np.float64)
+            parent_uid_idx = np.zeros((n_win, p_eff), dtype=np.int64)
+            parent_ages_64 = np.zeros((n_win, p_eff), dtype=np.float64)
+            parent_cell_idx = np.zeros((n_win, p_eff), dtype=np.int64)
+
+        trig_top_64 = np.zeros((n_win, n_cells), dtype=np.float64)
+        for w0 in range(0, n_win, 64):
+            w1_idx = min(w0 + 64, n_win)
+            uids_b = parent_uid_idx[w0:w1_idx]
+            f1_g = unique_f1_iso_64[uids_b]
+            fc_g = unique_fc_iso_64[uids_b]
+            trig_top_64[w0:w1_idx] = (
+                np.einsum("wp,wpc->wc", top_w1[w0:w1_idx], f1_g)
+                + np.einsum("wp,wpc->wc", top_wc[w0:w1_idx], fc_g)
+            )
+
+        lambda_rem_cells_64 = np.maximum(trig_uncapped_64 - trig_top_64, 0.0)
+        rates_b1_64 = (lambda_bg_cells_64 + trig_uncapped_64)[:, :, None] * pm_rel_64[None, None, :]
+        rates_recon_64 = (lambda_bg_cells_64 + lambda_rem_cells_64 + trig_top_64)[:, :, None] * pm_rel_64[None, None, :]
+        max_recon_err = float(np.max(np.abs(rates_recon_64 - rates_b1_64)))
+
+        uncap_sum = trig_uncapped_64.sum(axis=1)
+        top_sum = trig_top_64.sum(axis=1)
+        cap_frac = np.where(uncap_sum > 1e-12, np.clip(top_sum / np.maximum(uncap_sum, 1e-30), 0.0, 1.0), 1.0)
+
+        def _seq_capture(min_mainshock_mag: float) -> float | None:
+            t_big = t[mag >= min_mainshock_mag]
+            if t_big.size == 0:
+                return None
+            idx_prev = np.searchsorted(t_big, t_win, side="left") - 1
+            in_seq = (idx_prev >= 0) & ((t_win - t_big[np.maximum(idx_prev, 0)]) <= 90.0) & (uncap_sum > 1e-9)
+            if not np.any(in_seq):
+                return None
+            return float(np.min(cap_frac[in_seq]))
+
+        return {
+            "rates_b1_64": rates_b1_64,
+            "lambda_bg_cells_64": lambda_bg_cells_64,
+            "lambda_rem_cells_64": lambda_rem_cells_64,
+            "pm_rel_64": pm_rel_64,
+            "thin_scale": thin_scale,
+            "b_B1": float(self.b),
+            "m_max": float(self.m_max),
+            "m0_tgt": m0_tgt,
+            "d_extra": d_extra,
+            "w1_m28_64": top_w1,
+            "wc_m28_64": top_wc,
+            "parent_mask": parent_mask,
+            "parent_uid_idx": parent_uid_idx,
+            "parent_ages_64": parent_ages_64,
+            "parent_cell_idx": parent_cell_idx,
+            "unique_f1_iso_64": unique_f1_iso_64,
+            "unique_fc_iso_64": unique_fc_iso_64,
+            "unique_lat_64": u_lat,
+            "unique_lon_64": u_lon,
+            "unique_depth_64": u_dep,
+            "unique_mag_64": u_mag,
+            "unique_d1_km_64": u_d1,
+            "cap_diagnostics": {
+                "max_active_parents": int(k_max),
+                "mean_capture_fraction": float(np.mean(cap_frac)),
+                "min_capture_fraction": float(np.min(cap_frac)),
+                "m6_plus_sequence_capture_fraction": _seq_capture(6.0),
+                "m7_plus_sequence_capture_fraction": _seq_capture(7.0),
+                "max_abs_reconstruction_err_64": max_recon_err,
+            },
+        }
+
+    def sample_continuous_parent_ruptures(
+        self,
+        decomp: dict,
+        window_idx: int,
+        site_lat: float,
+        site_lon: float,
+        n_draws: int = 240,
+        local_radius_km: float = 125.0,
+        min_engineering_mag: float = 4.5,
+        rng: np.random.Generator | None = None,
+        bg_cell_mult: np.ndarray | None = None,
+        parent_prod_mult: np.ndarray | None = None,
+        parent_q12: np.ndarray | None = None,
+        parent_mxy: np.ndarray | None = None,
+        b_cell_delta: np.ndarray | None = None,
+    ) -> dict[str, np.ndarray | float]:
+        """Sample continuous-epicenter ``M >= min_engineering_mag`` ruptures within ``local_radius_km`` of ``(site_lat, site_lon)``.
+
+        Provides exact ``AGENTS.md §0 Rule 4`` continuous-epicenter parity between isotropic ``B1_ml``
+        (all multiplier overrides ``None``) and ``B1NestedAnisotropicHead`` (``(a_ssl)``, passing learned
+        background, productivity, strike-quadrupole ``q12``, migration-dipole ``mxy``, and ``b_cell_delta``),
+        never snapping parent ruptures to coarse 55 km cell centroids!
+        """
+        rng = np.random.default_rng(0) if rng is None else rng
+        w = int(window_idx)
+        g = self.grid
+        m0_tgt = float(decomp["m0_tgt"])
+        m_max = float(decomp["m_max"])
+        b_base = float(decomp["b_B1"])
+        d_extra = float(decomp["d_extra"])
+        m_lo_eng = max(float(min_engineering_mag), m0_tgt)
+
+        b_cells = np.full(g.n_cells, b_base, dtype=np.float64)
+        if b_cell_delta is not None:
+            b_cells = np.clip(
+                b_cells + np.asarray(b_cell_delta, dtype=np.float64),
+                min(0.30, b_base),
+                max(2.40, b_base),
+            )
+        beta_cells = b_cells * math.log(10.0)
+        p_eng_cells = (
+            np.exp(-beta_cells * (m_lo_eng - m0_tgt)) - np.exp(-beta_cells * (m_max - m0_tgt))
+        ) / np.maximum(1.0 - np.exp(-beta_cells * (m_max - m0_tgt)), 1e-12)
+
+        bg_c = np.asarray(decomp["lambda_bg_cells_64"][w], dtype=np.float64).copy()
+        if bg_cell_mult is not None:
+            bg_c = bg_c * np.asarray(bg_cell_mult, dtype=np.float64)
+        bg_c = bg_c + np.asarray(decomp["lambda_rem_cells_64"][w], dtype=np.float64)
+
+        lon_e, lat_e = self._cell_edges()
+        dlon = lon_e[1] - lon_e[0]
+        dlat = lat_e[1] - lat_e[0]
+        cy, cx = np.meshgrid(0.5 * (lat_e[:-1] + lat_e[1:]), 0.5 * (lon_e[:-1] + lon_e[1:]), indexing="ij")
+        cy_f, cx_f = cy.ravel(), cx.ravel()
+        cos_s = math.cos(math.radians(site_lat))
+
+        # Exact cell-disc overlap fraction via 4x4 sub-cell grid so boundary cells are measure-consistent
+        sub_o = (np.arange(4, dtype=np.float64) + 0.5) / 4.0
+        sy, sx = np.meshgrid(sub_o, sub_o, indexing="ij")
+        i_la_all, i_lo_all = np.divmod(np.arange(g.n_cells), g.n_lon)
+        lat_sub = lat_e[i_la_all, None] + dlat * sy.ravel()[None, :]
+        lon_sub = lon_e[i_lo_all, None] + dlon * sx.ravel()[None, :]
+        in_sub = np.hypot((lon_sub - site_lon) * KM_PER_DEG_LON * cos_s, (lat_sub - site_lat) * KM_PER_DEG_LAT) <= local_radius_km
+        cell_disc_frac = in_sub.mean(axis=1)
+        bg_local_rates = np.maximum(bg_c * p_eng_cells * cell_disc_frac, 0.0)
+
+        pmk = np.asarray(decomp["parent_mask"][w], dtype=bool)
+        act_p = np.flatnonzero(pmk)
+        n_act = act_p.size
+
+        # Polar quadrature / discrete sampling ring (16 radial quantiles x 24 azimuths = 384 continuous rays per parent)
+        n_rad, n_az = 16, 24
+        u_rad = (np.arange(n_rad, dtype=np.float64) + 0.5) / n_rad
+        r_unit = np.sqrt(1.0 / ((1.0 - u_rad) ** 2) - 1.0)
+        az_grid = np.linspace(0.0, 2.0 * math.pi, n_az, endpoint=False)
+        ru_g, az_g = np.meshgrid(r_unit, az_grid, indexing="ij")
+        ru_flat = ru_g.ravel()
+        cos_az = np.cos(az_g.ravel())
+        sin_az = np.sin(az_g.ravel())
+        n_rays = ru_flat.size
+
+        par_ray_rates = np.zeros((n_act, 2, n_rays), dtype=np.float64)
+        par_lats = np.empty(n_act, dtype=np.float64)
+        par_lons = np.empty(n_act, dtype=np.float64)
+        par_deps = np.empty(n_act, dtype=np.float64)
+        par_d1 = np.empty(n_act, dtype=np.float64)
+        par_betas = np.empty(n_act, dtype=np.float64)
+
+        if n_act > 0:
+            uids = decomp["parent_uid_idx"][w, act_p]
+            p_cells = decomp["parent_cell_idx"][w, act_p]
+            par_lats = decomp["unique_lat_64"][uids]
+            par_lons = decomp["unique_lon_64"][uids]
+            par_deps = decomp["unique_depth_64"][uids]
+            par_d1 = decomp["unique_d1_km_64"][uids]
+            par_betas = beta_cells[p_cells]
+            p_eng_par = p_eng_cells[p_cells]
+
+            pmult = np.ones(n_act, dtype=np.float64) if parent_prod_mult is None else np.asarray(parent_prod_mult[act_p], dtype=np.float64)
+            w1_act = decomp["w1_m28_64"][w, act_p] * pmult * p_eng_par
+            wc_act = decomp["wc_m28_64"][w, act_p] * pmult * p_eng_par
+            cos_p = np.cos(np.radians(par_lats))
+
+            for g_idx, (w_gen, extra_d) in enumerate(((w1_act, 0.0), (wc_act, d_extra))):
+                if float(w_gen.sum()) <= 1e-15:
+                    continue
+                d_vec = par_d1 + extra_d  # (n_act,)
+                r_km = d_vec[:, None] * ru_flat[None, :]  # (n_act, n_rays)
+                dx_km = r_km * cos_az[None, :]
+                dy_km = r_km * sin_az[None, :]
+                rlat = par_lats[:, None] + dy_km / KM_PER_DEG_LAT
+                rlon = par_lons[:, None] + dx_km / (KM_PER_DEG_LON * np.maximum(cos_p[:, None], 1e-4))
+                in_box = (
+                    (rlat >= g.min_lat) & (rlat <= g.max_lat) & (rlon >= g.min_lon) & (rlon <= g.max_lon)
+                )
+                in_disc = (
+                    np.hypot((rlon - site_lon) * KM_PER_DEG_LON * cos_s, (rlat - site_lat) * KM_PER_DEG_LAT)
+                    <= local_radius_km
+                )
+                if parent_q12 is not None or parent_mxy is not None:
+                    q12_a = np.zeros((n_act, 2), dtype=np.float64) if parent_q12 is None else np.asarray(parent_q12[act_p], dtype=np.float64)
+                    mxy_a = np.zeros((n_act, 2), dtype=np.float64) if parent_mxy is None else np.asarray(parent_mxy[act_p], dtype=np.float64)
+                    u2 = r_km * r_km + (d_vec * d_vec)[:, None]
+                    eta_ray = (
+                        q12_a[:, [0]] * (dx_km * dx_km - dy_km * dy_km) / u2
+                        + q12_a[:, [1]] * (2.0 * dx_km * dy_km) / u2
+                        + mxy_a[:, [0]] * dx_km / np.sqrt(u2)
+                        + mxy_a[:, [1]] * dy_km / np.sqrt(u2)
+                    )
+                    w_ray = np.exp(np.clip(eta_ray, -8.0, 8.0))
+                    # Normalize over all rays so total R^2 Cauchy probability is 1.0 (preserving exact parent productivity!)
+                    w_ray = w_ray / np.maximum(w_ray.sum(axis=1, keepdims=True), 1e-30)
+                else:
+                    w_ray = np.full((n_act, n_rays), 1.0 / n_rays, dtype=np.float64)
+                par_ray_rates[:, g_idx, :] = w_gen[:, None] * w_ray * (in_box & in_disc)
+
+        tot_bg = float(bg_local_rates.sum())
+        tot_par = float(par_ray_rates.sum())
+        lam_local = tot_bg + tot_par
+        if lam_local <= 1e-12:
+            return {
+                "lat": np.full(16, site_lat, dtype=np.float64),
+                "lon": np.full(16, site_lon, dtype=np.float64),
+                "depth_km": np.full(16, 8.0, dtype=np.float64),
+                "mag": np.full(16, m_lo_eng, dtype=np.float64),
+                "weights": np.ones(16, dtype=np.float64),
+                "expected_count": 0.0,
+            }
+
+        # Combine background cells + active parent rays into one exact categorical target & proximity-tilted proposal
+        bg_idx_act = np.flatnonzero(bg_local_rates > 0.0)
+        n_bg_act = bg_idx_act.size
+        flat_par = par_ray_rates.ravel()
+        par_nz = np.flatnonzero(flat_par > 0.0)
+
+        p_atoms = np.concatenate([bg_local_rates[bg_idx_act], flat_par[par_nz]]) / lam_local
+        # Compute approximate distance to site for importance-proposal tilting toward close ruptures
+        dist_bg = np.hypot((cx_f[bg_idx_act] - site_lon) * KM_PER_DEG_LON * cos_s, (cy_f[bg_idx_act] - site_lat) * KM_PER_DEG_LAT)
+        if par_nz.size > 0:
+            p_i_nz, rem_nz = np.divmod(par_nz, 2 * n_rays)
+            g_i_nz, r_i_nz = np.divmod(rem_nz, n_rays)
+            d_nz = par_d1[p_i_nz] + np.where(g_i_nz == 1, d_extra, 0.0)
+            r_nz = d_nz * ru_flat[r_i_nz]
+            cos_pnz = np.maximum(np.cos(np.radians(par_lats[p_i_nz])), 1e-4)
+            la_nz = par_lats[p_i_nz] + (r_nz * sin_az[r_i_nz]) / KM_PER_DEG_LAT
+            lo_nz = par_lons[p_i_nz] + (r_nz * cos_az[r_i_nz]) / (KM_PER_DEG_LON * cos_pnz)
+            dist_par = np.hypot((lo_nz - site_lon) * KM_PER_DEG_LON * cos_s, (la_nz - site_lat) * KM_PER_DEG_LAT)
+        else:
+            p_i_nz = g_i_nz = r_i_nz = np.zeros(0, dtype=np.int64)
+            la_nz = lo_nz = dist_par = np.zeros(0, dtype=np.float64)
+
+        dist_atoms = np.concatenate([dist_bg, dist_par])
+        prox = np.exp(-dist_atoms / 40.0)
+        q_atoms = 0.25 * p_atoms + 0.75 * ((p_atoms * prox) / max(float(np.sum(p_atoms * prox)), 1e-30))
+        q_atoms = q_atoms / q_atoms.sum()
+
+        picks = rng.choice(p_atoms.size, size=n_draws, p=q_atoms)
+        iw_spatial = p_atoms[picks] / np.maximum(q_atoms[picks], 1e-30)
+
+        lats_out = np.empty(n_draws, dtype=np.float64)
+        lons_out = np.empty(n_draws, dtype=np.float64)
+        deps_out = np.empty(n_draws, dtype=np.float64)
+        betas_out = np.empty(n_draws, dtype=np.float64)
+
+        is_bg_pick = picks < n_bg_act
+        if np.any(is_bg_pick):
+            n_b_draws = int(is_bg_pick.sum())
+            c_chosen = bg_idx_act[picks[is_bg_pick]]
+            ila_c, ilo_c = np.divmod(c_chosen, g.n_lon)
+            # Sample uniformly inside cell intersected with local disc
+            la_b = lat_e[ila_c] + dlat * rng.random(n_b_draws)
+            lo_b = lon_e[ilo_c] + dlon * rng.random(n_b_draws)
+            for _ in range(12):
+                bad = np.hypot((lo_b - site_lon) * KM_PER_DEG_LON * cos_s, (la_b - site_lat) * KM_PER_DEG_LAT) > local_radius_km
+                if not np.any(bad):
+                    break
+                nb = int(bad.sum())
+                la_b[bad] = lat_e[ila_c[bad]] + dlat * rng.random(nb)
+                lo_b[bad] = lon_e[ilo_c[bad]] + dlon * rng.random(nb)
+            lats_out[is_bg_pick] = la_b
+            lons_out[is_bg_pick] = lo_b
+            deps_out[is_bg_pick] = rng.uniform(4.0, 14.0, size=n_b_draws)
+            betas_out[is_bg_pick] = beta_cells[c_chosen]
+
+        if np.any(~is_bg_pick):
+            k_par = picks[~is_bg_pick] - n_bg_act
+            n_p_draws = int(k_par.size)
+            # Add continuous jitter within each (u_rad, az) polar cell while keeping inside disc & box
+            pi_d = p_i_nz[k_par]
+            gi_d = g_i_nz[k_par]
+            ri_d = r_i_nz[k_par]
+            ir_bin, iaz_bin = np.divmod(ri_d, n_az)
+            u_j = np.clip((ir_bin + rng.random(n_p_draws)) / n_rad, 1e-6, 1.0 - 1e-6)
+            az_j = (iaz_bin + rng.random(n_p_draws)) * (2.0 * math.pi / n_az)
+            d_j = par_d1[pi_d] + np.where(gi_d == 1, d_extra, 0.0)
+            r_j = np.minimum(d_j * np.sqrt(1.0 / ((1.0 - u_j) ** 2) - 1.0), 250.0)
+            cos_pj = np.maximum(np.cos(np.radians(par_lats[pi_d])), 1e-4)
+            la_p = par_lats[pi_d] + (r_j * np.sin(az_j)) / KM_PER_DEG_LAT
+            lo_p = par_lons[pi_d] + (r_j * np.cos(az_j)) / (KM_PER_DEG_LON * cos_pj)
+            out_dom = (
+                (la_p < g.min_lat) | (la_p > g.max_lat) | (lo_p < g.min_lon) | (lo_p > g.max_lon)
+                | (np.hypot((lo_p - site_lon) * KM_PER_DEG_LON * cos_s, (la_p - site_lat) * KM_PER_DEG_LAT) > local_radius_km)
+            )
+            la_p = np.where(out_dom, la_nz[k_par], la_p)
+            lo_p = np.where(out_dom, lo_nz[k_par], lo_p)
+            lats_out[~is_bg_pick] = la_p
+            lons_out[~is_bg_pick] = lo_p
+            deps_out[~is_bg_pick] = np.clip(par_deps[pi_d] + rng.normal(0.0, 2.0, size=n_p_draws), 1.5, 25.0)
+            betas_out[~is_bg_pick] = par_betas[pi_d]
+
+        # Importance-tilted magnitude sampling on [m_lo_eng, m_max] toward larger M >= 5.5 ruptures
+        beta_q = np.maximum(0.45 * betas_out, 0.55)
+        span_m = max(m_max - m_lo_eng, 0.2)
+        norm_p = np.maximum(1.0 - np.exp(-betas_out * span_m), 1e-12)
+        norm_q = np.maximum(1.0 - np.exp(-beta_q * span_m), 1e-12)
+        u_m = rng.random(n_draws)
+        mags_out = m_lo_eng - np.log1p(-u_m * norm_q) / beta_q
+        log_iw_m = (
+            np.log(betas_out / norm_p)
+            - np.log(beta_q / norm_q)
+            - (betas_out - beta_q) * (mags_out - m_lo_eng)
+        )
+        iw_tot = iw_spatial * np.exp(np.clip(log_iw_m, -30.0, 30.0))
+        return {
+            "lat": lats_out,
+            "lon": lons_out,
+            "depth_km": deps_out,
+            "mag": mags_out,
+            "weights": iw_tot,
+            "expected_count": float(lam_local),
+        }
 
     # ------------------------------------------------------------------ in-window cascade
     def _cascade_grid(self, horizon_days: float) -> dict:
@@ -332,7 +1419,13 @@ class ETASLiteBaseline(HistoricalRateBaseline):
             tau, W, _ = _solve_volterra_cascade_grid(f64(n), f64(self.c_days), f64(self.p),
                                                      t_max=max(float(horizon_days), 1.0), n_grid=self.n_volterra_grid)
             bg = float(_eval_volterra_bg_integral(torch.tensor([float(horizon_days)], dtype=torch.float64), tau, W)[0])
-            cache[key] = {"tau": tau, "W": W, "bg_int_W": bg, "n": n, "d_extra": self.mean_child_d()}
+            d_ext = self.mean_child_d()
+            lon_e, lat_e = self._cell_edges()
+            i_la, i_lo = np.divmod(np.arange(self.grid.n_cells), self.grid.n_lon)
+            lat_c = 0.5 * (lat_e[i_la] + lat_e[i_la + 1])
+            lon_c = 0.5 * (lon_e[i_lo] + lon_e[i_lo + 1])
+            bg_tr = self._cell_scale_masses(lat_c, lon_c, scale_d_km=d_ext)
+            cache[key] = {"tau": tau, "W": W, "bg_int_W": bg, "n": n, "d_extra": d_ext, "bg_transition": bg_tr}
             self._cascade_cache = cache
         return cache[key]
 
@@ -343,8 +1436,8 @@ class ETASLiteBaseline(HistoricalRateBaseline):
         from cvar_psha.eq_jepa.model_hjepa import _eval_volterra_psi
         out = np.empty(age.size)
         f64 = lambda v: torch.tensor(float(v), dtype=torch.float64)
-        for s in range(0, age.size, 4096):
-            a = torch.tensor(np.asarray(age[s:s + 4096], dtype=float), dtype=torch.float64)[None, :]
-            out[s:s + 4096] = _eval_volterra_psi(a, torch.tensor([float(horizon_days)], dtype=torch.float64),
-                                                 cas["tau"], cas["W"], f64(self.c_days), f64(self.p))[0].numpy()
+        for s in range(0, age.size, 65536):
+            a = torch.tensor(np.asarray(age[s:s + 65536], dtype=float), dtype=torch.float64)[None, :]
+            out[s:s + 65536] = _eval_volterra_psi(a, torch.tensor([float(horizon_days)], dtype=torch.float64),
+                                                   cas["tau"], cas["W"], f64(self.c_days), f64(self.p))[0].numpy()
         return out

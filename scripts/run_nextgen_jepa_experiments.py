@@ -156,21 +156,56 @@ def block_bootstrap_diff_ci(
     return pt, float(lo), float(hi)
 
 
+def joint_window_seed_block_bootstrap_ci(
+    ll_a_sw: np.ndarray,
+    ll_b_sw: np.ndarray,
+    n_w: np.ndarray,
+    block_len: int = 4,
+    n_boot: int = 10000,
+    seed: int = 20261218,
+) -> tuple[float, float, float]:
+    """Joint test-window + seed 95% block bootstrap CI (AGENTS.md §0 Rule 7)."""
+    X = np.atleast_2d(np.asarray(ll_a_sw, dtype=np.float64))
+    Y = np.broadcast_to(np.asarray(ll_b_sw, dtype=np.float64), X.shape)
+    nw = np.asarray(n_w, dtype=np.float64)
+    W = len(nw)
+    pt = float(((X - Y).sum(axis=1) / max(nw.sum(), 1.0)).mean())
+    if W < 4:
+        return pt, pt, pt
+    rng = np.random.default_rng(seed)
+    b_len = min(max(1, block_len), W)
+    nb = int(math.ceil(W / b_len))
+    starts = rng.integers(0, W - b_len + 1, size=(n_boot, nb))
+    idx = (starts[:, :, None] + np.arange(b_len)[None, None, :]).reshape(n_boot, -1)[:, :W]
+    ss = rng.integers(0, X.shape[0], size=(n_boot, X.shape[0]))
+    d_mat = X - Y  # (S, W)
+    # Vectorized evaluation over replicates
+    boots = np.empty(n_boot, dtype=np.float64)
+    n_sums = np.maximum(nw[idx].sum(axis=1), 1.0)
+    for b_i in range(n_boot):
+        boots[b_i] = d_mat[ss[b_i]][:, idx[b_i]].sum(axis=1).mean() / n_sums[b_i]
+    lo, hi = np.percentile(boots, [2.5, 97.5])
+    return pt, float(lo), float(hi)
+
+
 def csep_w_test_stats(ll_a_w: np.ndarray, ll_b_w: np.ndarray) -> dict[str, float]:
+    """Per-window Wilcoxon signed-rank statistics (note: not the per-earthquake Rhoades et al. 2011 W-test)."""
     diff = np.asarray(ll_a_w, dtype=np.float64) - np.asarray(ll_b_w, dtype=np.float64)
     wins = int(np.sum(diff > 0.0))
     W = len(diff)
     nz = diff[np.abs(diff) > 1e-12]
     if nz.size >= 8:
-        _, p_val = wilcoxon(nz, alternative="greater")
+        _, p_gt = wilcoxon(nz, alternative="greater")
+        _, p_two = wilcoxon(nz, alternative="two-sided")
     else:
-        p_val = 1.0
+        p_gt, p_two = 1.0, 1.0
     return {
         "wins": wins,
         "n_windows": W,
         "win_fraction": float(wins / max(W, 1)),
         "median_window_nats": float(np.median(diff)),
-        "wilcoxon_p_greater": float(p_val),
+        "wilcoxon_p_greater": float(p_gt),
+        "wilcoxon_p_two_sided": float(p_two),
     }
 
 
@@ -657,13 +692,17 @@ def _summarize_multiseed(
     diffs = a_igs - c_igs
     etas_ig = float(etas_score["ig_per_event"])
 
-    ll_a_mean = np.mean([r["a"]["ll_w"] for r in seed_results], axis=0)
-    ll_c_mean = np.mean([r["c"]["ll_w"] for r in c_results], axis=0)
+    ll_a_sw = np.asarray([r["a"]["ll_w"] for r in seed_results], dtype=np.float64)
+    ll_c_sw = np.asarray([r["c"]["ll_w"] for r in c_results], dtype=np.float64)
+    ll_a_mean = np.mean(ll_a_sw, axis=0)
+    ll_c_mean = np.mean(ll_c_sw, axis=0)
     ll_d_w = np.asarray(etas_score["ll_w"], dtype=np.float64)
     n_w = np.asarray(etas_score["n_w"], dtype=np.float64)
 
     ac_pt, ac_lo, ac_hi = block_bootstrap_diff_ci(ll_a_mean, ll_c_mean, n_w)
     ad_pt, ad_lo, ad_hi = block_bootstrap_diff_ci(ll_a_mean, ll_d_w, n_w)
+    _, ac_ws_lo, ac_ws_hi = joint_window_seed_block_bootstrap_ci(ll_a_sw, ll_c_sw, n_w)
+    _, ad_ws_lo, ad_ws_hi = joint_window_seed_block_bootstrap_ci(ll_a_sw, ll_d_w, n_w)
     w_stats = csep_w_test_stats(ll_a_mean, ll_c_mean)
 
     tot_over_etas = float(a_igs.mean() - etas_ig)
@@ -680,13 +719,22 @@ def _summarize_multiseed(
         "a_minus_c_mean": float(diffs.mean()),
         "a_minus_c_seed_se": float(np.std(diffs, ddof=1) / math.sqrt(len(diffs))) if len(diffs) > 1 else 0.0,
         "a_minus_c_block_ci95": [ac_lo, ac_hi],
+        "a_minus_c_window_seed_block_ci95": [ac_ws_lo, ac_ws_hi],
         "a_minus_etas_mean": tot_over_etas,
         "a_minus_etas_block_ci95": [ad_lo, ad_hi],
+        "a_minus_etas_window_seed_block_ci95": [ad_ws_lo, ad_ws_hi],
         "latent_gain_share_over_etaslite": latent_share,
         "seeds_ahead_of_c": int(np.sum(diffs > 0.0)),
         "csep_w_test_vs_c": w_stats,
         "mean_pred_a": float(np.mean([r["a"]["mean_pred"] for r in seed_results])),
         "mean_obs": float(etas_score["mean_obs"]),
+        "per_window": {
+            "n_w": n_w.tolist(),
+            "llb_w": etas_score["llb_w"],
+            "ll_d_w": ll_d_w.tolist(),
+            "ll_a_per_seed": ll_a_sw.tolist(),
+            "ll_c_per_seed": ll_c_sw.tolist(),
+        },
     }
     if oracle_scores is not None:
         bayes_ig = float(oracle_scores["causal_bayes"]["ig_per_event"])
@@ -707,7 +755,17 @@ def _summarize_multiseed(
     return out
 
 
-def run_gate_a(workers: int = 5, epochs: int = 28, n_seeds: int = 5) -> dict[str, Any]:
+def _make_etas_baseline(grid: RegionGrid, etas_mode: str) -> ETASLiteBaseline:
+    if etas_mode == "complete":
+        return ETASLiteBaseline(grid, in_window_cascade=True, decluster_background=True)
+    if etas_mode == "cascade_only":
+        return ETASLiteBaseline(grid, in_window_cascade=True, decluster_background=False)
+    if etas_mode == "legacy":
+        return ETASLiteBaseline(grid, in_window_cascade=False, decluster_background=False)
+    raise ValueError(f"Unknown etas_mode={etas_mode!r}")
+
+
+def run_gate_a(workers: int = 5, epochs: int = 28, n_seeds: int = 5, etas_mode: str = "complete") -> dict[str, Any]:
     print(f"=== [GATE A] Synthetic Exact Bayes Oracle Recovery Benchmark (C2-, C2+, C3+, seeds=0..{n_seeds-1}) ===", flush=True)
     t_start = time.time()
     cache_dir = ROOT / "audit" / "experiments" / ".cache_nextgen"
@@ -738,10 +796,10 @@ def run_gate_a(workers: int = 5, epochs: int = 28, n_seeds: int = 5) -> dict[str
     pay_c3_full = build_dataset_cache(c_c3_full_path, ev_c3, tr_dates, te_dates, 7.0, CA_BOX, context_mag_min=2.0, enable_field=True, enable_seq=True)
     print(f"  [Gate A] Built 4 caches in {time.time() - t_start:.1f}s (C2-: {len(ev_neg)}, C2+: {len(ev_pos)}, C3+: {len(ev_c3)} M>=2.0 events)", flush=True)
 
-    # Fit ETASLite baselines on M>=2.8
+    # Fit ETASLite baselines on M>=2.8 with explicit mode
     def _fit_etas(evs: list[EarthquakeEvent], pay: dict[str, Any]) -> dict[str, Any]:
         ev28 = [e for e in evs if e.magnitude >= 2.8 and e.depth_km <= 60.0]
-        et = ETASLiteBaseline(grid)
+        et = _make_etas_baseline(grid, etas_mode)
         et.fit(ev28, tr_dates[0], te_dates[0])
         rates = np.stack([et.fit_predict([e for e in ev28 if e.time < t], 7.0, issue_time=t) for t in te_dates])
         return score_forecast(rates, pay["obs_test"], pay["base"])
@@ -846,7 +904,7 @@ def run_gate_a(workers: int = 5, epochs: int = 28, n_seeds: int = 5) -> dict[str
     return summary
 
 
-def run_gate_b(workers: int = 6, epochs: int = 28, n_seeds: int = 8) -> dict[str, Any]:
+def run_gate_b(workers: int = 6, epochs: int = 28, n_seeds: int = 8, etas_mode: str = "complete") -> dict[str, Any]:
     print(f"=== [GATE B] Real California 1984-2015 -> 2016-2018 Validation Ablation Matrix (seeds=0..{n_seeds-1}, Zero 2019-2024 Access) ===", flush=True)
     t_start = time.time()
     cat_csv = ROOT / "experiments" / "iter3" / "california_1981_2024_m2_catalog.csv"
@@ -878,7 +936,7 @@ def run_gate_b(workers: int = 6, epochs: int = 28, n_seeds: int = 8) -> dict[str
         pay_20 = build_dataset_cache(c_m20, all_ev, tr_dates, val_dates, h_days, CA_BOX, context_mag_min=2.0, enable_field=True, enable_seq=True)
 
         ev28 = [e for e in all_ev if e.magnitude >= 2.8 and e.depth_km <= 60.0]
-        et = ETASLiteBaseline(grid)
+        et = _make_etas_baseline(grid, etas_mode)
         et.fit(ev28, tr_dates[0], val_dates[0])
         r_et = np.stack([et.fit_predict([e for e in ev28 if e.time < t], h_days, issue_time=t) for t in val_dates])
         etas_by_h[h_tag] = score_forecast(r_et, pay_20["obs_test"], pay_20["base"])
@@ -1206,7 +1264,7 @@ def run_track_3(n_seeds: int = 20) -> dict[str, Any]:
     return summary
 
 
-def run_blind_gate_c(prereg_sha: str, workers: int = 6, n_seeds: int = 3) -> dict[str, Any]:
+def run_blind_gate_c(prereg_sha: str, workers: int = 6, n_seeds: int = 3, etas_mode: str = "complete") -> dict[str, Any]:
     """Single Immutable First-Look Blind Evaluation on Prospective CA (2024-2026) and CSEP Italy (2018-2025)."""
     prereg_doc = ROOT / "docs" / "agentic_psha" / "PREREGISTRATION_BLIND_GATE_C.md"
     if not prereg_doc.exists():
@@ -1264,7 +1322,7 @@ def run_blind_gate_c(prereg_sha: str, workers: int = 6, n_seeds: int = 3) -> dic
             cp = cache_dir / f"{s_name}_{h_tag}.pt"
             pay = build_dataset_cache(cp, evs, tr_d, te_d, h_days, box, context_mag_min=2.0, enable_field=True, enable_seq=True)
             ev28 = [e for e in evs if e.magnitude >= 2.8 and e.depth_km <= 60.0]
-            et = ETASLiteBaseline(grid)
+            et = _make_etas_baseline(grid, etas_mode)
             et.fit(ev28, tr_d[0], te_d[0])
             r_et = np.stack([et.fit_predict([e for e in ev28 if e.time < t], h_days, issue_time=t) for t in te_d])
             key_eh = f"{s_name}_{h_tag}"
@@ -1297,6 +1355,7 @@ def run_blind_gate_c(prereg_sha: str, workers: int = 6, n_seeds: int = 3) -> dic
     payload = {
         "executed_at_utc": datetime.now(timezone.utc).isoformat(),
         "preregistered_git_sha": prereg_sha,
+        "etas_mode": etas_mode,
         "dataset_manifest": man,
         "frozen_hyperparameters": f_hp,
         "runtime_s": round(time.time() - t0_run, 2),
@@ -1314,19 +1373,20 @@ def main() -> None:
     ap.add_argument("--epochs", type=int, default=28)
     ap.add_argument("--n-seeds", type=int, default=3)
     ap.add_argument("--seeds-l4", type=int, default=20)
+    ap.add_argument("--etas-mode", choices=["complete", "cascade_only", "legacy"], default="complete")
     ap.add_argument("--confirm-preregistered-sha", type=str, default="")
     args = ap.parse_args()
 
     if args.stage == "gate_a":
-        run_gate_a(workers=args.workers, epochs=args.epochs, n_seeds=args.n_seeds)
+        run_gate_a(workers=args.workers, epochs=args.epochs, n_seeds=args.n_seeds, etas_mode=args.etas_mode)
     elif args.stage == "gate_b":
-        run_gate_b(workers=args.workers, epochs=args.epochs, n_seeds=args.n_seeds)
+        run_gate_b(workers=args.workers, epochs=args.epochs, n_seeds=args.n_seeds, etas_mode=args.etas_mode)
     elif args.stage == "track_3":
         run_track_3(n_seeds=args.seeds_l4)
     elif args.stage == "blind_gate_c":
         if not args.confirm_preregistered_sha:
             raise RuntimeError("--stage blind_gate_c requires --confirm-preregistered-sha <GIT_COMMIT_SHA>")
-        run_blind_gate_c(prereg_sha=args.confirm_preregistered_sha, workers=args.workers, n_seeds=args.n_seeds)
+        run_blind_gate_c(prereg_sha=args.confirm_preregistered_sha, workers=args.workers, n_seeds=args.n_seeds, etas_mode=args.etas_mode)
 
 
 if __name__ == "__main__":

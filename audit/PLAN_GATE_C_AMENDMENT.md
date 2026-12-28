@@ -40,7 +40,7 @@ Italy 2018–2025) can be scored only once. As written, its comparisons cannot s
 
    Kurt's Gate B already contains a telling arm: the same JEPA model *without* small earthquakes
    (`m28_only_field_aniso_jepa`, 3 seeds) gives (a) − (c) = +0.0028 [−0.0070, +0.0119] at 1 day and +0.0170
-   [−0.0041, +0.0344] at 7 days (`results/nextgen_gate_b_validation_summary.json`), both not resolved. This suggests
+   [−0.0041, +0.0344] at 7 days (`audit/experiments/results/nextgen_gate_b_validation_summary.json`), both not resolved. This suggests
    that most of the Gate B gain comes from the small earthquakes, although that arm used a different recipe
    (λ = 0.8, joint training). Gate A already ran controls (C2−, C3+); none tested whether small-event inputs can
    produce a spurious gain, because C2− used `context_mag_min = 2.8` (runner line 735).
@@ -131,6 +131,7 @@ Pass rules are written into this plan before the controls run.
 3. Primary horizons: both 1 and 7 days, or one?
 4. Who implements B0 and B1 (fitted α, c, p, b; M ≥ 2.0 likelihood) and (a₀)? About 1–2 days of code, plus checks.
 5. Has any Gate C blind data already been downloaded or looked at?
+   - **Answered 2026-12-18 (Kurt, post-merge disclosure under `AGENTS.md` §0 Rules 2 & 6; see [`../critique/PR5_CRITIQUE_AND_PREREGISTRATION.md`](../critique/PR5_CRITIQUE_AND_PREREGISTRATION.md)):** **Yes.** Prior to PR #5 (`15:55Z`), `experiments/blind_2026/` was fetched at `2026-12-18T10:08:05Z` and `scripts/run_nextgen_jepa_experiments.py --stage blind_gate_c --confirm-preregistered-sha 74296e2` was executed once at `2026-12-18T11:37:16Z` (committed locally in `e89d114`, `audit/experiments/results/nextgen_blind_gate_c_first_look.json`). Prospective California (`2024-04-01 → 2026-03-30`) gave `(a) - (c) = +0.0501` (`95% block CI [-0.0110, +0.1069]`, **not resolved**) at 1 day and `+0.0210` (`[-0.0341, +0.0785]`, **not resolved**) at 7 days; CSEP Italy (`2018-01-01 → 2025-12-20`) gave `+0.1551` (`[+0.0783, +0.2500]`) at 1 day and `+0.1056` (`[+0.0700, +0.1465]`) at 7 days against `M >= 2.8` `(c)` and legacy 1st-generation `ETASLite`. Consequently, `2024–2026` California and `2018–2025` Italy cannot be treated as unseen for any modified model: fixed-baseline disambiguation on those stored predictions is logged as `Look R2` (`astra.yaml`), while any redesigned model (`B0/B1/(a_0)/(a_ssl)`) requires a genuinely untouched blind dataset (e.g., CSEP New Zealand GeoNet or Japan JMA).
 6. Agree which ETASLite Gate C uses (the complete version from PR #5, or B0), and re-pin the frozen hashes,
    adding `baselines.py`.
 7. Which completeness option in §6.

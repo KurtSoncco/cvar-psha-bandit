@@ -30,10 +30,12 @@ At the moment this pre-registration document is committed and pushed to GitHub:
 
 ## 3. Frozen Artifacts, Source Hashes & Hyperparameters
 
-### Frozen Source File SHA-256 Digests
+### Frozen Source File SHA-256 Digests (at Pre-Registration Commit `74296e2`)
 - `src/cvar_psha/eq_jepa/model_hjepa.py`: `26f0b28b582e37b8be7e51b8d46b55a80870bb1c21feb4fc0273d82328e1bac5`
 - `scripts/run_nextgen_jepa_experiments.py`: `30c53c68cbaaf4058687c9c023c2abb2e0c54127873067174d9b4fdb835b6115`
 - `scripts/fetch_blind_prospective_catalogs.py`: `3b73c8ca3876c1869eb1bb908acc0f1130f7c2e7ae4450f3506d87fea98e05c3`
+
+> *Post-merge provenance note (2026-12-18, PR #5 integration):* The digests above verify identically against immutable commit `74296e2` (`git show 74296e2:<path> | sha256sum`), under which `nextgen_blind_gate_c_first_look.json` was executed once at `2026-12-18T11:37:16Z` (the historical text below is preserved unmodified as committed at `74296e2`; per `AGENTS.md §0` Rules 9–10, note that Stage 1 in `model_hjepa.py` at `74296e2` used anchored post-`t0` count/strike projections `cell_tgt_anchor`/`seq_tgt_anchor` rather than label-free EMA-encoder I-JEPA, and the secondary endpoint was a per-window Wilcoxon signed-rank test rather than Rhoades et al. 2011's per-earthquake W-test). Subsequent merges (`sreenath/h9-review` PR #5) added `AGENTS.md §0` review docstrings to `model_hjepa.py` and completed `ETASLiteBaseline` in `baselines.py`; see `critique/PR5_CRITIQUE_AND_PREREGISTRATION.md` and `astra.yaml`.
 
 ### Frozen `Gate B` Validation Checkpoint SHA-256 Digests
 - `eqjepa_v6_gate_b_ssl_marginal_frozen_H1_seed0.pt`: `20eca0f79107583118d1dec0b1ae219f2756420041893603e05b29e1c5569469`

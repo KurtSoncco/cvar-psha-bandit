@@ -1,12 +1,14 @@
-"""Generate all 6 main figures and 2 supplementary figures for the Nature npj EQ-JEPA + SeisGNO paper.
+"""Generate all 7 main figures and 2 supplementary figures for the Nature npj EQ-JEPA + SeisGNO paper.
 
 All numerical curves and metrics are computed strictly from verified repository data
-(``../results/agentic_psha/seisgno_hjepa_arrays.npz`` and ``seisgno_hjepa_verification.json``)
-and live calls to the audited L0, L2, L3, and L5 modules (``model_hjepa.py``, ``l2_generator.py``,
-``asset_pomdp.py``, ``hjepa_mpc.py``).
+(``../../results/agentic_psha/seisgno_hjepa_arrays.npz``, ``seisgno_hjepa_verification.json``,
+and ASTRA ``../../results/`` multiverse outputs) and live calls to the audited L0, L2, L3, and L5
+modules (``model_hjepa.py``, ``l2_generator.py``, ``asset_pomdp.py``, ``hjepa_mpc.py``).
+Pass ``--png-only`` to regenerate 300-DPI ``.png`` figures without modifying ``.pdf`` files.
 """
 from __future__ import annotations
 
+import argparse
 from dataclasses import replace
 import json
 import math
@@ -92,11 +94,16 @@ def _panel_label(ax: plt.Axes, letter: str, x: float = -0.14, y: float = 1.07) -
     )
 
 
+PNG_ONLY: bool = False
+
+
 def _save(fig: plt.Figure, stem: str) -> None:
-    fig.savefig(FIG_DIR / f"{stem}.pdf", bbox_inches="tight", pad_inches=0.06)
+    if not PNG_ONLY:
+        fig.savefig(FIG_DIR / f"{stem}.pdf", bbox_inches="tight", pad_inches=0.06)
     fig.savefig(FIG_DIR / f"{stem}.png", dpi=300, bbox_inches="tight", pad_inches=0.06)
     plt.close(fig)
-    print(f"  saved {stem}.pdf/.png", flush=True)
+    suffix = ".png (--png-only)" if PNG_ONLY else ".pdf/.png"
+    print(f"  saved {stem}{suffix}", flush=True)
 
 
 def _box(ax, x, y, w, h, title, body, fc="#FFFFFF", ec=NAVY, title_c=NAVY, lw=1.2, title_fs=7.6, body_fs=6.6):
@@ -204,14 +211,14 @@ def make_fig1() -> None:
     # Bottom Invariants Ribbon
     ax.add_patch(FancyBboxPatch((0.01, 0.02), 0.98, 0.18, boxstyle="round,pad=0.008,rounding_size=0.015",
                                 facecolor="#F1F5F9", edgecolor="#94A3B8", linewidth=1.0, zorder=2))
-    ax.text(0.50, 0.168, "FIVE NON-NEGOTIABLE ARCHITECTURAL INVARIANTS  (29 Gates G01–G29 + 89 Independent-Truth Audit Tests)",
+    ax.text(0.50, 0.168, "FIVE NON-NEGOTIABLE ARCHITECTURAL INVARIANTS  (29 Gates G01–G29 · 139 Collected Pytest Cases)",
             ha="center", va="center", fontsize=7.5, fontweight="bold", color=NAVY)
     invs = [
         ("I1 · Exogeneity", "$\\partial\\lambda_{\\mathrm{eq}}/\\partial a = 0$\nZero hazard leakage"),
         ("I2 · Additivity", "$\\Lambda([0,\\Delta_1])+\\Lambda([\\Delta_1,\\Delta_1+\\Delta_2])$\n$= \\Lambda([0,\\Delta_1+\\Delta_2])$ (Volterra)"),
         ("I3 · Properness", "OOS Fissler–Ziegel\n$(\\mathrm{VaR}_\\alpha,\\mathrm{CVaR}_\\alpha)$ & PP LL"),
-        ("I4 · Unbiasedness", "Zero oracle leak; 2-phase\nHT MFIS bias $< 1\\%$"),
-        ("I5 · Safety", "Vehtari PSIS, OpenSees,\nG16–G19 & G26–G27 exact"),
+        ("I4 · Consistency", "Exact elastic slope = 1;\nOpenSees, G16–19 & G26–27"),
+        ("I5 · Tail Stability", "Zero oracle leak; 2-phase\nHT MFIS & Vehtari PSIS"),
     ]
     for idx, (tit, desc) in enumerate(invs):
         bx = 0.022 + idx * 0.193
@@ -1053,14 +1060,18 @@ def make_figS2(ver: dict) -> None:
 
 
 # =============================================================================
-# FIG 7: Pre-Registered Blind Gate C, Gate A/B Multi-Scale JEPA, w=13 Forensics & 20-Seed Track 3 Tail-JEPA
+# FIG 7: ASTRA Look R2 Multiverse Attribution (Gate A/B/C), H9 w=13 Forensics & 20-Seed Track 3 Tail-JEPA
 # =============================================================================
 def make_fig7() -> dict:
     audit_res = ROOT / "audit" / "experiments" / "results"
+    astra_res = ROOT / "results"
     abl = json.loads((audit_res / "jepa_and_agent_ablations.json").read_text(encoding="utf-8"))
     ga = json.loads((audit_res / "nextgen_gate_a_oracle_summary.json").read_text(encoding="utf-8"))
     gb = json.loads((audit_res / "nextgen_gate_b_validation_summary.json").read_text(encoding="utf-8"))
     gc = json.loads((audit_res / "nextgen_blind_gate_c_first_look.json").read_text(encoding="utf-8"))
+    h9_base = json.loads((astra_res / "baseline" / "h9_retest_eval.json").read_text(encoding="utf-8"))
+    gbc_base = json.loads((astra_res / "baseline" / "gate_bc_etas_eval.json").read_text(encoding="utf-8"))
+    gbc_m20 = json.loads((astra_res / "m20_info_matched_etas" / "gate_bc_etas_eval.json").read_text(encoding="utf-8"))
     t3 = json.loads((RES_DIR / "nextgen_track3_l4_benchmark.json").read_text(encoding="utf-8"))
 
     look2_rows = [
@@ -1077,28 +1088,35 @@ def make_fig7() -> dict:
     ax_a, ax_b, ax_c, ax_d = axes[0, 0], axes[0, 1], axes[1, 0], axes[1, 1]
 
     # -------------------------------------------------------------------------
-    # Panel a: Next-Gen Multi-Scale 2-Stage Frozen SSL EQ-JEPA Latent Gain (a)-(c) across Gate A, B & Blind Gate C
+    # Panel a: Latent Gain (a)-(c) with Joint Block-Bootstrap CIs & ASTRA Look R2 Attribution
     # -------------------------------------------------------------------------
     _style_ax(ax_a)
     _panel_label(ax_a, "a", x=-0.13, y=1.05)
 
+    h9_l1_h1 = h9_base["horizons"]["H1"]["comparisons"]["look1_1984"]["a_minus_c"]
+    h9_l1_h7 = h9_base["horizons"]["H7"]["comparisons"]["look1_1984"]["a_minus_c"]
+    gb_b0_h1 = gbc_base["suites"]["gate_b_ca_2016_2018"]["horizons"]["H1"]
+    gb_b0_h7 = gbc_base["suites"]["gate_b_ca_2016_2018"]["horizons"]["H7"]
+    gb_m20_h1 = gbc_m20["suites"]["gate_b_ca_2016_2018"]["horizons"]["H1"]
+    gb_m20_h7 = gbc_m20["suites"]["gate_b_ca_2016_2018"]["horizons"]["H7"]
+
     entries = [
-        ("Look #1\nCA 19-24 1d", 0.0042, [0.0020, 0.0064], "2.9%", MUTED),
-        ("Look #1\nCA 19-24 7d", -0.0111, [-0.0173, -0.0048], "0%", CRIMSON),
-        ("Gate A C3+\n2-Stg SSL", ga["c3_multiscale_aniso_2stage_frozen_ssl"]["a_minus_c_mean"],
-         ga["c3_multiscale_aniso_2stage_frozen_ssl"]["a_minus_c_block_ci95"], "88.7%", TEAL),
-        ("Gate B Val\nCA 16-18 1d", gb["horizons"]["H1"]["full_m20_2stage_frozen_ssl_marginal_csep_jepa"]["a_minus_c_mean"],
-         gb["horizons"]["H1"]["full_m20_2stage_frozen_ssl_marginal_csep_jepa"]["a_minus_c_block_ci95"], "42.7%", NAVY),
-        ("Gate B Val\nCA 16-18 7d", gb["horizons"]["H7"]["full_m20_2stage_frozen_ssl_marginal_csep_jepa"]["a_minus_c_mean"],
-         gb["horizons"]["H7"]["full_m20_2stage_frozen_ssl_marginal_csep_jepa"]["a_minus_c_block_ci95"], "65.4%", NAVY),
+        ("Look #1\nCA 19-24 1d", h9_l1_h1["mean"], h9_l1_h1["ci95"], "n.r.", MUTED),
+        ("Look #1\nCA 19-24 7d", h9_l1_h7["mean"], h9_l1_h7["ci95"], "n.r.", CRIMSON),
+        ("Gate A C3+\n2-Stg Aux", ga["c3_multiscale_aniso_2stage_frozen_ssl"]["a_minus_c_mean"],
+         ga["c3_multiscale_aniso_2stage_frozen_ssl"]["a_minus_c_block_ci95"], "63% Orac.", TEAL),
+        ("Gate B Val\nCA 16-18 1d", gb_b0_h1["a_minus_c_interval"]["mean"],
+         gb_b0_h1["a_minus_c_interval"]["ci95"], f"{gb_b0_h1['latent_gain_share_over_etas_universe']*100:.0f}% B0*", NAVY),
+        ("Gate B Val\nCA 16-18 7d", gb_b0_h7["a_minus_c_interval"]["mean"],
+         gb_b0_h7["a_minus_c_interval"]["ci95"], f"{gb_b0_h7['latent_gain_share_over_etas_universe']*100:.0f}% B0*", NAVY),
         ("Blind Italy\n18-25 (1d)", gc["blind_first_look_results"]["csep_italy_ingv_2018_2025"]["H1"]["a_minus_c_mean"],
-         gc["blind_first_look_results"]["csep_italy_ingv_2018_2025"]["H1"]["a_minus_c_block_ci95"], "42.7%", EMERALD),
+         gc["blind_first_look_results"]["csep_italy_ingv_2018_2025"]["H1"]["a_minus_c_block_ci95"], "M2* conf.", EMERALD),
         ("Blind Italy\n18-25 (7d)", gc["blind_first_look_results"]["csep_italy_ingv_2018_2025"]["H7"]["a_minus_c_mean"],
-         gc["blind_first_look_results"]["csep_italy_ingv_2018_2025"]["H7"]["a_minus_c_block_ci95"], "28.7%", EMERALD),
+         gc["blind_first_look_results"]["csep_italy_ingv_2018_2025"]["H7"]["a_minus_c_block_ci95"], "M2* conf.", EMERALD),
         ("Blind CA\n24-26 (1d)", gc["blind_first_look_results"]["prospective_california_2024_2026"]["H1"]["a_minus_c_mean"],
-         gc["blind_first_look_results"]["prospective_california_2024_2026"]["H1"]["a_minus_c_block_ci95"], "10.5%", AMBER),
+         gc["blind_first_look_results"]["prospective_california_2024_2026"]["H1"]["a_minus_c_block_ci95"], "n.r.", AMBER),
         ("Blind CA\n24-26 (7d)", gc["blind_first_look_results"]["prospective_california_2024_2026"]["H7"]["a_minus_c_mean"],
-         gc["blind_first_look_results"]["prospective_california_2024_2026"]["H7"]["a_minus_c_block_ci95"], "5.4%", AMBER),
+         gc["blind_first_look_results"]["prospective_california_2024_2026"]["H7"]["a_minus_c_block_ci95"], "n.r.", AMBER),
     ]
     x_idx = np.arange(len(entries))
     means_a = np.array([e[1] for e in entries], dtype=float)
@@ -1111,21 +1129,22 @@ def make_fig7() -> dict:
     ax_a.bar(x_idx, means_a, width=0.56, color=cols_a, alpha=0.88, zorder=3)
     ax_a.errorbar(x_idx, means_a, yerr=[yerr_lo, yerr_hi], fmt="none", ecolor="#0F172A", elinewidth=1.0, capsize=2.6, zorder=4)
     for xi, m_v, hi_v, sh_txt, col_v in zip(x_idx, means_a, yerr_hi, [e[3] for e in entries], cols_a):
-        if m_v >= 0:
-            ax_a.text(xi, m_v + hi_v + 0.008, sh_txt, ha="center", va="bottom", fontsize=5.8, fontweight="bold", color=col_v)
+        ypos = max(m_v + hi_v, 0.0) + 0.008
+        ax_a.text(xi, ypos, sh_txt, ha="center", va="bottom", fontsize=5.6, fontweight="bold", color=col_v)
     ax_a.text(
         0.02, 0.97,
-        "Labels above 95% block-bootstrap CIs: Latent Gain Share $\\eta_{\\mathrm{JEPA}}$ over ETASLite\n"
-        "Pre-registered First-Look Blind Gate C (commit 74296e2): 12/12 seeds $(a)>(c)$;\n"
-        "  8-yr Italy CIs $>0$ ($p\\leq 9.8\\times 10^{-9}$); 2-yr CA W-test $p\\leq 2.5\\times 10^{-4}$",
-        transform=ax_a.transAxes, ha="left", va="top", fontsize=5.75,
+        "ASTRA Look R2 (95% block-bootstrap CIs; n.r. = not resolved):\n"
+        f"• Gate B val vs M>=2.0 complete ETAS: +{gb_m20_h1['a_minus_etas_universe_mean']:.3f} (1d), +{gb_m20_h7['a_minus_etas_universe_mean']:.3f} (7d) [BETTER]\n"
+        "• Blind CA 24–26: (a)-(c) not resolved (+0.110/+0.062 pt vs complete M>=2.8 ETAS)\n"
+        "• Blind Italy 18–25: (a)>M2.8 (c), confounded w/ M2.0–2.8 inputs (HKJ06 ETAS n>1)",
+        transform=ax_a.transAxes, ha="left", va="top", fontsize=5.55,
         bbox=dict(boxstyle="round,pad=0.22", fc=ICE, ec=NAVY, lw=0.7),
     )
-    ax_a.set_ylim(-0.055, 0.445)
+    ax_a.set_ylim(-0.055, 0.455)
     ax_a.set_xticks(x_idx)
     ax_a.set_xticklabels([e[0] for e in entries], fontsize=5.8)
     ax_a.set_ylabel("Learned latent $\\Delta\\mathrm{IG} = (a)-(c)$ (nats/ev)")
-    ax_a.set_title("Learned JEPA gain over own physics kernel (c) & blind Gate C")
+    ax_a.set_title("Latent gain (a)-(c) across Gate A/B & Blind Gate C (Look R2)")
 
     # -------------------------------------------------------------------------
     # Panel b: Historical 2019-2024 Look #1 Forensic Trajectory (Why 2019-2024 Was Retired)
@@ -1146,32 +1165,32 @@ def make_fig7() -> dict:
     ax_b.bar(w_idx[pos_m], dw_look1[pos_m], width=0.85, color=NAVY, alpha=0.88, label="Look #1 > Kernel (c): 91/154 windows (59.1%)")
     neg_no13 = (~pos_m) & (w_idx != 13)
     ax_b.bar(w_idx[neg_no13], dw_look1[neg_no13], width=0.85, color=AMBER, alpha=0.80, label="Other negative windows (62/154)")
-    ax_b.bar([13], [dw_look1[13]], width=1.4, color=CRIMSON, zorder=4, label="w=13 pre-Ridgecrest M6.4+M7.1 onset (N=1,130)")
+    ax_b.bar([13], [dw_look1[13]], width=1.4, color=CRIMSON, zorder=4, label="w=13 pre-Ridgecrest onset (N=1,130)")
     ax_b.set_yscale("symlog", linthresh=0.25)
-    ax_b.set_ylim(-70.0, 32.0)
+    ax_b.set_ylim(-70.0, 42.0)
     ax_b.annotate(
         f"w = 13 (2019-07-02 -> 07-09): N = 1,130 (35.4% of 6-yr events)\n"
         f"$\\Delta\\ell_{{13}}$ = {dw_look1[13]:.1f} nats (a/c = 0.965; post-hoc Look #2: {dw_look2[13]:.1f})",
-        xy=(13, dw_look1[13]), xytext=(28, -42.0),
-        fontsize=6.4, fontweight="bold", color=CRIMSON,
+        xy=(13, dw_look1[13]), xytext=(28, -44.0),
+        fontsize=6.2, fontweight="bold", color=CRIMSON,
         bbox=dict(boxstyle="round,pad=0.25", fc=ROSE, ec=CRIMSON, lw=0.8),
         arrowprops=dict(arrowstyle="->", color=CRIMSON, lw=1.0),
     )
     ax_b.text(
-        0.98, 0.96,
-        "Historical 2019-2024 retired after Look #2:\n"
-        "Look #1 W-test: 91/154 (59.1%), $p = 0.0058$\n"
-        "Excl. w=13 (153 win): $+0.0024$ (7/8 seeds)",
-        transform=ax_b.transAxes, ha="right", va="top", fontsize=6.2,
-        bbox=dict(boxstyle="round,pad=0.26", fc=ICE, ec=NAVY, lw=0.75),
+        0.985, 0.97,
+        "Look R1 vs B0: +0.026 (1d), -0.050 (7d) [n.r.]\n"
+        "Wilcoxon (a)-(c): 91/154, 2-sided p=0.0115\n"
+        "Excl. w=13 [post-hoc]: +0.0024 [-3e-5,+0.0048]",
+        transform=ax_b.transAxes, ha="right", va="top", fontsize=5.35,
+        bbox=dict(boxstyle="round,pad=0.22", fc=ICE, ec=NAVY, lw=0.75),
     )
     ax_b.set_xlabel("Historical 2019–2024 14-day window index $w \\in \\{0,\\dots,153\\}$")
     ax_b.set_ylabel("Look #1 $\\Delta\\ell_w = \\ell_w^{(a)} - \\ell_w^{(c)}$ (nats, symlog)")
-    ax_b.set_title("Historical Look #1 7-day forensics: w=13 onset & split retirement")
-    ax_b.legend(loc="upper left", fontsize=6.0, framealpha=0.94)
+    ax_b.set_title("Historical Look #1 7-day forensics: w=13 onset & Look R1 audit")
+    ax_b.legend(loc="upper left", fontsize=5.45, framealpha=0.94)
 
     # -------------------------------------------------------------------------
-    # Panel c: VIB Bottleneck Curve + Next-Gen Multi-Scale & Marginal Volterra Readout Ablations
+    # Panel c: L2-Reg. Bottleneck Curve + Next-Gen Multi-Scale & Marginal Volterra Readout Ablations
     # -------------------------------------------------------------------------
     _style_ax(ax_c)
     _panel_label(ax_c, "c", x=-0.13, y=1.05)
@@ -1190,7 +1209,7 @@ def make_fig7() -> dict:
     ax_c.axhline(0.0, color="#0F172A", lw=0.85)
     ax_c.plot(xpos_d[:5], vals_1d[:5], "-o", color=NAVY, lw=2.1, ms=6, label="H9 1d val $(a)-(c)$ ($\\times 10^{-3}$ nats/ev)")
     ax_c.plot([4, 5], [vals_1d[4], -12.0], "--o", color=CRIMSON, lw=1.6, ms=6, label="192-D coupled VICReg/SIGReg (-47.0)")
-    ax_c.axvspan(-0.25, 2.25, color="#CCFBF1", alpha=0.45, label="VIB sweet spot $d_{\\mathrm{reg}}\\in\\{1,2,4\\}$")
+    ax_c.axvspan(-0.25, 2.25, color="#CCFBF1", alpha=0.45, label="L2-reg. bottleneck sweet spot $d_{\\mathrm{reg}}\\in\\{1,2,4\\}$")
     ax_c.annotate("-47.0", xy=(5, -12.0), xytext=(4.32, -10.5), fontsize=6.8, fontweight="bold", color=CRIMSON)
 
     gb_h1 = gb["horizons"]["H1"]
@@ -1199,61 +1218,63 @@ def make_fig7() -> dict:
         "Next-Gen Gate B Validation Attribution (CA 1984-2015 -> 2016-2018):\n"
         f"• M>=2.8 field+aniso (TF readout): 1d +{gb_h1['m28_only_field_aniso_jepa']['a_minus_c_mean']*1e3:.1f}, "
         f"7d +{gb_h7['m28_only_field_aniso_jepa']['a_minus_c_mean']*1e3:.1f} [$\\times 10^{-3}$]\n"
-        f"• + Sub-thresh M>=2.0 SSL (TF): 1d +{gb_h1['full_m20_2stage_frozen_ssl_jepa']['a_minus_c_mean']*1e3:.1f}, "
+        f"• + Sub-thresh M>=2.0 2-stg aux. (TF): 1d +{gb_h1['full_m20_2stage_frozen_ssl_jepa']['a_minus_c_mean']*1e3:.1f}, "
         f"7d +{gb_h7['full_m20_2stage_frozen_ssl_jepa']['a_minus_c_mean']*1e3:.1f} [$\\times 10^{-3}$]\n"
-        f"• + Marginal Volterra CSEP readout: 1d +{gb_h1['full_m20_2stage_frozen_ssl_marginal_csep_jepa']['a_minus_c_mean']*1e3:.1f} (42.7%), "
-        f"7d +{gb_h7['full_m20_2stage_frozen_ssl_marginal_csep_jepa']['a_minus_c_mean']*1e3:.1f} (65.4%)\n"
+        f"• + Marginal Volterra CSEP readout: 1d +{gb_h1['full_m20_2stage_frozen_ssl_marginal_csep_jepa']['a_minus_c_mean']*1e3:.1f} (62.2% vs B0), "
+        f"7d +{gb_h7['full_m20_2stage_frozen_ssl_marginal_csep_jepa']['a_minus_c_mean']*1e3:.1f} (66.7% vs B0)\n"
         "• Legacy pooled 24-Gaussian (M1): -331.5 (1d), -332.1 (7d) [$\\times 10^{-3}$]"
     )
-    ax_c.text(0.025, 0.045, inset_txt, transform=ax_c.transAxes, ha="left", va="bottom", fontsize=5.95,
+    ax_c.text(0.025, 0.045, inset_txt, transform=ax_c.transAxes, ha="left", va="bottom", fontsize=5.85,
               bbox=dict(boxstyle="round,pad=0.26", fc="#FFFFFF", ec="#CBD5E1", lw=0.8))
     ax_c.set_xticks(xpos_d)
     ax_c.set_xticklabels(["1", "2", "4", "16", "48", "192\n(coupled)"], fontsize=7.2)
     ax_c.set_ylim(-15.0, 8.8)
-    ax_c.set_xlabel("Regime latent bottleneck dimension $d_{\\mathrm{reg}}$")
+    ax_c.set_xlabel("L2-regularized deterministic bottleneck dimension $d_{\\mathrm{reg}}$")
     ax_c.set_ylabel("1d $(a)-(c)$ ($\\times 10^{-3}$ nats/ev)")
-    ax_c.set_title("VIB bottleneck & multi-scale + marginal Volterra JEPA attribution")
-    ax_c.legend(loc="upper right", fontsize=6.2)
+    ax_c.set_title("L2-reg. bottleneck & 2-stage anchored multi-scale attribution")
+    ax_c.legend(loc="upper right", fontsize=6.1)
 
     # -------------------------------------------------------------------------
-    # Panel d: Track 3 (20-Seed L2-L4 Cross-Layer Tail-JEPA & Pretrained Critic vs. Cold-Start Agent-2)
+    # Panel d: Track 3 (20-Seed L2-L4 Cross-Layer Tail-JEPA & Pretrained Critic vs. No-JEPA UCB)
     # -------------------------------------------------------------------------
     _style_ax(ax_d)
     _panel_label(ax_d, "d", x=-0.13, y=1.05)
     m_t3 = t3["methods"]
     modes_t3 = [
-        ("Pretrained Tail +\nCritic JEPA (91.6 HF)", "pretrained_cross_layer_jepa_agent", EMERALD),
+        ("Cold-Start Tail\nJEPA (102.5 HF)", "cold_start_jepa_gated_agent", PURPLE),
+        ("Pretrained Tail+\nCritic (91.6 HF)", "pretrained_cross_layer_jepa_agent", EMERALD),
         ("No-JEPA UCB\nGated (102.6 HF)", "no_jepa_ucb_gated_agent", NAVY),
-        ("Ungated Over-\nTilted IS (99.3 HF)", "ungated_overtilted_is", AMBER),
-        ("Matched-HF\nCrude MC (91.6 HF)", "crude_mc_matched_hf", CRIMSON),
+        ("Ungated Over-\nTilted (99.3 HF)", "ungated_overtilted_is", AMBER),
+        ("Matched-HF\nMC (91.6 HF)", "crude_mc_matched_hf", CRIMSON),
     ]
     xa = np.arange(len(modes_t3))
     i5_vals = [m_t3[k]["i5_pass_rate"] for _, k, _ in modes_t3]
     rmse_vals = [m_t3[k]["cvar_rmse"] for _, k, _ in modes_t3]
     k_med = [m_t3[k]["median_psis_k_hat"] for _, k, _ in modes_t3]
 
-    bw2 = 0.27
+    bw2 = 0.25
     ax_d.bar(xa - bw2, i5_vals, width=bw2, color=[c for _, _, c in modes_t3], alpha=0.88, label="I5 Pass Rate (20 seeds, 4 CA sites)")
     ax_d.bar(xa, [r * 3.0 for r in rmse_vals], width=bw2, color=SLATE, alpha=0.82, label="$\\mathrm{CVaR}_{0.99}$ RMSE ($\\times 3$)")
     ax_d.bar(xa + bw2, k_med, width=bw2, color=TEAL, alpha=0.80, label="Median PSIS $\\hat{k}$ ($\\leq 0.50$ I5 bar)")
     ax_d.axhline(0.50, color=CRIMSON, ls="--", lw=1.15, label="Invariant I5 PSIS ceiling ($\\hat{k}=0.50$)")
     for xi, r_v in zip(xa, rmse_vals):
-        ax_d.text(xi, r_v * 3.0 + 0.02, f"{r_v:.3f}", ha="center", va="bottom", fontsize=5.9, fontweight="bold", color=SLATE)
+        ax_d.text(xi, r_v * 3.0 + 0.02, f"{r_v:.3f}", ha="center", va="bottom", fontsize=5.6, fontweight="bold", color=SLATE)
 
+    vrf_ucb = float(m_t3["crude_mc_matched_hf"]["cvar_mse"]) / float(m_t3["no_jepa_ucb_gated_agent"]["cvar_mse"])
+    vrf_cs = float(m_t3["crude_mc_matched_hf"]["cvar_mse"]) / float(m_t3["cold_start_jepa_gated_agent"]["cvar_mse"])
     ax_d.text(
         0.02, 0.97,
-        f"Track 3 (20 seeds, 4 CA sites vs. N=4k Fid-2 ref.):\n"
-        f"• Pretrained Tail+Critic JEPA: 20/20 (100%) I5 pass (med $\\hat{{k}}$={k_med[0]:.3f}),\n"
-        f"  {t3['variance_efficiency_vs_matched_hf_crude_mc']:.2f}x variance efficiency vs. matched-HF MC (-11% HF vs. UCB)\n"
-        "• Cold-start 2-gen stress test (Agent-2, N=192): 2/4 (50%) certified",
-        transform=ax_d.transAxes, ha="left", va="top", fontsize=5.75,
-        bbox=dict(boxstyle="round,pad=0.23", fc=WARM, ec=AMBER, lw=0.75),
+        "Track 3 (5 arms, 20 seeds; gate all_passed=False on OOS FZ):\n"
+        f"• Cold-Start Tail JEPA: {vrf_cs:.2f}x MC (FZ {m_t3['cold_start_jepa_gated_agent']['mean_oos_fz_score']:.2f}, 102.5 HF)\n"
+        f"• No-JEPA UCB: {vrf_ucb:.2f}x MC (FZ {m_t3['no_jepa_ucb_gated_agent']['mean_oos_fz_score']:.2f}) | Pretr. Critic: {t3['variance_efficiency_vs_matched_hf_crude_mc']:.2f}x (FZ {m_t3['pretrained_cross_layer_jepa_agent']['mean_oos_fz_score']:.2f}, -10.7% HF)",
+        transform=ax_d.transAxes, ha="left", va="top", fontsize=5.2,
+        bbox=dict(boxstyle="round,pad=0.21", fc=WARM, ec=AMBER, lw=0.75),
     )
     ax_d.set_xticks(xa)
-    ax_d.set_xticklabels([lbl for lbl, _, _ in modes_t3], fontsize=6.4)
-    ax_d.set_ylim(0.0, 1.46)
+    ax_d.set_xticklabels([lbl for lbl, _, _ in modes_t3], fontsize=5.8)
+    ax_d.set_ylim(0.0, 1.48)
     ax_d.set_ylabel("I5 pass rate / PSIS $\\hat{k}$ / $3\\times\\mathrm{CVaR}_{0.99}$ RMSE")
-    ax_d.set_title("L2–L4 Cross-Layer Tail-JEPA & Pretrained Critic (20/20 I5, 8.58x MC)")
+    ax_d.set_title("L2–L4 Tail-JEPA (-10.7% HF, 8.58x MC) vs. No-JEPA UCB (8.46x MC)")
     ax_d.legend(loc="upper right", fontsize=5.8, framealpha=0.94)
 
     fig.tight_layout(w_pad=1.6, h_pad=1.8)
@@ -1263,13 +1284,22 @@ def make_fig7() -> dict:
         "blind_italy_7d_gain": round(float(gc["blind_first_look_results"]["csep_italy_ingv_2018_2025"]["H7"]["a_minus_c_mean"]), 4),
         "blind_ca_1d_gain": round(float(gc["blind_first_look_results"]["prospective_california_2024_2026"]["H1"]["a_minus_c_mean"]), 4),
         "blind_ca_7d_gain": round(float(gc["blind_first_look_results"]["prospective_california_2024_2026"]["H7"]["a_minus_c_mean"]), 4),
+        "gate_b_vs_m20_etas_1d": round(float(gb_m20_h1["a_minus_etas_universe_mean"]), 4),
+        "gate_b_vs_m20_etas_7d": round(float(gb_m20_h7["a_minus_etas_universe_mean"]), 4),
         "track3_i5_pass_rate": round(float(i5_vals[0]), 2),
         "track3_var_eff_vs_mc": round(float(t3["variance_efficiency_vs_matched_hf_crude_mc"]), 2),
     }
 
 
 def main() -> None:
-    print("Generating all 9 publication figures for paper/...", flush=True)
+    global PNG_ONLY
+    ap = argparse.ArgumentParser(description="Generate EQ-JEPA + SeisGNO publication figures.")
+    ap.add_argument("--png-only", action="store_true", help="Write only 300-DPI .png files without modifying .pdf files.")
+    args = ap.parse_args()
+    PNG_ONLY = bool(args.png_only)
+
+    mode_str = "PNG-only" if PNG_ONLY else "PDF+PNG"
+    print(f"Generating all 9 publication figures ({mode_str}) for paper/...", flush=True)
     arr = dict(np.load(RES_DIR / "seisgno_hjepa_arrays.npz"))
     ver = json.loads((RES_DIR / "seisgno_hjepa_verification.json").read_text(encoding="utf-8"))
 

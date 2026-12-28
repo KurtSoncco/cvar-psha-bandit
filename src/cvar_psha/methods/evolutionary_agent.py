@@ -207,15 +207,23 @@ class ParetoCertificationGatekeeper:
 class StructuralStrategyProposer:
     """Role 2: Proposes combinatorial structural operators & parametric refinements."""
 
-    def __init__(self, rng: np.random.Generator, configurator: OllamaConfiguratorClient | None = None):
+    def __init__(
+        self,
+        rng: np.random.Generator,
+        configurator: OllamaConfiguratorClient | None = None,
+        allow_tail_jepa_proposals: bool = True,
+    ):
         self.rng = rng
         self.configurator = configurator
+        self.allow_tail_jepa_proposals = bool(allow_tail_jepa_proposals)
 
     @staticmethod
-    def clamp_config(cfg: EpistemicHJEPAConfig) -> EpistemicHJEPAConfig:
+    def clamp_config(cfg: EpistemicHJEPAConfig, allow_tail_jepa: bool = True) -> EpistemicHJEPAConfig:
         hf_floor = float(np.clip(cfg.hf_prob_floor, 0.02, 0.25))
         hf_max = float(np.clip(cfg.hf_prob_max, max(0.32, hf_floor + 0.08), 0.85))
         lf_lvl = 3 if int(getattr(cfg, "low_fidelity_level", 0)) == 3 else 0
+        use_ac = bool(cfg.use_action_conditioned_jepa) and bool(allow_tail_jepa)
+        use_cl = bool(getattr(cfg, "use_pretrained_cross_layer_jepa", False)) and bool(allow_tail_jepa)
         return replace(
             cfg,
             defensive_eps=float(np.clip(cfg.defensive_eps, 0.05, 0.35)),
@@ -230,8 +238,8 @@ class StructuralStrategyProposer:
             ridge_zgm=float(np.clip(cfg.ridge_zgm, 0.20, 4.0)),
             fault_focus=float(np.clip(cfg.fault_focus, 0.0, 1.0)),
             fault_focus_scale=float(np.clip(cfg.fault_focus_scale, 0.18, 1.0)),
-            use_action_conditioned_jepa=bool(cfg.use_action_conditioned_jepa),
-            use_pretrained_cross_layer_jepa=bool(getattr(cfg, "use_pretrained_cross_layer_jepa", False)),
+            use_action_conditioned_jepa=use_ac,
+            use_pretrained_cross_layer_jepa=use_cl,
             use_dm_amis=bool(getattr(cfg, "use_dm_amis", True)),
         )
 
@@ -243,12 +251,17 @@ class StructuralStrategyProposer:
     ) -> list[ProposalHypothesis]:
         candidates: list[ProposalHypothesis] = []
         modes = set(diag.failure_modes)
+        allow_tj = self.allow_tail_jepa_proposals
 
         # 1. Canonical Structural Operator: Near-Site Fault Focus + Collapse-Contour Ridge + Weight-Aware HT + Cross-Fitted Beta*
+        ht_kw = dict(CANONICAL_PARETO_L4_KWARGS)
+        if not allow_tj:
+            ht_kw["use_action_conditioned_jepa"] = False
+            ht_kw["use_pretrained_cross_layer_jepa"] = False
         candidates.append(
             ProposalHypothesis(
                 name=f"gen{generation}_ht_weight_aware_crossfit",
-                config=self.clamp_config(replace(base_cfg, **CANONICAL_PARETO_L4_KWARGS)),  # type: ignore[arg-type]
+                config=self.clamp_config(replace(base_cfg, **ht_kw), allow_tail_jepa=allow_tj),  # type: ignore[arg-type]
                 source="structural_ht_crossfit",
                 rationale="Activate canonical Pareto-certified weight-aware HT gating, 2-fold cross-fitted beta*, and sharpened near-fault focus.",
             )
@@ -268,7 +281,8 @@ class StructuralStrategyProposer:
                         defensive_eps=max(0.14, base_cfg.defensive_eps),
                         hf_prob_floor=0.032,
                         hf_prob_max=0.60,
-                    )
+                    ),
+                    allow_tail_jepa=allow_tj,
                 ),
                 source="structural_variance_pareto",
                 rationale="Combine rank-4 spectral-shape Girsanov tilt with cross-fitted beta* and tail-protected HF allocation.",
@@ -276,22 +290,24 @@ class StructuralStrategyProposer:
         )
 
         # 2b. Structural Operator: Agentic-JEPA Action-Conditioned & Cross-Layer Tail-JEPA Proposal Lookahead
-        jepa_pareto_kw = dict(CANONICAL_PARETO_L4_KWARGS)
-        jepa_pareto_kw["use_action_conditioned_jepa"] = True
-        jepa_pareto_kw["use_pretrained_cross_layer_jepa"] = True
-        candidates.append(
-            ProposalHypothesis(
-                name=f"gen{generation}_agentic_jepa_pareto",
-                config=self.clamp_config(
-                    replace(
-                        base_cfg,
-                        **jepa_pareto_kw,  # type: ignore[arg-type]
-                    )
-                ),
-                source="agentic_jepa_lookahead",
-                rationale="Enable action-conditioned Agentic-JEPA proposal lookahead over Girsanov tilts and weight-aware HT gating.",
+        if allow_tj:
+            jepa_pareto_kw = dict(CANONICAL_PARETO_L4_KWARGS)
+            jepa_pareto_kw["use_action_conditioned_jepa"] = True
+            jepa_pareto_kw["use_pretrained_cross_layer_jepa"] = True
+            candidates.append(
+                ProposalHypothesis(
+                    name=f"gen{generation}_agentic_jepa_pareto",
+                    config=self.clamp_config(
+                        replace(
+                            base_cfg,
+                            **jepa_pareto_kw,  # type: ignore[arg-type]
+                        ),
+                        allow_tail_jepa=True,
+                    ),
+                    source="agentic_jepa_lookahead",
+                    rationale="Enable action-conditioned Agentic-JEPA proposal lookahead over Girsanov tilts and weight-aware HT gating.",
+                )
             )
-        )
 
         # 3. Tail-weight stabilization when ESS collapses or PSIS k_hat > 0.50
         if "ESS_COLLAPSE" in modes or "PSIS_HEAVY_TAIL" in modes:
@@ -306,10 +322,11 @@ class StructuralStrategyProposer:
                             max_zgm_tilt=min(0.42, base_cfg.max_zgm_tilt * 0.80),
                             weight_aware_hf_gate=True,
                             crossfit_cv_beta=True,
-                            use_action_conditioned_jepa=True,
-                            use_pretrained_cross_layer_jepa=True,
+                            use_action_conditioned_jepa=allow_tj,
+                            use_pretrained_cross_layer_jepa=allow_tj,
                             use_dm_amis=True,
-                        )
+                        ),
+                        allow_tail_jepa=allow_tj,
                     ),
                     source="tail_stabilizer",
                     rationale="Increase defensive prior mixture and damp Girsanov shift norms to restore ESS and PSIS k_hat <= 0.50.",
@@ -325,7 +342,8 @@ class StructuralStrategyProposer:
                             max_eps_tilt=min(base_cfg.max_eps_tilt, 1.25),
                             apply_psis=True,
                             crossfit_cv_beta=True,
-                        )
+                        ),
+                        allow_tail_jepa=allow_tj,
                     ),
                     source="psis_regularizer",
                     rationale="Enable Pareto-smoothed importance weights alongside conservative epsilon shift.",
@@ -344,7 +362,8 @@ class StructuralStrategyProposer:
                             crossfit_cv_beta=True,
                             hf_prob_floor=max(0.035, base_cfg.hf_prob_floor),
                             hf_prob_max=min(0.75, max(0.58, base_cfg.hf_prob_max * 1.15)),
-                        )
+                        ),
+                        allow_tail_jepa=allow_tj,
                     ),
                     source="tail_ess_booster",
                     rationale="Raise tail HF query ceiling under weight-aware gating to eliminate Horvitz-Thompson variance spikes.",
@@ -363,7 +382,8 @@ class StructuralStrategyProposer:
                             crossfit_cv_beta=True,
                             hf_prob_floor=max(0.025, base_cfg.hf_prob_floor * 0.72),
                             hf_prob_max=max(0.48, base_cfg.hf_prob_max * 0.80),
-                        )
+                        ),
+                        allow_tail_jepa=allow_tj,
                     ),
                     source="mfis_gate_sharpener",
                     rationale="Trim bulk LF-region HF calls via weight-aware gating while keeping collapse-boundary HF ceiling >= 0.48.",
@@ -383,7 +403,8 @@ class StructuralStrategyProposer:
                         max_eps_tilt=base_cfg.max_eps_tilt * float(self.rng.uniform(0.94, 1.06)),
                         max_zgm_tilt=base_cfg.max_zgm_tilt * float(self.rng.uniform(0.92, 1.12)),
                         hf_prob_max=max(0.48, base_cfg.hf_prob_max * float(self.rng.uniform(0.88, 1.04))),
-                    )
+                    ),
+                    allow_tail_jepa=allow_tj,
                 ),
                 source="evolutionary_mutator",
                 rationale="Local evolutionary exploration of the Pareto-guarded work-variance frontier.",
@@ -421,7 +442,7 @@ class StructuralStrategyProposer:
                     candidates.append(
                         ProposalHypothesis(
                             name=f"gen{generation}_llm_cfg_{idx}",
-                            config=self.clamp_config(replace(base_cfg, **d_cand)),  # type: ignore[arg-type]
+                            config=self.clamp_config(replace(base_cfg, **d_cand), allow_tail_jepa=allow_tj),  # type: ignore[arg-type]
                             source="llm_configurator",
                             rationale=f"Bounded semantic Configurator ({model_tag}) hypothesis from diagnostic telemetry.",
                         )
@@ -544,6 +565,136 @@ class LatentArchiveCriticJEPA:
                     self.n_updates += 1
         return last_stats
 
+    def clone(self) -> "LatentArchiveCriticJEPA":
+        """Deep-copy critic weights and replay buffer so offline-pretrained critic can be forked per episode."""
+        import copy
+
+        return copy.deepcopy(self)
+
+    def pretrain_from_real_mfis_rollouts(
+        self,
+        pp_head,
+        par_l0: dict[str, Any],
+        l2_gen=None,
+        l3_eval=None,
+        inspector: DiagnosticInspector | None = None,
+        n_episodes: int = 24,
+        batch_size: int = 64,
+        n_batches: int = 4,
+        seed: int = 202631,
+    ) -> dict[str, Any]:
+        """Pretrain Proposal-Critic JEPA offline strictly from actual ``run_hjepa_mfis_pipeline`` rollouts.
+
+        Eliminates hand-coded synthetic reward surrogates (zero ``-0.14 * act_j`` algebraic formula)
+        and enforces ``LatentL2Generator(spectra_npz_path=None)`` (zero ``spectra.npz`` post-2018 records).
+        """
+        from cvar_psha.eq_jepa.l2_generator import LatentL2Generator
+        from cvar_psha.eq_jepa.l3_multifidelity import AssetCapacityState, MultiFidelityL3
+        from cvar_psha.methods.hjepa_pipeline_is import run_hjepa_mfis_pipeline
+
+        if l2_gen is None:
+            l2_gen = LatentL2Generator(spectra_npz_path=None)
+        elif len(getattr(l2_gen, "record_ids", ())) > 0:
+            raise ValueError(
+                "pretrain_from_real_mfis_rollouts requires LatentL2Generator(spectra_npz_path=None) "
+                "with zero spectra.npz bank records to prevent post-2018 ground-motion leakage."
+            )
+        if l3_eval is None:
+            l3_eval = MultiFidelityL3(l2_gen.periods, seed=seed)
+        insp = inspector or DiagnosticInspector()
+        rng = np.random.default_rng(seed)
+
+        s_list, a_list, f_list, gw_list = [], [], [], []
+        n_ep = max(int(n_episodes), 8)
+        n_passed = 0
+        archetype_pool = (
+            AssetCapacityState(eta=0.19, alpha_pv=-0.07, damage=0.28),
+            AssetCapacityState(eta=0.21, alpha_pv=-0.06, damage=0.32),
+            AssetCapacityState(eta=0.23, alpha_pv=-0.05, damage=0.36),
+            AssetCapacityState(eta=0.20, alpha_pv=-0.06, damage=0.40),
+            AssetCapacityState(eta=0.22, alpha_pv=-0.05, damage=0.26),
+            AssetCapacityState(eta=0.24, alpha_pv=-0.07, damage=0.34),
+        )
+        for ep_i in range(n_ep):
+            ep_seed = int(seed + 1009 * (ep_i + 1))
+            site_lat = float(rng.uniform(33.6, 38.6))
+            site_lon = float(rng.uniform(-122.4, -116.4))
+            asset = archetype_pool[ep_i % len(archetype_pool)]
+            init_cfg = EpistemicHJEPAConfig(
+                alpha=0.99,
+                batch_size=int(batch_size),
+                n_batches=int(n_batches),
+                defensive_eps=float(rng.uniform(0.05, 0.20)),
+                max_eps_tilt=float(rng.uniform(1.10, 1.85)),
+                max_zgm_tilt=float(rng.uniform(0.30, 0.75)),
+                hf_prob_floor=float(rng.uniform(0.03, 0.08)),
+                hf_prob_max=float(rng.uniform(0.32, 0.65)),
+                weight_aware_hf_gate=bool(rng.random() < 0.45),
+                crossfit_cv_beta=bool(rng.random() < 0.45),
+                use_action_conditioned_jepa=False,
+                use_pretrained_cross_layer_jepa=False,
+                site_lat=site_lat,
+                site_lon=site_lon,
+                seed=ep_seed,
+            )
+            prev_diag = insp.inspect(run_hjepa_mfis_pipeline(pp_head, par_l0, l2_gen, l3_eval, asset, init_cfg))
+            s_vec = self.encode_diag_state(prev_diag)
+
+            # Evaluate a diverse subset of real proposer candidates + exploratory random mutation
+            prop = StructuralStrategyProposer(np.random.default_rng(ep_seed + 17), allow_tail_jepa_proposals=True)
+            cand_hyps = prop.generate(prev_diag, init_cfg, generation=1)
+            # Add an intentionally aggressive / under-defended config so the critic also observes real PSIS/ESS failures
+            bad_cfg = StructuralStrategyProposer.clamp_config(
+                replace(
+                    init_cfg,
+                    defensive_eps=float(rng.uniform(0.05, 0.08)),
+                    max_eps_tilt=float(rng.uniform(1.70, 1.98)),
+                    max_zgm_tilt=float(rng.uniform(0.65, 0.84)),
+                    hf_prob_max=float(rng.uniform(0.32, 0.42)),
+                    weight_aware_hf_gate=False,
+                    crossfit_cv_beta=False,
+                    use_action_conditioned_jepa=False,
+                    use_pretrained_cross_layer_jepa=False,
+                )
+            )
+            cand_cfgs = [h.config for h in cand_hyps[:3]] + [bad_cfg]
+            for c_idx, c_cand in enumerate(cand_cfgs):
+                c_run = replace(c_cand, seed=ep_seed + 37 * (c_idx + 1))
+                next_diag = insp.inspect(run_hjepa_mfis_pipeline(pp_head, par_l0, l2_gen, l3_eval, asset, c_run))
+                a_vec = self.encode_config_action(c_run)
+                f_vec = self.encode_outcome_features(next_diag)
+                gw = (
+                    (1.0 / max(next_diag.composite_objective, 0.05))
+                    if (next_diag.passed_hard_gates and math.isfinite(next_diag.composite_objective))
+                    else 0.0
+                )
+                n_passed += int(next_diag.passed_hard_gates)
+                s_list.append(s_vec)
+                a_list.append(a_vec)
+                f_list.append(f_vec)
+                gw_list.append(gw)
+
+        S = np.vstack(s_list)
+        A = np.vstack(a_list)
+        F_mat = np.vstack(f_list)
+        GW = np.asarray(gw_list, dtype=np.float64)
+        last_stats = {"loss_pred": 0.0, "loss_var": 0.0}
+        n_bs = min(32, len(S))
+        for _ in range(16):
+            perm = rng.permutation(len(S))
+            for i0 in range(0, len(S), n_bs):
+                sl = perm[i0 : i0 + n_bs]
+                if sl.size >= min(16, len(S)):
+                    last_stats = self.jepa.train_step(S[sl], A[sl], F_mat[sl], goal_weights=GW[sl])
+                    self.n_updates += 1
+        return {
+            "n_real_transitions": int(len(S)),
+            "hard_gate_pass_fraction": float(n_passed / max(len(S), 1)),
+            "spectra_bank_records_used": int(len(getattr(l2_gen, "record_ids", ()))),
+            "loss_pred": float(last_stats["loss_pred"]),
+            "loss_var": float(last_stats["loss_var"]),
+        }
+
     @staticmethod
     def encode_diag_state(diag: DiagnosticReport) -> np.ndarray:
         obj_s = math.tanh(diag.composite_objective / 4.0) if math.isfinite(diag.composite_objective) else 1.0
@@ -571,7 +722,7 @@ class LatentArchiveCriticJEPA:
                 cfg.hf_prob_max / 0.85,
                 cfg.k_tilt / 6.0,
                 float(cfg.weight_aware_hf_gate and cfg.crossfit_cv_beta),
-                float(cfg.use_action_conditioned_jepa),
+                0.5 * (float(cfg.use_pretrained_cross_layer_jepa) + float(cfg.use_action_conditioned_jepa)),
             ],
             dtype=np.float64,
         )
@@ -622,17 +773,24 @@ class GatedEvolutionaryAgent:
         pretrain_critic: bool = True,
         jepa_critic_weight: float = 0.14,
         seed: int = 0,
+        critic: LatentArchiveCriticJEPA | None = None,
+        allow_tail_jepa_proposals: bool = True,
     ):
         self.inspector = inspector or DiagnosticInspector()
         self.configurator = configurator
         self.gatekeeper = gatekeeper or ParetoCertificationGatekeeper()
         self.ucb_exploration = float(ucb_exploration)
         self.use_jepa_critic = bool(use_jepa_critic)
-        self.pretrain_critic = bool(pretrain_critic and use_jepa_critic)
+        self.pretrain_critic = bool(pretrain_critic and use_jepa_critic and critic is None)
         self.jepa_critic_weight = float(jepa_critic_weight)
+        self.allow_tail_jepa_proposals = bool(allow_tail_jepa_proposals)
         self.rng = np.random.default_rng(seed)
-        self.proposer = StructuralStrategyProposer(self.rng, configurator=configurator)
-        self.critic = LatentArchiveCriticJEPA(seed=seed + 91, pretrain=self.pretrain_critic)
+        self.proposer = StructuralStrategyProposer(
+            self.rng,
+            configurator=configurator,
+            allow_tail_jepa_proposals=self.allow_tail_jepa_proposals,
+        )
+        self.critic = critic.clone() if critic is not None else LatentArchiveCriticJEPA(seed=seed + 91, pretrain=self.pretrain_critic)
         self.archive: list[ArchiveEntry] = []
         self.family_counts: dict[str, int] = {}
         self.family_gains: dict[str, float] = {}

@@ -1886,19 +1886,25 @@ def _evaluate_portfolio_decision_regret(
     f_pt, f_lo, f_hi = joint_window_seed_block_bootstrap_ci(
         np.asarray(jepa_fz_w)[None, :], np.asarray(b1_fz_w)[None, :], ones_w, block_len=3, n_boot=5000
     )
+    eval_mode = (
+        "exact_causal_oracle_intensity"
+        if (use_truth_rates and rates_truth is not None)
+        else "prospective_realized_earthquakes_all_selected_windows"
+    )
     return {
-        "n_evaluated_windows": int(len(eval_w)),
+        "n_windows_evaluated": int(len(eval_w)),
         "n_sites": len(sites),
-        "jepa_mean_risk_adjusted_cost": float(np.mean(jepa_util_w)),
-        "b1_etas_mean_risk_adjusted_cost": float(np.mean(b1_util_w)),
-        "cost_diff_per_window_jepa_minus_b1": float(c_pt),
-        "cost_diff_per_window_ci95": [float(c_lo), float(c_hi)],
-        "jepa_cap_violation_rate": float(jepa_viol / max(n_tot_decisions, 1)),
-        "b1_etas_cap_violation_rate": float(b1_viol / max(n_tot_decisions, 1)),
+        "evaluation_mode": eval_mode,
+        "jepa_mean_penalized_portfolio_cost": float(np.mean(jepa_util_w)),
+        "b1_etas_mean_penalized_portfolio_cost": float(np.mean(b1_util_w)),
+        "jepa_minus_b1_cost_diff": float(c_pt),
+        "jepa_minus_b1_cost_ci95": [float(c_lo), float(c_hi)],
         "jepa_mean_window_fz_score": float(np.mean(jepa_fz_w)),
         "b1_etas_mean_window_fz_score": float(np.mean(b1_fz_w)),
-        "fz_diff_per_window_jepa_minus_b1": float(f_pt),
-        "fz_diff_per_window_ci95": [float(f_lo), float(f_hi)],
+        "jepa_minus_b1_fz_diff": float(f_pt),
+        "jepa_minus_b1_fz_ci95": [float(f_lo), float(f_hi)],
+        "jepa_cvar_cap_violation_rate": float(jepa_viol / max(n_tot_decisions, 1)),
+        "b1_etas_cvar_cap_violation_rate": float(b1_viol / max(n_tot_decisions, 1)),
         "per_window_cost_diff": diff_cost.tolist(),
         "per_window_fz_diff": diff_fz.tolist(),
     }

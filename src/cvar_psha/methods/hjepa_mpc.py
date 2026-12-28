@@ -605,6 +605,113 @@ class TwoTimescaleHJEPAMPC:
             "evaluations": evals,
         }
 
+    def _penalized_objective_diff(
+        self,
+        etc_a: float,
+        cvar_a: float,
+        etc_b: float,
+        cvar_b: float,
+        cvar_cap: float,
+    ) -> float:
+        """Exact difference ``_penalized_objective(etc_a, cvar_a) - _penalized_objective(etc_b, cvar_b)``
+        canceling ``INFEASIBLE_OFFSET`` analytically when both policies are infeasible so ``1e6`` penalty
+        offsets never suffer catastrophic floating-point cancellation.
+        """
+        va = max(0.0, float(cvar_a) - float(cvar_cap))
+        vb = max(0.0, float(cvar_b) - float(cvar_cap))
+        if self.cfg.dual_penalty_lambda <= 0.0 or (va <= 0.0 and vb <= 0.0):
+            return float(etc_a) - float(etc_b)
+        if va > 0.0 and vb > 0.0:
+            return (float(etc_a) - float(etc_b)) + VIOLATION_SCALE * (va - vb)
+        return self._penalized_objective(etc_a, cvar_a, cvar_cap) - self._penalized_objective(etc_b, cvar_b, cvar_cap)
+
+    def _build_quadrature_and_transition(
+        self,
+        belief: ParticleBeliefState,
+        inspect_action_id: int,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, str, float]:
+        """Construct adaptive Gauss-Legendre / Tobit preposterior nodes, predictive weights ``q_w``,
+        and column-normalized quadrature-differential transition matrix ``P_mat`` (``sum_k P_{k,i} == 1``).
+        """
+        spec = ACTIONS[inspect_action_id]
+        obs_sigma = spec.obs_sigma
+        assert obs_sigma is not None
+        sig = max(float(obs_sigma), 1e-4)
+        obs_mode = spec.obs_mode
+        w_parts = belief.weights / max(float(belief.weights.sum()), 1e-30)
+        base_n_gl = max(21, int(self.cfg.n_voi_quad) * 4 + 1)
+
+        if obs_mode == "modal_frequency":
+            ln_f = np.array([math.log(max(modal_frequency_hz(p), 1e-6)) for p in belief.particles], dtype=np.float64)
+            lo_y = float(np.min(ln_f)) - 5.0 * sig
+            hi_y = float(np.max(ln_f)) + 5.0 * sig
+            span_sigmas = max(hi_y - lo_y, 0.0) / sig
+            n_gl = min(121, max(base_n_gl, int(math.ceil(4.5 * span_sigmas)) | 1))
+            gl_x, gl_w = np.polynomial.legendre.leggauss(n_gl)
+            half = 0.5 * (hi_y - lo_y)
+            mid = 0.5 * (hi_y + lo_y)
+            y_nodes = mid + half * gl_x
+            dy_w = half * gl_w
+            pdf_mat = np.exp(-0.5 * ((y_nodes[:, None] - ln_f[None, :]) / sig) ** 2) / (math.sqrt(2.0 * math.pi) * sig)
+            m_mat = dy_w[:, None] * pdf_mat
+            obs_nodes = np.exp(y_nodes)
+        else:
+            # Exact Tobit censored Gaussian mixture on [0.0, 0.98]
+            lo_bound, hi_bound = 0.0, 0.98
+            d_parts = np.array([p.damage for p in belief.particles], dtype=np.float64)
+            m_left = _std_norm_cdf((lo_bound - d_parts) / sig)
+            m_right = _std_norm_cdf((d_parts - hi_bound) / sig)
+            w_left = float(np.sum(w_parts * m_left))
+            w_right = float(np.sum(w_parts * m_right))
+
+            lo_int = max(lo_bound, float(np.min(d_parts)) - 5.0 * sig)
+            hi_int = min(hi_bound, float(np.max(d_parts)) + 5.0 * sig)
+            span_sigmas = max(hi_int - lo_int, 0.0) / sig
+            n_gl = min(121, max(base_n_gl, int(math.ceil(4.5 * span_sigmas)) | 1))
+            gl_x, gl_w = np.polynomial.legendre.leggauss(n_gl)
+
+            nodes_list: list[np.ndarray] = []
+            m_rows_list: list[np.ndarray] = []
+            if w_left > 1e-15:
+                nodes_list.append(np.array([lo_bound], dtype=np.float64))
+                m_rows_list.append(m_left[None, :])
+            if hi_int > lo_int + 1e-9:
+                half = 0.5 * (hi_int - lo_int)
+                mid = 0.5 * (hi_int + lo_int)
+                o_int = mid + half * gl_x
+                do_w = half * gl_w
+                pdf_mat = np.exp(-0.5 * ((o_int[:, None] - d_parts[None, :]) / sig) ** 2) / (math.sqrt(2.0 * math.pi) * sig)
+                nodes_list.append(o_int)
+                m_rows_list.append(do_w[:, None] * pdf_mat)
+            if w_right > 1e-15:
+                nodes_list.append(np.array([hi_bound], dtype=np.float64))
+                m_rows_list.append(m_right[None, :])
+
+            if nodes_list:
+                obs_nodes = np.concatenate(nodes_list)
+                m_mat = np.vstack(m_rows_list)
+            else:
+                obs_nodes = np.array([0.5 * (lo_bound + hi_bound)], dtype=np.float64)
+                m_mat = np.ones((1, len(d_parts)), dtype=np.float64)
+
+        col_sums = m_mat.sum(axis=0, keepdims=True)
+        p_mat = np.where(col_sums > 1e-30, m_mat / np.maximum(col_sums, 1e-30), 1.0 / len(obs_nodes))
+        q_raw = p_mat @ w_parts
+        keep = q_raw > 1e-15
+        if np.any(keep) and not np.all(keep):
+            obs_nodes = obs_nodes[keep]
+            m_keep = m_mat[keep]
+            col_keep = m_keep.sum(axis=0, keepdims=True)
+            p_mat = np.where(col_keep > 1e-30, m_keep / np.maximum(col_keep, 1e-30), 1.0 / len(obs_nodes))
+            q_raw = p_mat @ w_parts
+        q_sum = float(q_raw.sum())
+        if q_sum > 1e-15:
+            q_w = q_raw / q_sum
+        else:
+            q_w = np.full(len(obs_nodes), 1.0 / len(obs_nodes), dtype=np.float64)
+            p_mat = np.full((len(obs_nodes), len(w_parts)), 1.0 / len(obs_nodes), dtype=np.float64)
+        return obs_nodes, q_w, p_mat, obs_mode, sig
+
     def build_preposterior_quadrature(
         self,
         belief: ParticleBeliefState,
@@ -613,63 +720,11 @@ class TwoTimescaleHJEPAMPC:
         """Construct exact Gauss-Legendre preposterior observation nodes & weights ``(obs_nodes, weights, obs_mode, obs_sigma)``.
 
         - For ``damage_censored`` (visual inspection on ``[0, 0.98]``): exact left/right Tobit boundary
-          atoms at ``0.0`` and ``0.98`` plus Gauss-Legendre quadrature over the open interior.
-        - For ``modal_frequency`` (SHM): Gauss-Legendre quadrature over ``ln f_obs ~ N(ln f_1(theta), sigma_f^2)``,
+          atoms at ``0.0`` and ``0.98`` plus adaptive Gauss-Legendre quadrature over the open interior.
+        - For ``modal_frequency`` (SHM): adaptive Gauss-Legendre quadrature over ``ln f_obs ~ N(ln f_1(theta), sigma_f^2)``,
           returning physical frequency nodes ``f_obs = exp(y)`` in Hz.
         """
-        spec = ACTIONS[inspect_action_id]
-        obs_sigma = spec.obs_sigma
-        assert obs_sigma is not None
-        sig = max(float(obs_sigma), 1e-4)
-        obs_mode = spec.obs_mode
-        w_parts = belief.weights / max(float(belief.weights.sum()), 1e-30)
-        n_gl = max(21, int(self.cfg.n_voi_quad) * 4 + 1)
-        gl_x, gl_w = np.polynomial.legendre.leggauss(n_gl)
-
-        if obs_mode == "modal_frequency":
-            ln_f = np.array([math.log(max(modal_frequency_hz(p), 1e-6)) for p in belief.particles], dtype=np.float64)
-            lo_y = float(np.min(ln_f)) - 5.0 * sig
-            hi_y = float(np.max(ln_f)) + 5.0 * sig
-            half = 0.5 * (hi_y - lo_y)
-            mid = 0.5 * (hi_y + lo_y)
-            y_nodes = mid + half * gl_x
-            dy_w = half * gl_w
-            pdf_mat = np.exp(-0.5 * ((y_nodes[:, None] - ln_f[None, :]) / sig) ** 2) / (math.sqrt(2.0 * math.pi) * sig)
-            q_w = (pdf_mat @ w_parts) * dy_w
-            q_sum = float(q_w.sum())
-            q_w = (q_w / q_sum) if q_sum > 1e-15 else np.full(n_gl, 1.0 / n_gl)
-            return np.exp(y_nodes), q_w, obs_mode, sig
-
-        # Exact Tobit censored Gaussian mixture on [0.0, 0.98]
-        lo_bound, hi_bound = 0.0, 0.98
-        d_parts = np.array([p.damage for p in belief.particles], dtype=np.float64)
-        w_left = float(np.sum(w_parts * _std_norm_cdf((lo_bound - d_parts) / sig)))
-        w_right = float(np.sum(w_parts * _std_norm_cdf((d_parts - hi_bound) / sig)))
-
-        lo_int = max(lo_bound, float(np.min(d_parts)) - 5.0 * sig)
-        hi_int = min(hi_bound, float(np.max(d_parts)) + 5.0 * sig)
-        nodes_list: list[np.ndarray] = []
-        weights_list: list[np.ndarray] = []
-        if w_left > 1e-15:
-            nodes_list.append(np.array([lo_bound], dtype=np.float64))
-            weights_list.append(np.array([w_left], dtype=np.float64))
-        if hi_int > lo_int + 1e-9:
-            half = 0.5 * (hi_int - lo_int)
-            mid = 0.5 * (hi_int + lo_int)
-            o_int = mid + half * gl_x
-            do_w = half * gl_w
-            pdf_mat = np.exp(-0.5 * ((o_int[:, None] - d_parts[None, :]) / sig) ** 2) / (math.sqrt(2.0 * math.pi) * sig)
-            w_int = (pdf_mat @ w_parts) * do_w
-            nodes_list.append(o_int)
-            weights_list.append(w_int)
-        if w_right > 1e-15:
-            nodes_list.append(np.array([hi_bound], dtype=np.float64))
-            weights_list.append(np.array([w_right], dtype=np.float64))
-
-        obs_nodes = np.concatenate(nodes_list) if nodes_list else np.array([0.5 * (lo_bound + hi_bound)])
-        q_w = np.concatenate(weights_list) if weights_list else np.array([1.0])
-        q_sum = float(q_w.sum())
-        q_w = (q_w / q_sum) if q_sum > 1e-15 else np.full(len(obs_nodes), 1.0 / len(obs_nodes))
+        obs_nodes, q_w, _, obs_mode, sig = self._build_quadrature_and_transition(belief, inspect_action_id)
         return obs_nodes, q_w, obs_mode, sig
 
     def compute_inspection_voi(
@@ -709,12 +764,15 @@ class TwoTimescaleHJEPAMPC:
         w_haz_sum = max(float(w_haz.sum()), 1e-30)
         lam_v = max(float(hazard_cache.expected_count), 0.0)
         r_disp_v = hazard_cache.r_disp
+        w_prior = belief.weights / max(float(belief.weights.sum()), 1e-30)
 
         precomp_cdf: dict[int, np.ndarray] = {}
         precomp_p_coll: dict[int, np.ndarray] = {}
+        precomp_mean_loss: dict[int, np.ndarray] = {}
         for a in follow_actions:
             cdf_mat = np.empty((n_p, n_grid_v), dtype=np.float64)
             pc_vec = np.empty(n_p, dtype=np.float64)
+            ml_vec = np.empty(n_p, dtype=np.float64)
             for i_p, p in enumerate(belief.particles):
                 # Audit V7: exceedance of the loss distribution (collapse as a Bernoulli atom).
                 y_i, m_i, c_i = event_loss_mixture(
@@ -725,11 +783,13 @@ class TwoTimescaleHJEPAMPC:
                 # Window CDF given theta_i (theta fixed over the window; Andriotis 2021 Eq. 5, see
                 # evaluate_belief_risk), mixed over the (posterior) belief below.
                 cdf_mat[i_p] = _window_cdf_from_exceedance(p_exc, lam_v, r_disp_v)
+                ml_vec[i_p] = _window_risk_from_cdf(cdf_mat[i_p], grid_v, self.cfg.alpha)[0] if lam_v > 1e-12 else 0.0
                 pc_vec[i_p] = 1.0 - float(
                     _window_cdf_from_exceedance(np.array([float(np.sum(w_i * c_i)) / w_haz_sum]), lam_v, r_disp_v)[0]
                 )
             precomp_cdf[a] = cdf_mat
             precomp_p_coll[a] = pc_vec
+            precomp_mean_loss[a] = ml_vec
 
         def _fast_risk_from_weights(a_id: int, w_vec: np.ndarray) -> tuple[float, float, np.ndarray, float]:
             """Exact (expected_total_cost, cvar_alpha, window CDF on grid_v, P(collapse in window))."""
@@ -742,34 +802,42 @@ class TwoTimescaleHJEPAMPC:
             return ACTIONS[a_id].direct_cost + mean_w, cvar_w, cdf_w, p_coll_w
 
         prior_objs = {}
+        prior_risks: dict[int, tuple[float, float, np.ndarray, float]] = {}
         for a in follow_actions:
-            etc, cv, _, _ = _fast_risk_from_weights(a, belief.weights)
+            etc, cv, cdf_pr, pc_pr = _fast_risk_from_weights(a, w_prior)
+            prior_risks[a] = (etc, cv, cdf_pr, pc_pr)
             prior_objs[a] = self._penalized_objective(etc, cv, cvar_cap)
         best_prior_obj = min(prior_objs.values())
         best_prior_a = min(prior_objs, key=prior_objs.get)
+        best_prior_etc, best_prior_cvar, _, _ = prior_risks[best_prior_a]
 
-        obs_nodes, q_w, obs_mode, obs_sigma = self.build_preposterior_quadrature(belief, inspect_action_id)
+        obs_nodes, q_w, p_mat, obs_mode, obs_sigma = self._build_quadrature_and_transition(belief, inspect_action_id)
         if node_order is not None:
             order_idx = np.asarray(node_order, dtype=int)
             obs_nodes = obs_nodes[order_idx]
             q_w = q_w[order_idx]
+            p_mat = p_mat[order_idx]
 
-        # Evaluate each node with value-keyed CRN copy + reweight-only exact Bayes update
+        d_vec = np.array([p.damage for p in belief.particles], dtype=np.float64)
+        eta_vec = np.array([p.eta for p in belief.particles], dtype=np.float64)
+        alp_vec = np.array([p.alpha_pv for p in belief.particles], dtype=np.float64)
+
+        # Evaluate each node using exact quadrature-differential transition posterior weights
         node_results: list[tuple] = []
-        node_all_actions: list[tuple[float, float, list[tuple[int, float, float, np.ndarray, float]]]] = []
-        for o_val, w_node in zip(obs_nodes, q_w):
+        node_all_actions: list[tuple[float, float, np.ndarray, list[tuple[int, float, float, np.ndarray, float]]]] = []
+        for o_val, w_node, p_row in zip(obs_nodes, q_w, p_mat):
             o_f = float(o_val)
             w_f = float(w_node)
-            if w_f <= 1e-15:
+            if w_f <= 0.0:
                 continue
-            key_q = int(round(o_f * 1e9)) & 0x7FFFFFFF
-            b_post = belief.copy(stream_key=(inspect_action_id, key_q))
-            if obs_mode == "modal_frequency":
-                b_post.assimilate_modal_frequency(o_f, obs_sigma, resample=False)
-            else:
-                b_post.assimilate_inspection(o_f, obs_sigma, resample=False)
+            joint_row = w_prior * p_row
+            j_sum = float(joint_row.sum())
+            w_post = (joint_row / j_sum) if j_sum > 1e-30 else w_prior
 
-            post_mean = b_post.mean_state()
+            post_d = float(w_post @ d_vec)
+            post_eta = float(w_post @ eta_vec)
+            post_alp = float(w_post @ alp_vec)
+
             node_best_obj = float("inf")
             node_best_cvar = 1.0
             node_best_a = best_prior_a
@@ -778,7 +846,7 @@ class TwoTimescaleHJEPAMPC:
             node_best_pcoll = 0.0
             act_rows = []
             for a in follow_actions:
-                etc_p, cv_p, cdf_p, pc_p = _fast_risk_from_weights(a, b_post.weights)
+                etc_p, cv_p, cdf_p, pc_p = _fast_risk_from_weights(a, w_post)
                 act_rows.append((a, etc_p, cv_p, cdf_p, pc_p))
                 obj_post = self._penalized_objective(etc_p, cv_p, cvar_cap)
                 if obj_post < node_best_obj:
@@ -789,10 +857,11 @@ class TwoTimescaleHJEPAMPC:
                     node_best_cdf = cdf_p
                     node_best_pcoll = pc_p
             sw = 1.0 if node_best_a != best_prior_a else 0.0
-            node_all_actions.append((o_f, w_f, act_rows))
+            node_all_actions.append((o_f, w_f, w_post, act_rows))
             node_results.append((
-                o_f, w_f, node_best_obj, node_best_cvar, sw, post_mean.damage, post_mean.eta, post_mean.alpha_pv,
+                o_f, w_f, node_best_obj, node_best_cvar, sw, post_d, post_eta, post_alp,
                 node_best_etc, ACTIONS[node_best_a].direct_cost, node_best_cdf, node_best_pcoll,
+                node_best_a, w_post,
             ))
 
         # Canonical sort by observation value before accumulation => exact bit-identical sums under any node_order!
@@ -803,34 +872,64 @@ class TwoTimescaleHJEPAMPC:
         exp_post_obj = sum(row[1] * row[2] for row in node_results) * norm_scale
         exp_post_cvar = sum(row[1] * row[3] for row in node_results) * norm_scale
         switch_prob = sum(row[1] * row[4] for row in node_results) * norm_scale
-        exp_post_etc = sum(row[1] * row[8] for row in node_results) * norm_scale
-        exp_followup_cost = sum(row[1] * row[9] for row in node_results) * norm_scale
         max_followup_cost = max((row[9] for row in node_results), default=0.0)
-        policy_pcoll = sum(row[1] * row[11] for row in node_results) * norm_scale
 
-        # Audit F5: risk of the inspect-then-act POLICY = CVaR of its unconditional window loss,
-        # F_policy(g) = sum_k q_k F_{W | o_k, a*(o_k)}(g).  E_o[CVaR(W | o)] (kept below as the
-        # diagnostic ``expected_post_cvar``) understates it because CVaR is concave on mixtures.
-        cdf_policy = np.zeros(n_grid_v, dtype=np.float64)
-        for row in node_results:
-            cdf_policy = cdf_policy + row[1] * row[10]
-        cdf_policy = np.clip(cdf_policy * norm_scale, 0.0, 1.0)
-        _, policy_var, policy_cvar = _window_risk_from_cdf(cdf_policy, grid_v, self.cfg.alpha)
+        def _evaluate_policy_from_action_choices(
+            chosen_actions: list[int],
+            q_nodes: np.ndarray,
+            w_posts: list[np.ndarray],
+        ) -> tuple[np.ndarray, float, float, float, float, float]:
+            """Exact unconditional policy CDF, VaR, CVaR, expected cost, follow-up cost, and P(collapse)
+            enforcing the probability-simplex martingale conservation identity ``sum_a bar_w_a == w_prior``.
+            """
+            bar_w: dict[int, np.ndarray] = {a: np.zeros(n_p, dtype=np.float64) for a in follow_actions}
+            other_mass = np.zeros(n_p, dtype=np.float64)
+            for q_k, wp_k, a_k in zip(q_nodes, w_posts, chosen_actions):
+                if a_k != best_prior_a:
+                    contrib = float(q_k) * wp_k
+                    bar_w[a_k] = bar_w[a_k] + contrib
+                    other_mass = other_mass + contrib
+            bar_w[best_prior_a] = np.maximum(w_prior - other_mass, 0.0)
+            tot_mass = max(sum(float(v.sum()) for v in bar_w.values()), 1e-30)
+
+            if lam_v <= 1e-12:
+                cdf_pol = np.ones(n_grid_v, dtype=np.float64)
+                var_pol, cvar_pol, mean_loss_pol, pcoll_pol = 0.0, 0.0, 0.0, 0.0
+            else:
+                cdf_pol = np.zeros(n_grid_v, dtype=np.float64)
+                pcoll_pol = 0.0
+                for a in follow_actions:
+                    if float(bar_w[a].sum()) > 0.0:
+                        wa = bar_w[a] / tot_mass
+                        cdf_pol = cdf_pol + (wa @ precomp_cdf[a])
+                        pcoll_pol += float(wa @ precomp_p_coll[a])
+                cdf_pol = np.clip(cdf_pol, 0.0, 1.0)
+                mean_loss_pol, var_pol, cvar_pol = _window_risk_from_cdf(cdf_pol, grid_v, self.cfg.alpha)
+
+            fup_cost = sum((float(bar_w[a].sum()) / tot_mass) * ACTIONS[a].direct_cost for a in follow_actions)
+            etc_pol = fup_cost + mean_loss_pol
+            return cdf_pol, var_pol, cvar_pol, etc_pol, fup_cost, pcoll_pol
+
+        q_sorted = np.array([row[1] * norm_scale for row in node_results], dtype=np.float64)
+        wp_sorted = [row[13] for row in node_results]
+        acts_per_node = [int(row[12]) for row in node_results]
+        cdf_policy, policy_var, policy_cvar, exp_post_etc, exp_followup_cost, policy_pcoll = (
+            _evaluate_policy_from_action_choices(acts_per_node, q_sorted, wp_sorted)
+        )
 
         # Audit §6.6: Rockafellar-Uryasev separable Lagrangian optimization under unconditional CVaR cap!
         if policy_opt == "ru_exact" and node_all_actions:
             n_k = len(node_all_actions)
             n_a = len(follow_actions)
             q_vec = np.array([row[1] for row in node_all_actions], dtype=np.float64) * norm_scale
+            wp_ru = [row[2] for row in node_all_actions]
             etc_mat = np.empty((n_k, n_a), dtype=np.float64)
             dc_vec = np.array([ACTIONS[a].direct_cost for a in follow_actions], dtype=np.float64)
             cdf_arr = np.empty((n_k, n_a, n_grid_v), dtype=np.float64)
-            pc_mat = np.empty((n_k, n_a), dtype=np.float64)
-            for k_i, (_, _, arows) in enumerate(node_all_actions):
-                for a_i, (_, etc_p, _, cdf_p, pc_p) in enumerate(arows):
+            for k_i, (_, _, _, arows) in enumerate(node_all_actions):
+                for a_i, (_, etc_p, _, cdf_p, _) in enumerate(arows):
                     etc_mat[k_i, a_i] = etc_p
                     cdf_arr[k_i, a_i] = cdf_p
-                    pc_mat[k_i, a_i] = pc_p
             # Precompute E[(W - v)^+] = int_v^1 (1 - F(g)) dg via reverse cumulative trapezoid on grid_v
             surv_arr = 1.0 - cdf_arr
             dg_v = 1.0 / (n_grid_v - 1)
@@ -839,28 +938,32 @@ class TwoTimescaleHJEPAMPC:
             tail_int[:, :, :-1] = np.cumsum(trap_inc[:, :, ::-1], axis=2)[:, :, ::-1]
 
             # Start from the per-node heuristic as incumbent so ru_exact NEVER does worse
-            best_ru_obj = self._penalized_objective(ACTIONS[inspect_action_id].direct_cost + exp_post_etc, policy_cvar, cvar_cap)
             best_ru_state = None
+            best_ru_gain = 0.0
             v_indices = np.unique(np.linspace(0, min(n_grid_v - 1, int(round(min(cvar_cap, 1.0) * (n_grid_v - 1))) + 10), 25).astype(int))
             lam_grid = (0.0, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 15.0, 50.0, 250.0)
             inv_1ma = 1.0 / (1.0 - self.cfg.alpha)
+            insp_c = ACTIONS[inspect_action_id].direct_cost
+            inc_etc = exp_post_etc
+            inc_cvar = policy_cvar
             for v_idx in v_indices:
                 ex_ka = tail_int[:, :, v_idx] * inv_1ma  # (n_k, n_a)
                 for lam_ru in lam_grid:
                     lag_ka = etc_mat + lam_ru * ex_ka
                     pick = np.argmin(lag_ka, axis=1)  # (n_k,)
-                    cdf_cand = np.clip(np.einsum("k,kg->g", q_vec, cdf_arr[np.arange(n_k), pick]), 0.0, 1.0)
-                    _, var_cand, cvar_cand = _window_risk_from_cdf(cdf_cand, grid_v, self.cfg.alpha)
-                    etc_cand = float(np.sum(q_vec * etc_mat[np.arange(n_k), pick]))
-                    obj_cand = self._penalized_objective(ACTIONS[inspect_action_id].direct_cost + etc_cand, cvar_cand, cvar_cap)
-                    if obj_cand < best_ru_obj - 1e-12:
-                        best_ru_obj = obj_cand
-                        best_ru_state = (pick.copy(), cdf_cand, var_cand, cvar_cand, etc_cand)
+                    cand_acts = [follow_actions[int(p)] for p in pick]
+                    cdf_c, var_c, cvar_c, etc_c, fup_c, pcoll_c = _evaluate_policy_from_action_choices(
+                        cand_acts, q_vec, wp_ru
+                    )
+                    gain_over_inc = self._penalized_objective_diff(
+                        insp_c + inc_etc, inc_cvar, insp_c + etc_c, cvar_c, cvar_cap
+                    )
+                    if gain_over_inc > best_ru_gain + 1e-12:
+                        best_ru_gain = gain_over_inc
+                        best_ru_state = (pick.copy(), cdf_c, var_c, cvar_c, etc_c, fup_c, pcoll_c)
             if best_ru_state is not None:
-                pick_best, cdf_policy, policy_var, policy_cvar, exp_post_etc = best_ru_state
-                exp_followup_cost = float(np.sum(q_vec * dc_vec[pick_best]))
+                pick_best, cdf_policy, policy_var, policy_cvar, exp_post_etc, exp_followup_cost, policy_pcoll = best_ru_state
                 max_followup_cost = float(np.max(dc_vec[pick_best]))
-                policy_pcoll = float(np.sum(q_vec * pc_mat[np.arange(n_k), pick_best]))
                 switch_prob = float(np.sum(q_vec * (np.array([follow_actions[p] for p in pick_best]) != best_prior_a)))
 
         # Exact Bayes martingale diagnostics on (D, eta, alpha_pv)
@@ -874,9 +977,9 @@ class TwoTimescaleHJEPAMPC:
         # the policy's unconditional CVaR (audit V6 + F5).
         policy_etc = insp_cost + exp_post_etc
         total_with_insp = self._penalized_objective(policy_etc, policy_cvar, cvar_cap)
-        net_voi = best_prior_obj - total_with_insp
+        net_voi = self._penalized_objective_diff(best_prior_etc, best_prior_cvar, policy_etc, policy_cvar, cvar_cap)
         # A33: Report SIGNED gross VoI (risk-constrained J is nonlinear in belief, so negative gross VoI is possible!)
-        gross_voi = best_prior_obj - self._penalized_objective(exp_post_etc, policy_cvar, cvar_cap)
+        gross_voi = self._penalized_objective_diff(best_prior_etc, best_prior_cvar, exp_post_etc, policy_cvar, cvar_cap)
 
         return {
             "gross_voi": float(gross_voi),

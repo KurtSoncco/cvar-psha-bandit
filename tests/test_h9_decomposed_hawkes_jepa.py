@@ -57,7 +57,8 @@ def test_zero_gate_exact_etaslite_1stgen_spatial_parity():
     t_issue = t0 + timedelta(days=195.5)  # 12 hours after M6.6 mainshock!
     hist = [e for e in events if e.time < t_issue]
 
-    etas = ETASLiteBaseline(grid, k=0.02, alpha=0.80, c_days=0.0035, p=1.18, b=1.0, m_max=8.0, mu_s=0.75)
+    etas = ETASLiteBaseline(grid, k=0.02, alpha=0.80, c_days=0.0035, p=1.18, b=1.0, m_max=8.0, mu_s=0.75,
+                            in_window_cascade=False, decluster_background=False)  # 1st-generation parity
     hist_cells = np.bincount(
         [grid.cell_index(e) for e in hist if grid.cell_index(e) is not None],
         minlength=grid.n_cells,

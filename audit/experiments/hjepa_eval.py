@@ -4,9 +4,12 @@ old form total = L_forecast + w * L_JEPA (F2_W) or the normalised form
     total = (1 - lam) * L_forecast + lam * L_JEPA + (moment, VICReg, SIGReg as in the repo).
 Usage (from the repo root): python audit/experiments/hjepa_eval.py cache | run <seed> <epochs> | etas
 Env: F2_W=<w> or F2_LAM=<lam>; F2_H=<horizon days>; F2_CAT=<catalogue csv>; F2_TAG=<name>; F2_THREADS=<torch threads>;
+F2_ETAS_MODE=complete|cascade_only|legacy (ETASLite variant for `etas`; default complete, see baselines.py);
 MKL_THREADING_LAYER=SEQUENTIAL. Results go to audit/experiments/results/rerun_<TAG>.jsonl.
+Review 2026-12-18 (audit/H9_REVIEW.md): the cache key includes the catalogue's checksum, the cache stores it and
+every run checks it; each result row records its settings ("settings").
 """
-import sys, os, json, time, math
+import sys, os, json, time, math, hashlib, subprocess
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 WT = str(Path(__file__).resolve().parents[2])  # repository root
@@ -61,7 +64,37 @@ TEST_STRIDE = float(os.environ.get("F2_TEST_STRIDE", P1["test_stride_days"]))
 TRAIN = rolling(TRAIN_START_YR, P1["train_end_year"], TRAIN_STRIDE)   # full training years (default 2006-2018)
 TEST = rolling(P1["test_start_year"], P1["test_end_year"], TEST_STRIDE)     # held-out test 2019-2024 (look #2)
 H = float(os.environ.get("F2_H", P1["horizon_days"]))
-CACHE = f"/.cache/{TAG}_y{TRAIN_START_YR}_s{TRAIN_STRIDE:g}_ts{TEST_STRIDE:g}_H{H:g}.pt"
+
+
+def _sha1(path, n=12):
+    h = hashlib.sha1()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()[:n]
+
+
+CAT_SHA = _sha1(CAT)
+CACHE = f"/.cache/{TAG}_{CAT_SHA}_y{TRAIN_START_YR}_s{TRAIN_STRIDE:g}_ts{TEST_STRIDE:g}_H{H:g}.pt"
+
+
+def settings():
+    """Everything that defines a run, stored with its result row."""
+    try:
+        commit = subprocess.run(["git", "-C", WT, "rev-parse", "--short", "HEAD"], capture_output=True, text=True).stdout.strip()
+    except OSError:
+        commit = ""
+    return dict(catalogue_file=os.path.basename(CAT), catalogue_sha1=CAT_SHA, train_start=str(TRAIN[0].date()),
+                train_stride_days=TRAIN_STRIDE, test_stride_days=TEST_STRIDE, n_test_windows=len(TEST), H=H,
+                tectonic_floor=os.environ.get("F2_TECTONIC_FLOOR", "1") != "0", F2_W=W_ENV, F2_LAM=LAM_ENV,
+                threads=torch.get_num_threads(), device=str(DEV), git_commit=commit)
+
+
+def load_cache():
+    C = torch.load(HERE + CACHE, weights_only=False)
+    if C.get("catalogue_sha1") != CAT_SHA:
+        raise RuntimeError(f"cache {CACHE} was built from another catalogue ({C.get('catalogue_sha1')} != {CAT_SHA})")
+    return C
 os.makedirs(HERE + "/.cache", exist_ok=True)
 
 
@@ -83,7 +116,7 @@ def build_cache():
     items = [ds[i] for i in range(len(ds))]
     base = HistoricalRateBaseline(G, 0.1).fit_predict([e for e in ev if TRAIN[0] <= e.time < TEST[0] and e.depth_km <= 60],
                                                       H, issue_time=TEST[0], history_start=TRAIN[0])
-    torch.save({"items": items, "obs_test": obs_counts(ev, TEST), "base": base}, HERE + CACHE)
+    torch.save({"items": items, "obs_test": obs_counts(ev, TEST), "base": base, "catalogue_sha1": CAT_SHA}, HERE + CACHE)
     print("cache", len(items), flush=True)
 
 
@@ -164,13 +197,14 @@ def set_weights(model):
 
 
 def run(seed, epochs):
-    C = torch.load(HERE + CACHE, weights_only=False)
+    C = load_cache()
     items = C["items"]; n_tr = len(TRAIN)
     tr_idx = list(range(n_tr)); te_items = items[n_tr:]
     te_loader = DataLoader(te_items, batch_size=64, shuffle=False)
     tr_eval = DataLoader(items[:n_tr], batch_size=64, shuffle=False)
     n_te_events = float(sum(float(it["future_count"]) for it in te_items))
-    out = dict(seed=seed, epochs=epochs, n_train=n_tr, n_test=len(te_items), split="test_2019_2024", catalogue=TAG, H=H)
+    out = dict(seed=seed, epochs=epochs, n_train=n_tr, n_test=len(te_items), split="test_2019_2024", catalogue=TAG, H=H,
+               settings=settings())
     model = make_model(seed, items, tr_idx).to(DEV)
     out["weights"] = set_weights(model)
     two_stage = LAM_ENV is not None and float(LAM_ENV) >= 1.0
@@ -244,12 +278,14 @@ def run(seed, epochs):
 
 def etas():
     """Fitted ETASLite (ML on the training years), scored like the models (as in the F2 runner)."""
-    C = torch.load(HERE + CACHE, weights_only=False)
+    C = load_cache()
     ev = [e for e in load_events() if e.depth_km <= 60]
-    et = ETASLiteBaseline(G)
+    mode = os.environ.get("F2_ETAS_MODE", "complete")
+    et = ETASLiteBaseline(G, in_window_cascade=mode in ("complete", "cascade_only"), decluster_background=mode == "complete")
     info = et.fit(ev, TRAIN[0], TEST[0])
     rates = np.stack([et.fit_predict([e for e in ev if e.time < t], H, issue_time=t) for t in TEST])
-    res = dict(d=binned_scores(rates, C["obs_test"], C["base"]), fit={k: v for k, v in info.items() if not hasattr(v, "__len__")}, catalogue=TAG, H=H)
+    res = dict(d=binned_scores(rates, C["obs_test"], C["base"]), fit={k: v for k, v in info.items() if not hasattr(v, "__len__")},
+               catalogue=TAG, H=H, etas_mode=mode, settings=settings())
     print(json.dumps(res), flush=True)
     with open(HERE + f"/results/rerun_{TAG}.jsonl", "a") as f:
         f.write(json.dumps(res) + "\n")

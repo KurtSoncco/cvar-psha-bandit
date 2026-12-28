@@ -10,6 +10,8 @@ description: >-
 
 # Agentic H-JEPA PSHA & Ollama Cloud Workflow
 
+> Before running or reporting any experiment, follow the research-integrity protocol in section 0 of `AGENTS.md` (pre-registration, one look at the test years, controls, full-strength baselines, independent checker).
+
 ## 1. Verify Ollama Daemon & Cloud Models
 
 1. Check signed-in cloud models on the local Ollama daemon (`127.0.0.1:11434`):

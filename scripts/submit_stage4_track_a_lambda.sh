@@ -134,10 +134,11 @@ ssh -o BatchMode=yes "${LAMBDA_HOST}" "bash -lc '
     python3 -m venv .venv
   fi
   source .venv/bin/activate
-  python -c \"import torch, scipy, pandas; assert torch.cuda.is_available(), '\''CUDA missing'\''\" 2>/dev/null || {
+  python -c \"import site, pathlib; (pathlib.Path(site.getsitepackages()[0]) / '\''eqjepa.pth'\'').write_text(str(pathlib.Path('\''src'\'').resolve()) + '\''\n'\'')\"
+  python -c \"import torch, scipy, pandas, matplotlib, cvar_psha; assert torch.cuda.is_available(), '\''CUDA missing'\''\" 2>/dev/null || {
     pip install --upgrade pip -q
     pip install torch --index-url https://download.pytorch.org/whl/cu124 -q || pip install torch -q
-    pip install numpy scipy pandas pyyaml pytest -q
+    pip install numpy scipy pandas matplotlib pyyaml pytest -q
   }
   python -m pytest tests/test_etaslite_complete.py tests/test_stage3_from_scratch_invariants.py tests/test_stage4_stai_residual_and_arms.py -q
 '"

@@ -134,6 +134,75 @@ decisions:
         label: "Post-hoc exclusion or NB-downweighting of peak outcome window argmax(N_w)"
         excluded: "Selecting or down-weighting Ridgecrest window w=13 based on its realized event count is post-hoc outcome selection (AGENTS.md §0 Rule 8)."
 
+  stage4_etas_stai_backbone:
+    label: "Stage 4 Track A short-term aftershock incompleteness (STAI) and rupture-scale ETAS backbone"
+    rationale: >-
+      Uncorrected M >= 2.0 ETAS fitting sits on its branching cap (n ≈ 0.985, alpha ≈ 0.33).
+      Werner et al. (2011, Eqs. 18-21, reusing Helmstetter et al. 2006 Eqs. 15 and 19) exclude
+      coda-shadowed events below M_c(t) = M - 4.5 - 0.75 log10(t), impute missing productivity from
+      undetected aftershocks, and note isotropic point-source bias on alpha (Hainzl et al. 2008).
+    options:
+      auto_a1:
+        label: "Ordered Step A1 Gate 1 + Gate 2 selection (1A -> 1B -> 1C)"
+        description: "Selects first candidate passing multi-start convergence Gate 1 and predictive Gate 2, falling back to fixed-parameter ETAS (1C)."
+        insights: [stai_completeness_and_missing_productivity, isotropic_kernel_alpha_downward_bias]
+      cand_1a:
+        label: "Candidate 1A: float64 multi-start dynamic HKJ06 STAI ETAS"
+        description: "Causal M_c(t) target/compensator restriction plus missing-sibling productivity imputation with fixed (d0=0.5 km, fd=0.006)."
+        insights: [stai_completeness_and_missing_productivity]
+      cand_1b:
+        label: "Candidate 1B: Candidate 1A plus jointly ML-fitted isotropic rupture scale (d0, fd)"
+        description: "Jointly fits spatial regularization parameters (d0, fd) in d(m) = d0 + fd * 0.01 * 10^(0.5 m) km alongside (alpha, c, p)."
+        insights: [stai_completeness_and_missing_productivity, isotropic_kernel_alpha_downward_bias]
+      cand_1c:
+        label: "Candidate 1C: fixed-parameter HKJ06 ETAS fallback (alpha=0.80, c=0.0035 d, p=1.18)"
+        description: "Fallback backbone used if neither 1A nor 1B passes both Step A1 gates."
+        insights: [stai_completeness_and_missing_productivity]
+
+  stage4_stai_numerical_guards:
+    label: "Numerical stabilization bounds (pi_min, kappa_max) for STAI missing-productivity imputation"
+    rationale: >-
+      Stabilizes the undetected-sibling odds factor kappa = (1 - pi) / pi immediately after M >= 7
+      mainshocks; tested at pre-registered primary study constants (0.02, 25) and sensitivity (0.05, 10).
+    options:
+      primary_002_25:
+        label: "Primary study guards (pi_min = 0.02, kappa_max = 25)"
+        description: "Pre-registered Stage 4 Track A primary STAI numerical bounds."
+      sensitivity_005_10:
+        label: "Tighter sensitivity guards (pi_min = 0.05, kappa_max = 10)"
+        description: "Sensitivity check capping missing-sibling inflation at 10x."
+
+  stage4_ssl_target_mode:
+    label: "Stage 4 self-supervised disjoint-block representation target"
+    rationale: >-
+      Predicting raw future seismicity counts overlaps with what complete ETAS already forecasts;
+      subtracting causal backbone expectations forces context and target blocks to represent ETAS residuals.
+    options:
+      backbone_residual:
+        label: "Causal ETAS backbone-residual innovations on context and post-t0 target blocks"
+        description: "Zero-centered log-rate, spatial-share, magnitude-excess, and quadrupole residuals relative to the ETAS backbone."
+        insights: [ijepa_representation_prediction, npp_benchmark_vs_etas]
+      raw_counts:
+        label: "Stage 3 raw within-block log-rate and share summaries"
+        description: "Ablation retaining raw disjoint-block summaries without backbone subtraction."
+        insights: [ijepa_representation_prediction]
+
+  stage4_oof_damping_rule:
+    label: "Out-of-fold scalar damping gate for end-to-end B1-nested fine-tuning"
+    rationale: >-
+      End-to-end fine-tuning overfits pure-ETAS negative controls without shrinkage; requiring
+      best gamma > 0 to beat gamma = 0 by > 1.0 block SE on causal OOF folds collapses uninformative
+      latents back to the exact float64 ETAS backbone.
+    options:
+      se_1p0:
+        label: "Pre-registered > 1.0 SE causal OOF opening threshold"
+        description: "Opens gamma in {0.25, 0.5, 0.75, 1.0} iff OOF log-likelihood gain exceeds 1.0 four-window block SE."
+        insights: [strictly_consistent_elicitable_scoring]
+      se_1p5_conservative:
+        label: "Conservative > 1.5 SE causal OOF opening threshold"
+        description: "Sensitivity variant requiring > 1.5 four-window block SE before opening neural deviations."
+        insights: [strictly_consistent_elicitable_scoring]
+
 universes:
   baseline:
     label: "Complete M>=2.8 ETASLite + joint window-seed block bootstrap (AGENTS.md §0 baseline)"
@@ -144,6 +213,10 @@ universes:
       etas_parent_cutoff: m28_target_matched
       uncertainty_interval: window_seed_block_bootstrap
       primary_proper_score: event_pooled_poisson_ig
+      stage4_etas_stai_backbone: auto_a1
+      stage4_stai_numerical_guards: primary_002_25
+      stage4_ssl_target_mode: backbone_residual
+      stage4_oof_damping_rule: se_1p0
 
   legacy_etaslite:
     label: "Legacy 1st-generation ETASLite (historical harness reproduction)"
@@ -179,6 +252,34 @@ universes:
     derived_from: baseline
     decisions:
       uncertainty_interval: window_only_block_bootstrap
+
+  stage4_spatial_etas_1b:
+    label: "Stage 4 Track A Candidate 1B (STAI + fitted rupture scale d0, fd)"
+    description: "Forces Candidate 1B spatial-scale ETAS backbone in Stage 4 Track A development evaluation."
+    derived_from: baseline
+    decisions:
+      stage4_etas_stai_backbone: cand_1b
+
+  stage4_stai_sens_005_10:
+    label: "Stage 4 Track A STAI numerical sensitivity (pi_min=0.05, kappa_max=10)"
+    description: "Evaluates Stage 4 Track A Step A1/A2 under tighter STAI imputation caps (0.05, 10)."
+    derived_from: baseline
+    decisions:
+      stage4_stai_numerical_guards: sensitivity_005_10
+
+  stage4_fixed_etas_1c:
+    label: "Stage 4 Track A Candidate 1C fixed-parameter HKJ06 ETAS backbone"
+    description: "Evaluates residual-target JEPA nested inside fixed-parameter HKJ06 ETAS (alpha=0.80, c=0.0035, p=1.18)."
+    derived_from: baseline
+    decisions:
+      stage4_etas_stai_backbone: cand_1c
+
+  stage4_conservative_1p5se:
+    label: "Stage 4 Track A conservative > 1.5 SE causal OOF damping threshold"
+    description: "Requires > 1.5 four-window block SE on causal OOF folds to open gamma > 0."
+    derived_from: baseline
+    decisions:
+      stage4_oof_damping_rule: se_1p5_conservative
 
 outputs:
   h9_retest_eval:
@@ -330,6 +431,65 @@ outputs:
         --gate-bc-baseline {inputs.gate_bc_etas_eval#baseline}
         --out {output}
 
+  stage4_track_a_step_a1_gates:
+    label: "Stage 4 Track A Step A1 Multi-Start STAI & Spatial ETAS Baseline Gates"
+    description: >-
+      Evaluates Diagnostic A1.0 (5 STAI-censored ETAS simulations) plus Gate 1 (4-start float64
+      profile MLE convergence) and Gate 2 (7d IG + 30d post-M>=6.5 LL vs B_fixed) on strictly
+      pre-2019 California development splits (1981-1991 -> 1992-1997 and 1984-2009 -> 2016-2018).
+    type: data
+    format: json
+    inputs:
+      - ca_catalog_1981_2024
+    decisions:
+      - stage4_stai_numerical_guards
+    recipe:
+      command: >-
+        .venv/Scripts/python.exe scripts/run_stage4_track_a_benchmark.py
+        --stage step_a1_gates
+        --phase pre_push_ba_dev
+        --forbid-track-b-folds
+        --forbid-post2018
+        --device cuda
+        --num-cpu-workers 24
+        --ca-catalog {inputs.ca_catalog_1981_2024}
+        --stai-guards {decisions.stage4_stai_numerical_guards}
+        --out {output}
+
+  stage4_track_a_step_a2_a3_dev:
+    label: "Stage 4 Track A Steps A2-A3 Backbone-Residual Scale Nomination & 1-SE Damping Verification"
+    description: >-
+      Runs 8-seed scale nomination (a_jepa_single vs a_jepa_multi) and AnchoredProximalShrinkage
+      damping checks across development simulations (seeds 2026-2033), active 1992-1997 CA, and
+      quiet 2016-2018 CA (trained strictly on 1984-2009).
+    type: data
+    format: json
+    inputs:
+      - ca_catalog_1981_2024
+      - stage4_track_a_step_a1_gates
+    decisions:
+      - stage4_etas_stai_backbone
+      - stage4_stai_numerical_guards
+      - stage4_ssl_target_mode
+      - stage4_oof_damping_rule
+    recipe:
+      command: >-
+        .venv/Scripts/python.exe scripts/run_stage4_track_a_benchmark.py
+        --stage step_a2_a3_dev
+        --phase pre_push_ba_dev
+        --forbid-track-b-folds
+        --forbid-post2018
+        --device cuda
+        --num-cpu-workers 24
+        --seeds 8
+        --ca-catalog {inputs.ca_catalog_1981_2024}
+        --a1-gates-json {inputs.stage4_track_a_step_a1_gates}
+        --backbone-candidate {decisions.stage4_etas_stai_backbone}
+        --stai-guards {decisions.stage4_stai_numerical_guards}
+        --ssl-target-mode {decisions.stage4_ssl_target_mode}
+        --damping-se-rule {decisions.stage4_oof_damping_rule}
+        --out {output}
+
 prior_insights:
   volterra_secondary_cascades:
     label: "ETAS global sequences compound all secondary aftershock generations"
@@ -408,6 +568,33 @@ prior_insights:
           exact: >-
             When the proposal distribution is a poor approximation to the target distribution, the distribution of importance ratios can have a heavy right tail. This can lead to unstable importance weighted estimates, sometimes with infinite variance.
         location: {value: "page=2"}
+
+  stai_completeness_and_missing_productivity:
+    label: "Short-term aftershock incompleteness excludes m <= m0(t) during fitting and imputes missing sibling productivity"
+    claim: >-
+      Post-mainshock short-term aftershock incompleteness requires excluding events at or below the
+      time-dependent detection threshold m0(t, m) = m - 4.5 - 0.75 log10(t) (floor 2.0, due to prior
+      m > 5 earthquakes) during ETAS rate estimation while adding the expected triggering contribution
+      of undetected md < m < m0(t) earthquakes.
+    evidence:
+      - doi: "10.48550/arXiv.0910.4981"
+        quote:
+          exact: >-
+            We selected only earthquakes with m > m0 to estimate the seismicity rate (13) and to calculate the likelihood of the forecasts.
+        location: {value: "page=25"}
+
+  isotropic_kernel_alpha_downward_bias:
+    label: "Purely isotropic point-source aftershock kernels bias fitted productivity exponent alpha downward"
+    claim: >-
+      Fitting an ETAS model with a purely isotropic spatial aftershock kernel without early-aftershock
+      rupture anisotropy biases the estimated productivity exponent alpha downward, consistent with
+      Hainzl, Christophersen and Enescu (2008).
+    evidence:
+      - doi: "10.48550/arXiv.0910.4981"
+        quote:
+          exact: >-
+            The estimate of α decreases when the aftershock kernel is purely isotropic and does not include the smoothing of early aftershocks, consistent with the simulations by Hainzl et al. [2008].
+        location: {value: "page=29"}
 
 findings:
   h9_complete_etas_closes_apparent_gain:

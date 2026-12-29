@@ -401,8 +401,25 @@ class MultiScaleCatalogDataset(Dataset):
         train_end_time: datetime | None = None,
         ssl_block_geometry: str = "legacy",
         causal_rolling_thin_days: float | None = None,
+        ssl_target_mode: str = "raw_counts",
+        backbone_etas: Any | None = None,
+        catalog_start_time: datetime | None = None,
     ):
+        if ssl_target_mode not in ("raw_counts", "backbone_residual"):
+            raise ValueError(
+                f"ssl_target_mode must be 'raw_counts' or 'backbone_residual', got {ssl_target_mode!r}"
+            )
+        self.ssl_target_mode = str(ssl_target_mode)
+        self.backbone_etas = backbone_etas
+        self.catalog_start_time = catalog_start_time
+        self.catalog_start_days: float | None = (
+            _dt_to_days(catalog_start_time) if catalog_start_time is not None else None
+        )
+
         sorted_events = sorted(events, key=lambda ev: ev.time)
+        if catalog_start_time is not None:
+            sorted_events = [e for e in sorted_events if e.time >= catalog_start_time]
+        self._backbone_events: list[EarthquakeEvent] = list(sorted_events)
         filtered = [
             e for e in sorted_events
             if (min_lat <= e.latitude <= max_lat
@@ -466,6 +483,7 @@ class MultiScaleCatalogDataset(Dataset):
         self.zone_idx, self.bg_resp = self._precompute_causal_hkj06_innovations()
 
         self._disjoint_block_cache: dict[tuple[str, int, int], np.ndarray] = {}
+        self._backbone_block_exp_cache: dict[tuple[str, int], tuple[np.ndarray, np.ndarray]] = {}
         if self.enable_spatial_field_jepa or self.enable_sequence_jepa or self.ssl_block_geometry == "disjoint_block_stack":
             self._init_multiscale_context_stream(sorted_events)
         if self.ssl_block_geometry == "disjoint_block_stack":
@@ -485,6 +503,40 @@ class MultiScaleCatalogDataset(Dataset):
                 self._ctx_zone_idx = (iz_la * self.REGIME_N_LON + iz_lo).astype(np.int32)
             else:
                 self._ctx_zone_idx = np.zeros(0, dtype=np.int32)
+            cz_la = np.clip(
+                ((self._cell_cy - self.min_lat) / lat_span * self.REGIME_N_LAT).astype(np.int32),
+                0,
+                self.REGIME_N_LAT - 1,
+            )
+            cz_lo = np.clip(
+                ((self._cell_cx - self.min_lon) / lon_span * self.REGIME_N_LON).astype(np.int32),
+                0,
+                self.REGIME_N_LON - 1,
+            )
+            self._cell_zone_idx = (cz_la * self.REGIME_N_LON + cz_lo).astype(np.int32)
+            dx_cc = (self._cell_cx[None, :] - self._cell_cx[:, None]) * (111.32 * self._cos_mid)
+            dy_cc = (self._cell_cy[None, :] - self._cell_cy[:, None]) * 110.57
+            r2_cc = dx_cc * dx_cc + dy_cc * dy_cc
+            w_cc = np.where((r2_cc <= 28.0 ** 2) & (r2_cc >= 0.16), np.exp(-0.5 * r2_cc / (14.0 ** 2)), 0.0)
+            self._q_w_cc = w_cc.astype(np.float64)
+            self._q_wxx_cc = (w_cc * dx_cc * dx_cc).astype(np.float64)
+            self._q_wyy_cc = (w_cc * dy_cc * dy_cc).astype(np.float64)
+            self._q_wxy_cc = (w_cc * dx_cc * dy_cc).astype(np.float64)
+            if self.backbone_etas is not None and getattr(self.backbone_etas, "mu_s", None) is not None:
+                pm_b = np.asarray(self.backbone_etas.magnitude_bin_probs(), dtype=np.float64)
+                self._backbone_bg_tgt_cell_day = (
+                    float(self.backbone_etas.mu_s)
+                    * np.asarray(self.backbone_etas.mu0, dtype=np.float64)
+                    * float(pm_b.sum())
+                )
+                beta_b = float(self.backbone_etas.b) * LN10
+                span_b = max(float(self.backbone_etas.m_max) - self.context_mag_min, 0.2)
+                self._backbone_exp_dm = float(
+                    (1.0 / max(beta_b, 1e-6)) - span_b / max(math.expm1(beta_b * span_b), 1e-12)
+                )
+            else:
+                self._backbone_bg_tgt_cell_day = np.zeros(self.n_cells, dtype=np.float64)
+                self._backbone_exp_dm = 0.434
 
     def _precompute_causal_hkj06_innovations(self) -> tuple[np.ndarray, np.ndarray]:
         n = self.n_total
@@ -1197,21 +1249,238 @@ class MultiScaleCatalogDataset(Dataset):
             my = (m_conf * np.tanh((yl - ye) / 10.0)).astype(np.float32)
         return q1, q2, mx, my
 
+    def _expected_field_quadrupole(self, exp_tot_c: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Compute local 28 km quadrupole induced by isotropic backbone cell expectations ``exp_tot_c``."""
+        ws = self._q_w_cc @ exp_tot_c
+        cxx = self._q_wxx_cc @ exp_tot_c
+        cyy = self._q_wyy_cc @ exp_tot_c
+        cxy = self._q_wxy_cc @ exp_tot_c
+        tr = cxx + cyy + 6.0
+        conf = np.where(ws >= 2.0, ws / (ws + 6.0), 0.0)
+        q1_e = (conf * (cxx - cyy) / tr).astype(np.float32)
+        q2_e = (conf * (2.0 * cxy) / tr).astype(np.float32)
+        return q1_e, q2_e
+
+    def _ensure_backbone_block_expectations(self, indices: list[int] | None = None) -> None:
+        """Batch-precompute causal backbone cell expectations for all unique disjoint block intervals."""
+        if self.ssl_target_mode != "backbone_residual" or self.backbone_etas is None:
+            return
+        idxs = list(range(len(self))) if indices is None else [int(i) for i in indices]
+        if not idxs:
+            return
+        specs = (
+            ("macro", self.DISJOINT_MACRO_DAYS, self.DISJOINT_MACRO_K),
+            ("meso", self.DISJOINT_MESO_DAYS, self.DISJOINT_MESO_K),
+            ("fast", self.DISJOINT_FAST_DAYS, self.DISJOINT_FAST_K),
+        )
+        for scale, dur, k_blk in specs:
+            missing: dict[int, float] = {}
+            for idx in idxs:
+                t0 = float(self.issue_days[idx])
+                for k in range(k_blk):
+                    t_lo = t0 - (k_blk - k) * dur
+                    if self.catalog_start_days is not None and t_lo < self.catalog_start_days - 1e-9:
+                        continue
+                    k_lo = int(round(t_lo * 1e6))
+                    if (scale, k_lo) not in self._backbone_block_exp_cache and k_lo not in missing:
+                        missing[k_lo] = t_lo
+                val_t = True if self.train_end_days is None else ((t0 + dur) <= self.train_end_days + 1e-9)
+                if val_t and (self.catalog_start_days is None or t0 >= self.catalog_start_days - 1e-9):
+                    k_t0 = int(round(t0 * 1e6))
+                    if (scale, k_t0) not in self._backbone_block_exp_cache and k_t0 not in missing:
+                        missing[k_t0] = t0
+            if not missing:
+                continue
+            keys_sorted = sorted(missing.keys())
+            t_arr = np.array([missing[k_i] for k_i in keys_sorted], dtype=np.float64)
+            exp_tgt, exp_sub = self.backbone_etas.predict_block_expectations_fast(
+                self._backbone_events,
+                block_start_days=t_arr,
+                block_dur_days=float(dur),
+                t_ref=EPOCH_REF,
+            )
+            for row_m, k_i in enumerate(keys_sorted):
+                self._backbone_block_exp_cache[(scale, k_i)] = (
+                    np.asarray(exp_tgt[row_m], dtype=np.float64),
+                    np.asarray(exp_sub[row_m], dtype=np.float64),
+                )
+
+    def _get_backbone_block_expectation(self, scale: str, t_lo: float, dur: float) -> tuple[np.ndarray, np.ndarray]:
+        k_lo = int(round(t_lo * 1e6))
+        hit = self._backbone_block_exp_cache.get((scale, k_lo))
+        if hit is not None:
+            return hit
+        assert self.backbone_etas is not None
+        exp_tgt, exp_sub = self.backbone_etas.predict_block_expectations_fast(
+            self._backbone_events,
+            block_start_days=np.array([t_lo], dtype=np.float64),
+            block_dur_days=float(dur),
+            t_ref=EPOCH_REF,
+        )
+        pair = (np.asarray(exp_tgt[0], dtype=np.float64), np.asarray(exp_sub[0], dtype=np.float64))
+        self._backbone_block_exp_cache[(scale, k_lo)] = pair
+        return pair
+
     def _extract_disjoint_block(self, scale: str, t_lo: float, t_hi: float) -> np.ndarray:
         """Extract single-block features strictly from events inside ``[t_lo, t_hi)`` (0.0% external overlap)."""
+        nc = self.n_cells
+        n_zones = self.REGIME_N_LAT * self.REGIME_N_LON
+        if self.catalog_start_days is not None and t_lo < self.catalog_start_days - 1e-9:
+            if scale == "macro":
+                return np.zeros((n_zones, self.DISJOINT_MACRO_DIM), dtype=np.float32)
+            if scale == "meso":
+                return np.zeros((nc, self.DISJOINT_MESO_DIM), dtype=np.float32)
+            if scale == "fast":
+                return np.zeros((nc, self.DISJOINT_FAST_DIM), dtype=np.float32)
+            raise ValueError(f"Unknown disjoint block scale {scale!r}")
+
         key = (scale, int(round(t_lo * 1e6)), int(round(t_hi * 1e6)))
         cached = self._disjoint_block_cache.get(key)
         if cached is not None:
             return cached
 
         dur = max(float(t_hi - t_lo), 1.0)
-        nc = self.n_cells
         inv_nc = 1.0 / float(nc)
-        n_zones = self.REGIME_N_LAT * self.REGIME_N_LON
         inv_nz = 1.0 / float(n_zones)
 
         i_lo = int(np.searchsorted(self.ctx_t, t_lo, side="left")) if self.ctx_t.size > 0 else 0
         i_hi = int(np.searchsorted(self.ctx_t, t_hi, side="left")) if self.ctx_t.size > 0 else 0
+
+        if self.ssl_target_mode == "backbone_residual" and self.backbone_etas is not None:
+            exp_tgt_c, exp_sub_c = self._get_backbone_block_expectation(scale, t_lo, dur)
+            has_sub = self.context_mag_min < self.mag_min - 1e-6
+            exp_tot_c = exp_tgt_c + (exp_sub_c if has_sub else 0.0)
+            exp_bg_c = np.minimum(self._backbone_bg_tgt_cell_day * dur, exp_tgt_c)
+
+            if scale == "macro":
+                out = np.zeros((n_zones, self.DISJOINT_MACRO_DIM), dtype=np.float32)
+                exp_tgt_z = np.bincount(self._cell_zone_idx, weights=exp_tgt_c, minlength=n_zones)
+                exp_sub_z = np.bincount(self._cell_zone_idx, weights=exp_sub_c, minlength=n_zones)
+                exp_bg_z = np.bincount(self._cell_zone_idx, weights=exp_bg_c, minlength=n_zones)
+                exp_tr_z = np.maximum(exp_tgt_z - exp_bg_z, 0.0)
+                obs_tgt_z = np.zeros(n_zones, dtype=np.float64)
+                obs_tr_z = np.zeros(n_zones, dtype=np.float64)
+                obs_sub_z = np.zeros(n_zones, dtype=np.float64)
+                if i_hi > i_lo:
+                    t_sl = self.ctx_t[i_lo:i_hi]
+                    la_sl = self.ctx_lat[i_lo:i_hi].astype(np.float64)
+                    lo_sl = self.ctx_lon[i_lo:i_hi].astype(np.float64)
+                    mg_sl = self.ctx_mag[i_lo:i_hi].astype(np.float64)
+                    sub_sl = self.ctx_is_sub[i_lo:i_hi]
+                    z_sl = self._ctx_zone_idx[i_lo:i_hi]
+                    m28_mk = ~sub_sl
+                    if np.any(m28_mk):
+                        phi_m28 = self._within_block_m28_bg_resp(
+                            t_sl[m28_mk], la_sl[m28_mk], lo_sl[m28_mk], mg_sl[m28_mk]
+                        )
+                        z_m28 = z_sl[m28_mk]
+                        obs_tgt_z = np.bincount(z_m28, minlength=n_zones).astype(np.float64)
+                        obs_tr_z = np.bincount(z_m28, weights=1.0 - phi_m28, minlength=n_zones)
+                    if np.any(sub_sl):
+                        obs_sub_z = np.bincount(z_sl[sub_sl], minlength=n_zones).astype(np.float64)
+                out[:, 0] = np.log((obs_tgt_z + 0.25) / (exp_tgt_z + 0.25)).astype(np.float32)
+                sh_obs = (obs_tgt_z + 0.25) / (obs_tgt_z.sum() + 0.25 * n_zones)
+                sh_exp = (exp_tgt_z + 0.25) / (exp_tgt_z.sum() + 0.25 * n_zones)
+                out[:, 1] = (sh_obs - sh_exp).astype(np.float32)
+                out[:, 2] = np.log((obs_tr_z + 0.25) / (exp_tr_z + 0.25)).astype(np.float32)
+                if has_sub:
+                    out[:, 3] = np.log((obs_sub_z + 0.50) / (exp_sub_z + 0.50)).astype(np.float32)
+                else:
+                    out[:, 3] = (2.0 * (np.sqrt(obs_tgt_z + 0.375) - np.sqrt(exp_tgt_z + 0.375))).astype(np.float32)
+                self._disjoint_block_cache[key] = out
+                return out
+
+            if scale == "meso":
+                out = np.zeros((nc, self.DISJOINT_MESO_DIM), dtype=np.float32)
+                c_m28 = np.zeros(nc, dtype=np.float64)
+                c_sub = np.zeros(nc, dtype=np.float64)
+                c_bg = np.zeros(nc, dtype=np.float64)
+                cnt_all = np.zeros(nc, dtype=np.float64)
+                sum_dm = np.zeros(nc, dtype=np.float64)
+                q1 = np.zeros(nc, dtype=np.float32)
+                q2 = np.zeros(nc, dtype=np.float32)
+                if i_hi > i_lo:
+                    t_sl = self.ctx_t[i_lo:i_hi]
+                    la_sl = self.ctx_lat[i_lo:i_hi].astype(np.float64)
+                    lo_sl = self.ctx_lon[i_lo:i_hi].astype(np.float64)
+                    mg_sl = self.ctx_mag[i_lo:i_hi].astype(np.float64)
+                    sub_sl = self.ctx_is_sub[i_lo:i_hi]
+                    c_sl = self.ctx_cell[i_lo:i_hi]
+                    m28_mk = ~sub_sl
+                    if np.any(m28_mk):
+                        c_m28 = np.bincount(c_sl[m28_mk], minlength=nc).astype(np.float64)
+                        phi_m28 = self._within_block_m28_bg_resp(
+                            t_sl[m28_mk], la_sl[m28_mk], lo_sl[m28_mk], mg_sl[m28_mk]
+                        )
+                        c_bg = np.bincount(c_sl[m28_mk], weights=phi_m28, minlength=nc).astype(np.float64)
+                    if np.any(sub_sl):
+                        c_sub = np.bincount(c_sl[sub_sl], minlength=nc).astype(np.float64)
+                    dm_all = mg_sl - self.context_mag_min
+                    cnt_all = np.bincount(c_sl, minlength=nc).astype(np.float64)
+                    sum_dm = np.bincount(c_sl, weights=dm_all, minlength=nc).astype(np.float64)
+                    q1, q2, _, _ = self._cell_quadrupole_and_dipole_in_block(
+                        t_sl, la_sl, lo_sl, t_lo, t_hi, compute_dipole=False
+                    )
+                c_tot = c_m28 + (c_sub if has_sub else 0.0)
+                r_obs_24 = self._K24 @ c_tot
+                r_exp_24 = self._K24 @ exp_tot_c
+                out[:, 0] = np.log((r_obs_24 + 0.15) / (r_exp_24 + 0.15)).astype(np.float32)
+                sh_diff = (c_tot + 0.10) / (c_tot.sum() + 0.10 * nc) - (exp_tot_c + 0.10) / (exp_tot_c.sum() + 0.10 * nc)
+                out[:, 1] = (self._K24 @ sh_diff).astype(np.float32)
+                out[:, 2] = np.log(((self._K24 @ c_bg) + 0.10) / ((self._K24 @ exp_bg_c) + 0.10)).astype(np.float32)
+                out[:, 3] = np.log(((self._K14 @ c_m28) + 0.08) / ((self._K14 @ exp_tgt_c) + 0.08)).astype(np.float32)
+                if has_sub:
+                    out[:, 4] = np.log(((self._K14 @ c_sub) + 0.15) / ((self._K14 @ exp_sub_c) + 0.15)).astype(np.float32)
+                out[:, 5] = np.tanh(self._K24 @ ((sum_dm - cnt_all * self._backbone_exp_dm) / (cnt_all + 4.0))).astype(
+                    np.float32
+                )
+                q1_e, q2_e = self._expected_field_quadrupole(exp_tot_c)
+                out[:, 6] = q1 - q1_e
+                out[:, 7] = q2 - q2_e
+                self._disjoint_block_cache[key] = out
+                return out
+
+            if scale == "fast":
+                out = np.zeros((nc, self.DISJOINT_FAST_DIM), dtype=np.float32)
+                c_m28 = np.zeros(nc, dtype=np.float64)
+                c_sub = np.zeros(nc, dtype=np.float64)
+                q1 = np.zeros(nc, dtype=np.float32)
+                q2 = np.zeros(nc, dtype=np.float32)
+                mx = np.zeros(nc, dtype=np.float32)
+                my = np.zeros(nc, dtype=np.float32)
+                if i_hi > i_lo:
+                    t_sl = self.ctx_t[i_lo:i_hi]
+                    la_sl = self.ctx_lat[i_lo:i_hi].astype(np.float64)
+                    lo_sl = self.ctx_lon[i_lo:i_hi].astype(np.float64)
+                    sub_sl = self.ctx_is_sub[i_lo:i_hi]
+                    c_sl = self.ctx_cell[i_lo:i_hi]
+                    m28_mk = ~sub_sl
+                    if np.any(m28_mk):
+                        c_m28 = np.bincount(c_sl[m28_mk], minlength=nc).astype(np.float64)
+                    if np.any(sub_sl):
+                        c_sub = np.bincount(c_sl[sub_sl], minlength=nc).astype(np.float64)
+                    q1, q2, mx_o, my_o = self._cell_quadrupole_and_dipole_in_block(
+                        t_sl, la_sl, lo_sl, t_lo, t_hi, compute_dipole=True
+                    )
+                    if mx_o is not None and my_o is not None:
+                        mx, my = mx_o, my_o
+                c_tot = c_m28 + (c_sub if has_sub else 0.0)
+                r_obs_14 = self._K14 @ c_tot
+                r_exp_14 = self._K14 @ exp_tot_c
+                out[:, 0] = np.log((r_obs_14 + 0.08) / (r_exp_14 + 0.08)).astype(np.float32)
+                if has_sub:
+                    out[:, 1] = np.log(((self._K14 @ c_sub) + 0.10) / ((self._K14 @ exp_sub_c) + 0.10)).astype(np.float32)
+                else:
+                    out[:, 1] = (2.0 * (np.sqrt(r_obs_14 + 0.375) - np.sqrt(r_exp_14 + 0.375))).astype(np.float32)
+                q1_e, q2_e = self._expected_field_quadrupole(exp_tot_c)
+                out[:, 2] = q1 - q1_e
+                out[:, 3] = q2 - q2_e
+                out[:, 4] = mx
+                out[:, 5] = my
+                self._disjoint_block_cache[key] = out
+                return out
+
+            raise ValueError(f"Unknown disjoint block scale {scale!r}")
 
         if scale == "macro":
             out = np.zeros((n_zones, self.DISJOINT_MACRO_DIM), dtype=np.float32)
@@ -1332,6 +1601,28 @@ class MultiScaleCatalogDataset(Dataset):
         d_mes, k_mes = self.DISJOINT_MESO_DAYS, self.DISJOINT_MESO_K
         d_fas, k_fas = self.DISJOINT_FAST_DAYS, self.DISJOINT_FAST_K
 
+        mac_obs = np.array(
+            [
+                1.0 if (self.catalog_start_days is None or (t0 - (k_mac - k) * d_mac) >= self.catalog_start_days - 1e-9) else 0.0
+                for k in range(k_mac)
+            ],
+            dtype=np.float32,
+        )
+        mes_obs = np.array(
+            [
+                1.0 if (self.catalog_start_days is None or (t0 - (k_mes - k) * d_mes) >= self.catalog_start_days - 1e-9) else 0.0
+                for k in range(k_mes)
+            ],
+            dtype=np.float32,
+        )
+        fas_obs = np.array(
+            [
+                1.0 if (self.catalog_start_days is None or (t0 - (k_fas - k) * d_fas) >= self.catalog_start_days - 1e-9) else 0.0
+                for k in range(k_fas)
+            ],
+            dtype=np.float32,
+        )
+
         mac_past = np.stack(
             [self._extract_disjoint_block("macro", t0 - (k_mac - k) * d_mac, t0 - (k_mac - 1 - k) * d_mac) for k in range(k_mac)],
             axis=0,
@@ -1345,9 +1636,18 @@ class MultiScaleCatalogDataset(Dataset):
             axis=0,
         )
 
-        val_mac = True if self.train_end_days is None else ((t0 + d_mac) <= self.train_end_days + 1e-9)
-        val_mes = True if self.train_end_days is None else ((t0 + d_mes) <= self.train_end_days + 1e-9)
-        val_fas = True if self.train_end_days is None else ((t0 + d_fas) <= self.train_end_days + 1e-9)
+        val_mac = (
+            (True if self.train_end_days is None else ((t0 + d_mac) <= self.train_end_days + 1e-9))
+            and (self.catalog_start_days is None or t0 >= self.catalog_start_days - 1e-9)
+        )
+        val_mes = (
+            (True if self.train_end_days is None else ((t0 + d_mes) <= self.train_end_days + 1e-9))
+            and (self.catalog_start_days is None or t0 >= self.catalog_start_days - 1e-9)
+        )
+        val_fas = (
+            (True if self.train_end_days is None else ((t0 + d_fas) <= self.train_end_days + 1e-9))
+            and (self.catalog_start_days is None or t0 >= self.catalog_start_days - 1e-9)
+        )
 
         mac_tgt = (
             self._extract_disjoint_block("macro", t0, t0 + d_mac)
@@ -1366,12 +1666,15 @@ class MultiScaleCatalogDataset(Dataset):
         )
         return {
             "disjoint_macro_past": torch.from_numpy(mac_past),
+            "disjoint_macro_obs_mask": torch.from_numpy(mac_obs),
             "disjoint_macro_target": torch.from_numpy(mac_tgt),
             "ssl_valid_macro": torch.tensor(1.0 if val_mac else 0.0, dtype=torch.float32),
             "disjoint_meso_past": torch.from_numpy(mes_past),
+            "disjoint_meso_obs_mask": torch.from_numpy(mes_obs),
             "disjoint_meso_target": torch.from_numpy(mes_tgt),
             "ssl_valid_meso": torch.tensor(1.0 if val_mes else 0.0, dtype=torch.float32),
             "disjoint_fast_past": torch.from_numpy(fas_past),
+            "disjoint_fast_obs_mask": torch.from_numpy(fas_obs),
             "disjoint_fast_target": torch.from_numpy(fas_tgt),
             "ssl_valid_fast": torch.tensor(1.0 if val_fas else 0.0, dtype=torch.float32),
             "issue_days": torch.tensor(t0, dtype=torch.float64),
@@ -1380,9 +1683,10 @@ class MultiScaleCatalogDataset(Dataset):
     def build_disjoint_ssl_tensors(self, indices: list[int] | None = None) -> dict[str, torch.Tensor]:
         """Pre-stack horizon-independent disjoint-block tensors once across ``indices`` for fast GPU reuse."""
         idxs = list(range(len(self))) if indices is None else [int(i) for i in indices]
-        rows = [self.get_disjoint_window_item(i) for i in idxs]
-        if not rows:
+        if not idxs:
             return {}
+        self._ensure_backbone_block_expectations(idxs)
+        rows = [self.get_disjoint_window_item(i) for i in idxs]
         return {k: torch.stack([r[k] for r in rows], dim=0) for k in rows[0]}
 
 
@@ -3718,13 +4022,31 @@ class _CausalBlockAggregator1D(nn.Module):
             nn.LayerNorm(self.dim, elementwise_affine=False),
         )
 
-    def forward(self, h_seq: torch.Tensor) -> torch.Tensor:
+    def forward(self, h_seq: torch.Tensor, block_obs_mask: torch.Tensor | None = None) -> torch.Tensor:
         # h_seq: (N, K, D), ordered oldest (0) -> most recent (K-1) strictly < t0
-        hp = h_seq + self.pos_emb[:, : h_seq.shape[1], :]
-        w = torch.softmax(self.attn(hp), dim=1)  # (N, K, 1)
+        if block_obs_mask is None:
+            hp = h_seq + self.pos_emb[:, : h_seq.shape[1], :]
+            w = torch.softmax(self.attn(hp), dim=1)  # (N, K, 1)
+            pooled = (w * hp).sum(dim=1)
+            recent = hp[:, -1, :]
+            return self.fuse(torch.cat([recent, pooled], dim=-1))
+
+        mk = (block_obs_mask > 0.5).to(h_seq.dtype)  # (N, K)
+        if bool((mk > 0.5).all()):
+            hp = h_seq + self.pos_emb[:, : h_seq.shape[1], :]
+            w = torch.softmax(self.attn(hp), dim=1)
+            pooled = (w * hp).sum(dim=1)
+            recent = hp[:, -1, :]
+            return self.fuse(torch.cat([recent, pooled], dim=-1))
+
+        has_any = mk.sum(dim=1, keepdim=True) > 0.5  # (N, 1)
+        hp = (h_seq + self.pos_emb[:, : h_seq.shape[1], :]) * mk[:, :, None]
+        logits = self.attn(hp).masked_fill(mk[:, :, None] <= 0.5, -1e9)
+        w = torch.where(has_any[:, :, None], torch.softmax(logits, dim=1), torch.zeros_like(logits))
         pooled = (w * hp).sum(dim=1)
         recent = hp[:, -1, :]
-        return self.fuse(torch.cat([recent, pooled], dim=-1))
+        out = self.fuse(torch.cat([recent, pooled], dim=-1))
+        return torch.where(has_any, out, torch.zeros_like(out))
 
 
 class B1NestedAnisotropicHead(nn.Module):
@@ -3749,6 +4071,7 @@ class B1NestedAnisotropicHead(nn.Module):
         d_cell: int = 6,
         d_fast: int = 6,
         max_aniso_parents: int = 96,
+        active_scales: tuple[str, ...] = ("macro", "meso", "fast"),
     ):
         super().__init__()
         self.cfg = cfg
@@ -3756,6 +4079,7 @@ class B1NestedAnisotropicHead(nn.Module):
         self.d_cell = int(d_cell)
         self.d_fast = int(d_fast)
         self.max_aniso_parents = int(max_aniso_parents)
+        self.active_scales = tuple(active_scales)
         n_cells = cfg.n_grid_lat * cfg.n_grid_lon
         self.n_cells = n_cells
 
@@ -3872,10 +4196,18 @@ class B1NestedAnisotropicHead(nn.Module):
         m0_tgt = float(decomp["m0_tgt"])
         m_max = float(decomp["m_max"])
         edges_clamped = np.clip(np.asarray(mag_edges, dtype=np.float64), m0_tgt, m_max)
+        n_win = int(np.asarray(decomp["lambda_bg_cells_64"]).shape[0])
+        n_mag = int(len(edges_clamped) - 1)
+        w_det = (
+            np.asarray(decomp["win_bin_detect_64"], dtype=np.float64)
+            if "win_bin_detect_64" in decomp
+            else np.ones((n_win, n_mag), dtype=np.float64)
+        )
         return {
             "lambda_bg_cells_64": torch.from_numpy(np.asarray(decomp["lambda_bg_cells_64"], dtype=np.float64)).to(device),
             "lambda_rem_cells_64": torch.from_numpy(np.asarray(decomp["lambda_rem_cells_64"], dtype=np.float64)).to(device),
             "pm_rel_64": torch.from_numpy(np.asarray(decomp["pm_rel_64"], dtype=np.float64)).to(device),
+            "win_bin_detect_64": torch.from_numpy(w_det).to(device),
             "w1_m28_64": torch.from_numpy(np.asarray(decomp["w1_m28_64"], dtype=np.float64)).to(device),
             "wc_m28_64": torch.from_numpy(np.asarray(decomp["wc_m28_64"], dtype=np.float64)).to(device),
             "parent_mask": torch.from_numpy(np.asarray(decomp["parent_mask"], dtype=bool)).to(device),
@@ -3911,9 +4243,21 @@ class B1NestedAnisotropicHead(nn.Module):
         zm = z_macro.to(torch.float64) - self.z_macro_center
         zc = z_cell.to(torch.float64) - self.z_cell_center
         zf = z_fast.to(torch.float64) - self.z_fast_center
+        if "macro" not in self.active_scales:
+            zm = torch.zeros_like(zm)
+        if "meso" not in self.active_scales:
+            zc = torch.zeros_like(zc)
+        if "fast" not in self.active_scales:
+            zf = torch.zeros_like(zf)
         if clamp_mode in ("only_slow", "only_macro"):
             zc = torch.zeros_like(zc)
             zf = torch.zeros_like(zf)
+        elif clamp_mode in ("only_meso", "only_cell"):
+            zm = torch.zeros_like(zm)
+            zf = torch.zeros_like(zf)
+        elif clamp_mode in ("only_fast", "only_seq"):
+            zm = torch.zeros_like(zm)
+            zc = torch.zeros_like(zc)
         elif clamp_mode in ("slow_plus_cell", "macro_plus_meso", "clamp_seq", "clamp_fast"):
             zf = torch.zeros_like(zf)
         elif clamp_mode in ("clamp_slow", "clamp_macro"):
@@ -3931,9 +4275,15 @@ class B1NestedAnisotropicHead(nn.Module):
         window_indices: torch.Tensor,
         constant_latent: bool = False,
         clamp_mode: str = "none",
+        gamma_damping: float = 1.0,
     ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
         """Evaluate ``(B, n_cells, n_mag)`` grid rates in exact ``torch.float64``."""
-        zm, zc, zf = self._apply_clamping(z_macro, z_cell, z_fast_field, constant_latent, clamp_mode)
+        g_damp = float(gamma_damping)
+        if constant_latent or g_damp == 0.0:
+            zm, zc, zf = self._apply_clamping(z_macro, z_cell, z_fast_field, True, "all_zero")
+            g_damp = 0.0
+        else:
+            zm, zc, zf = self._apply_clamping(z_macro, z_cell, z_fast_field, False, clamp_mode)
         B = zm.shape[0]
         z_cf = torch.cat([zc, zf], dim=-1)  # (B, n_cells, d_cell + d_fast)
 
@@ -3941,12 +4291,12 @@ class B1NestedAnisotropicHead(nn.Module):
         uz_raw = 0.50 * torch.tanh(self.bg_zone_lin(zm))   # (B, 16)
         u_bg_zone = (uz_raw - uz_raw.mean(dim=-1, keepdim=True)) @ self.zone_basis_64.T  # (B, n_cells)
         u_bg_cell = 0.70 * torch.tanh(self.bg_cell_lin(z_cf).squeeze(-1))                # (B, n_cells)
-        u_bg = u_bg_reg + u_bg_zone + u_bg_cell
+        u_bg = g_damp * (u_bg_reg + u_bg_zone + u_bg_cell)
         bg_mult = torch.exp(u_bg)
 
         d_b_reg = 0.08 * torch.tanh(self.bval_reg_lin(zm))                               # (B, 1)
         d_b_cell_loc = 0.12 * torch.tanh(self.bval_cell_lin(z_cf).squeeze(-1))           # (B, n_cells)
-        d_b_tot = d_b_reg + d_b_cell_loc
+        d_b_tot = g_damp * (d_b_reg + d_b_cell_loc)
 
         b_B1 = float(dev_decomp["b_B1"])
         m0_tgt = float(dev_decomp["m0_tgt"])
@@ -3956,11 +4306,16 @@ class B1NestedAnisotropicHead(nn.Module):
         b_hi_clamp = max(2.40, b_B1)
         b_wc = (b_B1 + d_b_tot).clamp(b_lo_clamp, b_hi_clamp)     # (B, n_cells)
         sf = torch.pow(10.0, -b_wc[:, :, None] * (e_64 - m0_tgt))
-        denom_m = (1.0 - math.pow(10.0, 0.0) + 0.0)  # placeholder avoided; exact float64 below
-        del denom_m
         denom_64 = (1.0 - torch.pow(10.0, -b_wc[:, :, None] * (m_max - m0_tgt))).clamp_min(1e-12)
         pm_wc_64 = (sf[..., :-1] - sf[..., 1:]) / denom_64        # (B, n_cells, n_mag)
         pm_rel_b1 = dev_decomp["pm_rel_64"][None, None, :]        # (1, 1, n_mag)
+        w_det_b = (
+            dev_decomp["win_bin_detect_64"][window_indices][:, None, :]
+            if "win_bin_detect_64" in dev_decomp
+            else torch.ones_like(pm_rel_b1)
+        )
+        pm_rel_win = pm_rel_b1 * w_det_b
+        pm_wc_win = pm_wc_64 * w_det_b
 
         lam_bg_c = dev_decomp["lambda_bg_cells_64"][window_indices]   # (B, n_cells)
         lam_rem_c = dev_decomp["lambda_rem_cells_64"][window_indices] # (B, n_cells)
@@ -3976,7 +4331,7 @@ class B1NestedAnisotropicHead(nn.Module):
 
         b_arange = torch.arange(B, device=zm.device)[:, None].expand(B, p_act)
         z_par = z_cf[b_arange, pcells_b]  # (B, p_act, d_cf)
-        d_k_par = (
+        d_k_par = g_damp * (
             0.35 * torch.tanh(self.prod_reg_lin(zm))
             + 0.65 * torch.tanh(self.prod_seq_lin(z_par).squeeze(-1))
         ) * pmk_64
@@ -3986,8 +4341,8 @@ class B1NestedAnisotropicHead(nn.Module):
 
         p_aniso = min(p_act, self.max_aniso_parents)
         aniso_raw = self.aniso_seq_lin(z_par[:, :p_aniso]) * pmk_64[:, :p_aniso, None]
-        q12 = 1.45 * torch.tanh(aniso_raw[..., :2])  # (B, p_aniso, 2)
-        mxy = 0.55 * torch.tanh(aniso_raw[..., 2:4])  # (B, p_aniso, 2)
+        q12 = (g_damp * 1.45) * torch.tanh(aniso_raw[..., :2])  # (B, p_aniso, 2)
+        mxy = (g_damp * 0.55) * torch.tanh(aniso_raw[..., 2:4])  # (B, p_aniso, 2)
 
         uids_a = uids_b[:, :p_aniso]
         f1_iso_a = dev_decomp["unique_f1_iso_64"][uids_a]  # (B, p_aniso, n_cells)
@@ -4050,9 +4405,9 @@ class B1NestedAnisotropicHead(nn.Module):
             )
 
         rates_64 = (
-            (lam_bg_c * bg_mult)[:, :, None] * pm_rel_b1
-            + lam_rem_c[:, :, None] * pm_rel_b1
-            + trig_cells_64[:, :, None] * pm_wc_64
+            (lam_bg_c * bg_mult)[:, :, None] * pm_rel_win
+            + lam_rem_c[:, :, None] * pm_rel_win
+            + trig_cells_64[:, :, None] * pm_wc_win
         )
         aux = {
             "u_bg": u_bg,
@@ -4125,6 +4480,324 @@ class B1NestedAnisotropicHead(nn.Module):
         }
 
 
+def select_1se_oof_damping_gamma(
+    oof_window_ll_by_gamma: dict[float, np.ndarray],
+    gamma_grid: tuple[float, ...] = (0.0, 0.25, 0.50, 0.75, 1.0),
+    se_threshold: float = 1.0,
+    block_size: int = 4,
+) -> dict[str, Any]:
+    """Select scalar OOF damping ``gamma_star`` under the Stage 4 Track A ``> 1.0 SE`` gate (§4).
+
+    Damping opens (``gamma_star > 0``) **if and only if** the best ``gamma > 0`` beats ``gamma = 0``
+    by strictly more than ``se_threshold`` (default ``1.0``) 4-window block standard errors of the
+    summed out-of-fold log-likelihood difference; otherwise ``gamma_star = 0.0`` and the model
+    collapses identically to the ETAS backbone.
+    """
+    ll_zero = np.asarray(oof_window_ll_by_gamma[0.0], dtype=np.float64).ravel()
+    m_oof = int(ll_zero.size)
+    pos_gammas = [float(g) for g in gamma_grid if float(g) > 0.0 and float(g) in oof_window_ll_by_gamma]
+    if m_oof < 2 or not pos_gammas:
+        return {
+            "gamma_star": 0.0,
+            "gamma_best_positive": 0.0,
+            "opened": False,
+            "m_oof_windows": m_oof,
+            "delta_ll_total": 0.0,
+            "se_block4_total": 0.0,
+            "t_stat": 0.0,
+            "oof_ll_totals": {str(float(g)): float(np.sum(oof_window_ll_by_gamma.get(float(g), 0.0))) for g in gamma_grid},
+        }
+
+    totals = {g: float(np.sum(oof_window_ll_by_gamma[g])) for g in [0.0, *pos_gammas]}
+    gamma_best = max(pos_gammas, key=lambda g: totals[g])
+    delta_w = np.asarray(oof_window_ll_by_gamma[gamma_best], dtype=np.float64).ravel() - ll_zero
+    total_delta = float(np.sum(delta_w))
+    b_sz = max(1, int(block_size))
+    b_sums = np.array([float(np.sum(delta_w[s : s + b_sz])) for s in range(0, m_oof, b_sz)], dtype=np.float64)
+    b_lens = np.array([float(min(b_sz, m_oof - s)) for s in range(0, m_oof, b_sz)], dtype=np.float64)
+    k_blk = int(b_sums.size)
+    if k_blk >= 2:
+        mu_per_win = total_delta / float(m_oof)
+        resid_b = b_sums - mu_per_win * b_lens
+        var_tot = (float(k_blk) / float(k_blk - 1)) * float(np.sum(resid_b * resid_b))
+        se_tot = math.sqrt(max(var_tot, 0.0))
+    else:
+        se_tot = float("inf")
+
+    opened = bool(total_delta > 0.0 and math.isfinite(se_tot) and (total_delta > float(se_threshold) * max(se_tot, 1e-12)))
+    t_stat = (total_delta / se_tot) if (math.isfinite(se_tot) and se_tot > 1e-15) else 0.0
+    return {
+        "gamma_star": float(gamma_best if opened else 0.0),
+        "gamma_best_positive": float(gamma_best),
+        "opened": opened,
+        "m_oof_windows": m_oof,
+        "n_blocks": k_blk,
+        "delta_ll_total": total_delta,
+        "delta_ll_per_window": total_delta / float(m_oof),
+        "se_block4_total": float(se_tot) if math.isfinite(se_tot) else None,
+        "t_stat": float(t_stat),
+        "se_threshold": float(se_threshold),
+        "oof_ll_totals": {f"{g:.2f}": float(totals[g]) for g in [0.0, *pos_gammas]},
+    }
+
+
+class AnchoredProximalShrinkage:
+    """Unified Stage 4 Track A end-to-end fine-tuner with proximal encoder anchor & ``> 1.0 SE`` OOF damping (§4).
+
+    Applies identical regularisation to every fine-tuned arm (``a_jepa_arm_i``, ``a0_sim_ft``,
+    ``a0_real_ft``, ``a_jepa_single``, ``a_jepa_multi``, and attribution arms):
+      - ``lr_head = 3e-3``, ``lr_enc = 3e-4``, ``weight_decay = 1e-4``,
+      - readout penalty ``0.06 * out_l2 + 0.025 * w_l2`` (``B1NestedAnisotropicHead.regularization_penalty``),
+      - proximal encoder anchor ``0.05 * 0.5 * sum ||theta_enc - theta_enc,0||_2^2``,
+      - 3-fold expanding causal OOF scalar damping over ``gamma in {0, 0.25, 0.5, 0.75, 1}``
+        opening **only if** ``Delta LL_OOF > 1.0 * SE_block4`` (otherwise ``gamma_star = 0``,
+        reproducing the backbone to ``< 1e-12`` in ``float64``).
+    """
+
+    GAMMA_GRID: tuple[float, ...] = (0.0, 0.25, 0.50, 0.75, 1.0)
+    DISJOINT_ENC_PREFIXES: tuple[str, ...] = (
+        "macro_block_enc.",
+        "macro_temp_agg.",
+        "meso_block_enc.",
+        "meso_temp_agg.",
+        "fast_block_enc.",
+        "fast_temp_agg.",
+    )
+
+    def __init__(
+        self,
+        lr_head: float = 3e-3,
+        lr_enc: float = 3e-4,
+        weight_decay: float = 1e-4,
+        prox_anchor_weight: float = 0.05,
+        se_threshold: float = 1.0,
+        n_oof_splits: int = 3,
+        block_size: int = 4,
+    ):
+        self.lr_head = float(lr_head)
+        self.lr_enc = float(lr_enc)
+        self.weight_decay = float(weight_decay)
+        self.prox_anchor_weight = float(prox_anchor_weight)
+        self.se_threshold = float(se_threshold)
+        self.n_oof_splits = max(1, int(n_oof_splits))
+        self.block_size = max(1, int(block_size))
+
+    @staticmethod
+    def _slice_td(td: dict[str, torch.Tensor], idx: torch.Tensor, device: torch.device) -> dict[str, torch.Tensor]:
+        return {k: v[idx].to(device, non_blocking=True) for k, v in td.items()}
+
+    @classmethod
+    @torch.no_grad()
+    def encode_all(
+        cls,
+        model: "TwoScaleHJEPA",
+        ssl_tensors: dict[str, torch.Tensor],
+        device: torch.device,
+        indices: np.ndarray | None = None,
+        batch_size: int = 64,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        model.eval()
+        if indices is None:
+            idx_all = torch.arange(int(ssl_tensors["disjoint_macro_past"].shape[0]), dtype=torch.long)
+        else:
+            idx_all = torch.as_tensor(indices, dtype=torch.long)
+        zm_l, zc_l, zf_l = [], [], []
+        for s0 in range(0, int(idx_all.numel()), batch_size):
+            sl = idx_all[s0 : s0 + batch_size]
+            b = cls._slice_td(ssl_tensors, sl, device)
+            zm, zc, zf, _ = model.encode_disjoint_scales(b)
+            zm_l.append(zm)
+            zc_l.append(zc)
+            zf_l.append(zf)
+        return torch.cat(zm_l, dim=0), torch.cat(zc_l, dim=0), torch.cat(zf_l, dim=0)
+
+    def _active_enc_params(self, model: "TwoScaleHJEPA") -> list[nn.Parameter]:
+        act = set(model.cfg.active_scales)
+        allowed_pref: list[str] = []
+        if "macro" in act:
+            allowed_pref.extend(["macro_block_enc.", "macro_temp_agg."])
+        if "meso" in act:
+            allowed_pref.extend(["meso_block_enc.", "meso_temp_agg."])
+        if "fast" in act:
+            allowed_pref.extend(["fast_block_enc.", "fast_temp_agg."])
+        pref_tup = tuple(allowed_pref)
+        return [p for n, p in model.named_parameters() if p.requires_grad and n.startswith(pref_tup)]
+
+    def _fit_on_indices(
+        self,
+        init_model: "TwoScaleHJEPA",
+        ssl_tr: dict[str, torch.Tensor],
+        dev_decomp_tr: dict[str, Any],
+        obs_tr_64: torch.Tensor,
+        train_idx: np.ndarray,
+        horizon_days: float,
+        epochs: int,
+        batch_size: int,
+        seed: int,
+        device: torch.device,
+    ) -> tuple["TwoScaleHJEPA", B1NestedAnisotropicHead]:
+        m_ft = copy.deepcopy(init_model).to(device)
+        head = B1NestedAnisotropicHead(
+            m_ft.cfg.pp,
+            d_macro=m_ft.cfg.disjoint_macro_dim,
+            d_cell=m_ft.cfg.pp.cell_jepa_dim,
+            d_fast=m_ft.cfg.disjoint_fast_dim,
+            active_scales=m_ft.cfg.active_scales,
+        ).to(device)
+        head.reset_to_zero()
+        zm0, zc0, zf0 = self.encode_all(m_ft, ssl_tr, device, indices=train_idx, batch_size=max(batch_size, 64))
+        head.set_latent_centers(zm0, zc0, zf0)
+
+        p_enc = self._active_enc_params(m_ft)
+        anchor_w = [p.detach().clone() for p in p_enc]
+        p_head = list(head.parameters())
+        param_groups: list[dict[str, Any]] = [{"params": p_head, "lr": self.lr_head}]
+        if p_enc and self.lr_enc > 0.0:
+            param_groups.append({"params": p_enc, "lr": self.lr_enc})
+        opt = torch.optim.AdamW(param_groups, weight_decay=self.weight_decay)
+
+        idx_cpu = torch.as_tensor(train_idx, dtype=torch.long)
+        n_sub = int(idx_cpu.numel())
+        perm_gen = torch.Generator().manual_seed(int(seed))
+        all_params = p_head + p_enc
+        h_norm = max(float(horizon_days), 1.0)
+
+        for _ in range(max(1, int(epochs))):
+            m_ft.train()
+            head.train()
+            perm = torch.randperm(n_sub, generator=perm_gen)
+            for s0 in range(0, n_sub, batch_size):
+                win_cpu = idx_cpu[perm[s0 : s0 + batch_size]]
+                win_dev = win_cpu.to(device)
+                b_sub = self._slice_td(ssl_tr, win_cpu, device)
+                zm_b, zc_b, zf_b, _ = m_ft.encode_disjoint_scales(b_sub)
+                head.update_latent_centers_ema(zm_b, zc_b, zf_b, momentum=0.90)
+                r64, aux = head.forward_rates_64(zm_b, zc_b, zf_b, dev_decomp_tr, win_dev, gamma_damping=1.0)
+                r_safe = r64.clamp_min(1e-12)
+                yb = obs_tr_64[win_dev]
+                nll = -(yb * torch.log(r_safe) - r_safe).sum(dim=(1, 2)).mean() / h_norm
+                if p_enc:
+                    prox = 0.5 * sum((p - p0).pow(2).sum() for p, p0 in zip(p_enc, anchor_w))
+                else:
+                    prox = r64.new_zeros(())
+                loss = nll + head.regularization_penalty(aux) + self.prox_anchor_weight * prox
+                opt.zero_grad()
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(all_params, 2.0)
+                opt.step()
+        m_ft.eval()
+        head.eval()
+        return m_ft, head
+
+    def fit_and_predict(
+        self,
+        init_model: "TwoScaleHJEPA",
+        ssl_train_tensors: dict[str, torch.Tensor],
+        ssl_eval_tensors: dict[str, torch.Tensor],
+        dev_decomp_tr: dict[str, Any],
+        dev_decomp_te: dict[str, Any],
+        obs_tr_64: torch.Tensor,
+        horizon_days: float,
+        epochs: int = 16,
+        oof_epochs: int | None = None,
+        batch_size: int = 32,
+        seed: int = 0,
+        device: torch.device | None = None,
+    ) -> dict[str, Any]:
+        """Run expanding causal OOF ``> 1.0 SE`` damping selection + full-split fit and return eval rates."""
+        dev = next(init_model.parameters()).device if device is None else device
+        n_tr = int(ssl_train_tensors["disjoint_macro_past"].shape[0])
+        issue_days = ssl_train_tensors["issue_days"].detach().cpu().numpy().astype(np.float64)
+        ep_oof = max(1, int(epochs if oof_epochs is None else oof_epochs))
+
+        chunks = np.array_split(np.arange(n_tr, dtype=np.int64), self.n_oof_splits + 1)
+        oof_ll_lists: dict[float, list[np.ndarray]] = {g: [] for g in self.GAMMA_GRID}
+
+        for f_i in range(1, len(chunks)):
+            val_idx = chunks[f_i]
+            if val_idx.size == 0:
+                continue
+            t_val0 = float(issue_days[val_idx[0]])
+            pre_idx = np.concatenate(chunks[:f_i])
+            trn_idx = pre_idx[(issue_days[pre_idx] + float(horizon_days)) <= (t_val0 + 1e-9)]
+            if trn_idx.size < 4:
+                continue
+
+            m_f, h_f = self._fit_on_indices(
+                init_model=init_model,
+                ssl_tr=ssl_train_tensors,
+                dev_decomp_tr=dev_decomp_tr,
+                obs_tr_64=obs_tr_64,
+                train_idx=trn_idx,
+                horizon_days=horizon_days,
+                epochs=ep_oof,
+                batch_size=batch_size,
+                seed=int(seed) + 137 * f_i,
+                device=dev,
+            )
+            zm_v, zc_v, zf_v = self.encode_all(m_f, ssl_train_tensors, dev, indices=val_idx, batch_size=64)
+            val_dev = torch.as_tensor(val_idx, dtype=torch.long, device=dev)
+            yv = obs_tr_64[val_dev]
+            with torch.no_grad():
+                for g in self.GAMMA_GRID:
+                    rg, _ = h_f.forward_rates_64(zm_v, zc_v, zf_v, dev_decomp_tr, val_dev, gamma_damping=g)
+                    rg_s = rg.clamp_min(1e-15)
+                    ll_w = (yv * torch.log(rg_s) - rg_s).sum(dim=(1, 2)).detach().cpu().numpy()
+                    oof_ll_lists[g].append(ll_w)
+
+        if oof_ll_lists[0.0]:
+            oof_by_g = {g: np.concatenate(oof_ll_lists[g], axis=0) for g in self.GAMMA_GRID}
+        else:
+            oof_by_g = {g: np.zeros(0, dtype=np.float64) for g in self.GAMMA_GRID}
+        damp_info = select_1se_oof_damping_gamma(
+            oof_by_g,
+            gamma_grid=self.GAMMA_GRID,
+            se_threshold=self.se_threshold,
+            block_size=self.block_size,
+        )
+        gamma_star = float(damp_info["gamma_star"])
+
+        all_tr_idx = np.arange(n_tr, dtype=np.int64)
+        m_full, h_full = self._fit_on_indices(
+            init_model=init_model,
+            ssl_tr=ssl_train_tensors,
+            dev_decomp_tr=dev_decomp_tr,
+            obs_tr_64=obs_tr_64,
+            train_idx=all_tr_idx,
+            horizon_days=horizon_days,
+            epochs=max(1, int(epochs)),
+            batch_size=batch_size,
+            seed=int(seed) + 991,
+            device=dev,
+        )
+        zm_te, zc_te, zf_te = self.encode_all(m_full, ssl_eval_tensors, dev, batch_size=64)
+        n_te = int(zm_te.shape[0])
+        out_rates = []
+        out_backbone_check = []
+        with torch.no_grad():
+            for s0 in range(0, n_te, 64):
+                s1 = min(n_te, s0 + 64)
+                w_idx = torch.arange(s0, s1, dtype=torch.long, device=dev)
+                r_g, _ = h_full.forward_rates_64(
+                    zm_te[s0:s1], zc_te[s0:s1], zf_te[s0:s1], dev_decomp_te, w_idx, gamma_damping=gamma_star
+                )
+                r_0, _ = h_full.forward_rates_64(
+                    zm_te[s0:s1], zc_te[s0:s1], zf_te[s0:s1], dev_decomp_te, w_idx, constant_latent=True
+                )
+                out_rates.append(r_g.detach().cpu().numpy())
+                out_backbone_check.append(r_0.detach().cpu().numpy())
+        rates_eval = np.concatenate(out_rates, axis=0)
+        rates_zero = np.concatenate(out_backbone_check, axis=0)
+        return {
+            "rates_eval_64": rates_eval,
+            "rates_constant_latent_64": rates_zero,
+            "gamma_star": gamma_star,
+            "damping_diagnostics": damp_info,
+            "model": m_full,
+            "head": h_full,
+        }
+
+
 @dataclass
 class TwoScaleHJEPAConfig:
     dim_slow: int = 64
@@ -4146,11 +4819,16 @@ class TwoScaleHJEPAConfig:
     use_b1_nested_head: bool = False
     disjoint_macro_dim: int = 12
     disjoint_fast_dim: int = 6
+    active_scales: tuple[str, ...] = ("macro", "meso", "fast")
     pp: AnisotropicPPConfig = None  # type: ignore[assignment]
 
     def __post_init__(self):
         if self.ssl_block_geometry not in ("legacy", "disjoint_block_stack"):
             raise ValueError(f"ssl_block_geometry must be 'legacy' or 'disjoint_block_stack', got {self.ssl_block_geometry!r}")
+        valid_sc = {"macro", "meso", "fast"}
+        self.active_scales = tuple(self.active_scales)
+        if not self.active_scales or any(s not in valid_sc for s in self.active_scales):
+            raise ValueError(f"active_scales must be a non-empty subset of {sorted(valid_sc)}, got {self.active_scales!r}")
         if self.pp is None:
             self.pp = AnisotropicPPConfig(dim_slow=self.dim_slow, dim_fast=self.dim_fast)
 
@@ -4381,6 +5059,7 @@ class TwoScaleHJEPA(nn.Module):
                 d_macro=int(cfg.disjoint_macro_dim),
                 d_cell=int(dc_dim),
                 d_fast=int(cfg.disjoint_fast_dim),
+                active_scales=cfg.active_scales,
             )
 
         self._register_load_state_dict_pre_hook(self._fill_missing_target_head)
@@ -4628,6 +5307,7 @@ class TwoScaleHJEPA(nn.Module):
         temp_agg: _CausalBlockAggregator1D,
         past_blocks: torch.Tensor,
         out_dim: int,
+        obs_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Encode ``(B, K, n_cells, F)`` disjoint spatial blocks and aggregate causally to ``(B, n_cells, D)``."""
         B, K_b, nc, f_in = past_blocks.shape
@@ -4635,26 +5315,66 @@ class TwoScaleHJEPA(nn.Module):
         grid_bk = past_blocks.permute(0, 1, 3, 2).reshape(B * K_b, f_in, n_la, n_lo)
         h_map = block_enc(grid_bk)  # (B*K, D, n_la, n_lo)
         h_seq = h_map.reshape(B, K_b, out_dim, nc).permute(0, 3, 1, 2)  # (B, nc, K, D)
-        z_agg = temp_agg(h_seq.reshape(B * nc, K_b, out_dim)).reshape(B, nc, out_dim)
-        return z_agg, h_seq[:, :, -1, :]
+        exp_mask = (
+            obs_mask[:, None, :].expand(B, nc, K_b).reshape(B * nc, K_b)
+            if obs_mask is not None
+            else None
+        )
+        z_agg = temp_agg(h_seq.reshape(B * nc, K_b, out_dim), block_obs_mask=exp_mask).reshape(B, nc, out_dim)
+        h_last = h_seq[:, :, -1, :]
+        if obs_mask is not None:
+            h_last = h_last * (obs_mask[:, -1:] > 0.5).to(h_last.dtype)[:, :, None]
+        return z_agg, h_last
 
     def encode_disjoint_scales(
         self,
         batch: dict[str, torch.Tensor],
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, torch.Tensor]]:
-        """Encode causal ``< t0`` disjoint block stacks across Macro (60d), Meso (28d), and Fast (7d) scales."""
+        """Encode causal ``< t0`` disjoint block stacks across active Macro (60d), Meso (28d), and Fast (7d) scales."""
+        act_sc = self.cfg.active_scales
         mac_past = batch["disjoint_macro_past"]  # (B, 12, 16, 4)
-        h_mac_seq = self.macro_block_enc(mac_past)  # (B, 12, d_mac)
-        z_macro = self.macro_temp_agg(h_mac_seq)    # (B, d_mac)
+        B = mac_past.shape[0]
+        nc = self.cfg.pp.n_grid_lat * self.cfg.pp.n_grid_lon
+        dev = mac_past.device
+        dt = mac_past.dtype
 
-        z_cell, h_mes_last = self._encode_spatial_block_stack(
-            self.meso_block_enc, self.meso_temp_agg, batch["disjoint_meso_past"], self._d_disj_meso
-        )
-        z_fast_field, h_fas_last = self._encode_spatial_block_stack(
-            self.fast_block_enc, self.fast_temp_agg, batch["disjoint_fast_past"], self._d_disj_fast
-        )
+        if "macro" in act_sc:
+            mac_mk = batch.get("disjoint_macro_obs_mask")
+            h_mac_seq = self.macro_block_enc(mac_past)  # (B, 12, d_mac)
+            z_macro = self.macro_temp_agg(h_mac_seq, block_obs_mask=mac_mk)
+            h_mac_last = h_mac_seq[:, -1, :]
+            if mac_mk is not None:
+                h_mac_last = h_mac_last * (mac_mk[:, -1:] > 0.5).to(dt)
+        else:
+            z_macro = torch.zeros((B, self._d_disj_macro), device=dev, dtype=dt)
+            h_mac_last = z_macro
+
+        if "meso" in act_sc:
+            z_cell, h_mes_last = self._encode_spatial_block_stack(
+                self.meso_block_enc,
+                self.meso_temp_agg,
+                batch["disjoint_meso_past"],
+                self._d_disj_meso,
+                obs_mask=batch.get("disjoint_meso_obs_mask"),
+            )
+        else:
+            z_cell = torch.zeros((B, nc, self._d_disj_meso), device=dev, dtype=dt)
+            h_mes_last = z_cell
+
+        if "fast" in act_sc:
+            z_fast_field, h_fas_last = self._encode_spatial_block_stack(
+                self.fast_block_enc,
+                self.fast_temp_agg,
+                batch["disjoint_fast_past"],
+                self._d_disj_fast,
+                obs_mask=batch.get("disjoint_fast_obs_mask"),
+            )
+        else:
+            z_fast_field = torch.zeros((B, nc, self._d_disj_fast), device=dev, dtype=dt)
+            h_fas_last = z_fast_field
+
         return z_macro, z_cell, z_fast_field, {
-            "h_mac_last": h_mac_seq[:, -1, :],
+            "h_mac_last": h_mac_last,
             "h_mes_last": h_mes_last,
             "h_fas_last": h_fas_last,
         }
@@ -4693,59 +5413,74 @@ class TwoScaleHJEPA(nn.Module):
         batch: dict[str, torch.Tensor],
     ) -> tuple[torch.Tensor, dict[str, float]]:
         """Horizon-independent Stage-1 Disjoint-Block Causal Temporal JEPA loss (zero target count labels)."""
+        act_sc = self.cfg.active_scales
         z_mac, z_mes, z_fas, h_last = self.encode_disjoint_scales(batch)
         with torch.no_grad():
             tgt_mac, tgt_mes, tgt_fas = self.encode_disjoint_targets(batch)
 
         B, nc, _ = z_mes.shape
         n_la, n_lo = self.cfg.pp.n_grid_lat, self.cfg.pp.n_grid_lon
-
-        pred_mac = self.pred_macro_block(z_mac)
-        vm = batch.get("ssl_valid_macro", torch.ones(B, device=z_mac.device)).to(z_mac.dtype)
-        mse_mac = ((pred_mac - tgt_mac).pow(2).mean(dim=-1) * vm).sum() / vm.sum().clamp_min(1.0)
-        vic_mac = 0.5 * (
-            vicreg_anti_collapse_loss(z_mac, target_std=0.55)
-            + vicreg_anti_collapse_loss(h_last["h_mac_last"], target_std=0.55)
-        )
-        loss_mac = mse_mac + 0.35 * vic_mac + 0.02 * z_mac.pow(2).mean()
-
-        pred_mes = (
-            self.pred_meso_block(z_mes.permute(0, 2, 1).reshape(B, self._d_disj_meso, n_la, n_lo))
-            .reshape(B, self._d_disj_meso, nc)
-            .permute(0, 2, 1)
-        )
-        vc = batch.get("ssl_valid_meso", torch.ones(B, device=z_mes.device)).to(z_mes.dtype)
-        # Weight active fault-corridor cells strictly from causal < t0 past blocks (0.0% post-t0 raw count access)
-        act_m = 1.0 + 2.5 * (batch["disjoint_meso_past"][..., 0].amax(dim=1) > 0.05).to(z_mes.dtype)
-        per_w_mes = ((pred_mes - tgt_mes).pow(2).mean(dim=-1) * act_m).mean(dim=-1)
-        mse_mes = (per_w_mes * vc).sum() / vc.sum().clamp_min(1.0)
         stride_c = max(1, (B * nc) // 512)
-        vic_mes = 0.5 * (
-            vicreg_anti_collapse_loss(z_mes.reshape(-1, self._d_disj_meso)[::stride_c], target_std=0.50)
-            + vicreg_anti_collapse_loss(h_last["h_mes_last"].reshape(-1, self._d_disj_meso)[::stride_c], target_std=0.50)
-        )
-        loss_mes = mse_mes + 0.35 * vic_mes + 0.02 * z_mes.pow(2).mean()
+        zero_s = z_mac.new_zeros(())
 
-        pred_fas = (
-            self.pred_fast_block(z_fas.permute(0, 2, 1).reshape(B, self._d_disj_fast, n_la, n_lo))
-            .reshape(B, self._d_disj_fast, nc)
-            .permute(0, 2, 1)
-        )
-        vf = batch.get("ssl_valid_fast", torch.ones(B, device=z_fas.device)).to(z_fas.dtype)
-        # Weight active fault-corridor cells strictly from causal < t0 past blocks (0.0% post-t0 raw count access)
-        act_f = 1.0 + 3.0 * (batch["disjoint_fast_past"][..., 0].amax(dim=1) > 0.05).to(z_fas.dtype)
-        per_w_fas = ((pred_fas - tgt_fas).pow(2).mean(dim=-1) * act_f).mean(dim=-1)
-        mse_fas = (per_w_fas * vf).sum() / vf.sum().clamp_min(1.0)
-        vic_fas = 0.5 * (
-            vicreg_anti_collapse_loss(z_fas.reshape(-1, self._d_disj_fast)[::stride_c], target_std=0.50)
-            + vicreg_anti_collapse_loss(h_last["h_fas_last"].reshape(-1, self._d_disj_fast)[::stride_c], target_std=0.50)
-        )
-        loss_fas = mse_fas + 0.35 * vic_fas + 0.02 * z_fas.pow(2).mean()
+        if "macro" in act_sc:
+            pred_mac = self.pred_macro_block(z_mac)
+            vm = batch.get("ssl_valid_macro", torch.ones(B, device=z_mac.device)).to(z_mac.dtype)
+            if "disjoint_macro_obs_mask" in batch:
+                vm = vm * (batch["disjoint_macro_obs_mask"].sum(dim=-1) > 0.5).to(z_mac.dtype)
+            mse_mac = ((pred_mac - tgt_mac).pow(2).mean(dim=-1) * vm).sum() / vm.sum().clamp_min(1.0)
+            vic_mac = 0.5 * (
+                vicreg_anti_collapse_loss(z_mac, target_std=0.55)
+                + vicreg_anti_collapse_loss(h_last["h_mac_last"], target_std=0.55)
+            )
+            loss_mac = mse_mac + 0.35 * vic_mac + 0.02 * z_mac.pow(2).mean()
+        else:
+            mse_mac, loss_mac = zero_s, zero_s
+
+        if "meso" in act_sc:
+            pred_mes = (
+                self.pred_meso_block(z_mes.permute(0, 2, 1).reshape(B, self._d_disj_meso, n_la, n_lo))
+                .reshape(B, self._d_disj_meso, nc)
+                .permute(0, 2, 1)
+            )
+            vc = batch.get("ssl_valid_meso", torch.ones(B, device=z_mes.device)).to(z_mes.dtype)
+            if "disjoint_meso_obs_mask" in batch:
+                vc = vc * (batch["disjoint_meso_obs_mask"].sum(dim=-1) > 0.5).to(z_mes.dtype)
+            act_m = 1.0 + 2.5 * (batch["disjoint_meso_past"][..., 0].abs().amax(dim=1) > 0.05).to(z_mes.dtype)
+            per_w_mes = ((pred_mes - tgt_mes).pow(2).mean(dim=-1) * act_m).mean(dim=-1)
+            mse_mes = (per_w_mes * vc).sum() / vc.sum().clamp_min(1.0)
+            vic_mes = 0.5 * (
+                vicreg_anti_collapse_loss(z_mes.reshape(-1, self._d_disj_meso)[::stride_c], target_std=0.50)
+                + vicreg_anti_collapse_loss(h_last["h_mes_last"].reshape(-1, self._d_disj_meso)[::stride_c], target_std=0.50)
+            )
+            loss_mes = mse_mes + 0.35 * vic_mes + 0.02 * z_mes.pow(2).mean()
+        else:
+            mse_mes, loss_mes = zero_s, zero_s
+
+        if "fast" in act_sc:
+            pred_fas = (
+                self.pred_fast_block(z_fas.permute(0, 2, 1).reshape(B, self._d_disj_fast, n_la, n_lo))
+                .reshape(B, self._d_disj_fast, nc)
+                .permute(0, 2, 1)
+            )
+            vf = batch.get("ssl_valid_fast", torch.ones(B, device=z_fas.device)).to(z_fas.dtype)
+            if "disjoint_fast_obs_mask" in batch:
+                vf = vf * (batch["disjoint_fast_obs_mask"].sum(dim=-1) > 0.5).to(z_fas.dtype)
+            act_f = 1.0 + 3.0 * (batch["disjoint_fast_past"][..., 0].abs().amax(dim=1) > 0.05).to(z_fas.dtype)
+            per_w_fas = ((pred_fas - tgt_fas).pow(2).mean(dim=-1) * act_f).mean(dim=-1)
+            mse_fas = (per_w_fas * vf).sum() / vf.sum().clamp_min(1.0)
+            vic_fas = 0.5 * (
+                vicreg_anti_collapse_loss(z_fas.reshape(-1, self._d_disj_fast)[::stride_c], target_std=0.50)
+                + vicreg_anti_collapse_loss(h_last["h_fas_last"].reshape(-1, self._d_disj_fast)[::stride_c], target_std=0.50)
+            )
+            loss_fas = mse_fas + 0.35 * vic_fas + 0.02 * z_fas.pow(2).mean()
+        else:
+            mse_fas, loss_fas = zero_s, zero_s
 
         tot = (
-            self.cfg.regime_jepa_weight * loss_mac
-            + self.cfg.cell_jepa_weight * loss_mes
-            + self.cfg.seq_jepa_weight * loss_fas
+            (self.cfg.regime_jepa_weight * loss_mac if "macro" in act_sc else zero_s)
+            + (self.cfg.cell_jepa_weight * loss_mes if "meso" in act_sc else zero_s)
+            + (self.cfg.seq_jepa_weight * loss_fas if "fast" in act_sc else zero_s)
         )
         return tot, {
             "loss": float(tot.detach()),

@@ -53,7 +53,7 @@ if [[ "${MODE}" != "dev_a1_a3" && "${MODE}" != "locked_a4_a5" ]]; then
 fi
 
 echo "[1/6] Verifying clean committed git tree & remote push parity (AGENTS.md §0 Rule 1) ..."
-if ! git diff --quiet HEAD -- .gitattributes astra.yaml critique/ src/cvar_psha/eq_jepa/ scripts/ tests/test_stage4_stai_residual_and_arms.py audit/experiments/recompute_stage4_audit.py; then
+if ! git -c core.fileMode=false diff --ignore-cr-at-eol --quiet HEAD -- .gitattributes astra.yaml critique/ src/cvar_psha/eq_jepa/ scripts/ tests/test_stage4_stai_residual_and_arms.py audit/experiments/recompute_stage4_audit.py; then
   echo "ABORT: uncommitted Stage 4 Track A modifications. Commit & push first!" >&2
   exit 1
 fi
@@ -66,26 +66,35 @@ fi
 
 echo "[2/6] Building physically air-gapped pre-2019 (< 2019-01-01T00:00:00Z) California M>=2.0 CSV ..."
 AIRGAP_CSV="/tmp/california_1981_2018_m2_pre2019_only.csv"
-PY_BIN="python3"
-if [[ -x ".venv/Scripts/python.exe" ]]; then
-  PY_BIN=".venv/Scripts/python.exe"
-elif [[ -x ".venv/bin/python" ]]; then
-  PY_BIN=".venv/bin/python"
-fi
-
-"${PY_BIN}" - <<'PY'
-import pandas as pd
+python3 - <<'PY'
+import csv
+from datetime import datetime, timezone
 from pathlib import Path
 
 src = Path("experiments/iter3/california_1981_2024_m2_catalog.csv")
-df = pd.read_csv(src)
-col_t = "time" if "time" in df.columns else "Time"
-ts = pd.to_datetime(df[col_t], format="mixed", utc=True)
-df_pre19 = df[ts < pd.Timestamp("2019-01-01T00:00:00Z")].copy()
-assert len(df_pre19) > 100000, f"Unexpectedly small pre-2019 catalog: {len(df_pre19)}"
 out = Path("/tmp/california_1981_2018_m2_pre2019_only.csv")
-df_pre19.to_csv(out, index=False)
-print(f"Air-gapped pre-2019 CSV ready: {len(df_pre19)} events (0 events >= 2019-01-01, 0 blind_2026 files)")
+cutoff = datetime(2019, 1, 1, tzinfo=timezone.utc)
+kept = 0
+with src.open("r", encoding="utf-8", newline="") as fin, out.open("w", encoding="utf-8", newline="") as fout:
+    reader = csv.DictReader(fin)
+    assert reader.fieldnames is not None
+    col_t = "time" if "time" in reader.fieldnames else "Time"
+    writer = csv.DictWriter(fout, fieldnames=reader.fieldnames, lineterminator="\n")
+    writer.writeheader()
+    for row in reader:
+        raw_t = row[col_t].strip()
+        if raw_t.endswith("Z"):
+            raw_t = raw_t[:-1] + "+00:00"
+        dt = datetime.fromisoformat(raw_t)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        else:
+            dt = dt.astimezone(timezone.utc)
+        if dt < cutoff:
+            writer.writerow(row)
+            kept += 1
+assert kept > 100000, f"Unexpectedly small pre-2019 catalog: {kept}"
+print(f"Air-gapped pre-2019 CSV ready: {kept} events (0 events >= 2019-01-01, 0 blind_2026 files)")
 PY
 
 echo "[3/6] Preparing clean air-gapped workspace on ${LAMBDA_HOST}:${REMOTE_DIR} ..."
